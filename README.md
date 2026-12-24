@@ -36,8 +36,12 @@ handshake, which freezes Emacs for most of a second at a time.
 archive refresh makes them, to the kernel. The kernel fetches them with curl
 on a thread of its own, and package.el checks and keeps what it got as
 always. It fetches the native code LispM's packages download through
-[lispm-prebuilt](https://github.com/LispMachineLab/lispm-prebuilt) too, as
-lispm-gl's module.
+[lispm-prebuilt](https://github.com/LispMachineLab/lispm-ui) (bundled in `lispm-ui`) too.
+
+`lisp/` also provides the shared runtime primitives (`lispm-exec`,
+`lispm-local-http`, and `lispm-websocket`), while `runtime/auth/` and
+`runtime/security/` provide encrypted credential storage and tool-call
+security rules for LispM.
 
 Its third job runs programs. Emacs that runs one forks itself, a large
 process, and one it waits for, as `call-process` and `process-lines` do,
@@ -52,8 +56,8 @@ in the background. See [architecture](docs/architecture.md).
 In LispM Desktop, `lispm-desktop-kernel` turns the modes on: Use LispM Kernel
 in Control Panels › Kernel, or `setopt`, takes effect at once, and the
 Installer gets what is missing; the desktop takes the kernel's messages in
-on its frame clock. Elsewhere, with or without the desktop, load `lisp/` of
-a checkout after lispm-agent's Lisp:
+on its frame clock. Elsewhere, with or without the desktop, add `lisp/` of
+a checkout to `load-path` ahead of `lispm-agent/lisp`:
 
 ```elisp
 (add-to-list 'load-path "/path/to/lispm-kernel/lisp")
