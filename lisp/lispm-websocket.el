@@ -108,6 +108,20 @@ Before the handshake a unit is the HTTP request; after it, a frame."
       (lispm-websocket--read-frames connection)
     (lispm-websocket--read-handshake connection)))
 
+(defun lispm-websocket--valid-key-p (key)
+  "Return non-nil when KEY is a valid 16-byte base64 Sec-WebSocket-Key."
+  (and (stringp key)
+       (not (string-empty-p key))
+       (condition-case nil
+           (= (length (base64-decode-string key)) 16)
+         (error nil))))
+
+(defun lispm-websocket--connection-upgrade-p (headers)
+  "Return non-nil when HEADERS contain a Connection header with an Upgrade token."
+  (when-let* ((conn (cdr (assoc "connection" headers))))
+    (seq-some (lambda (tok) (string-equal-ignore-case tok "upgrade"))
+              (split-string conn "[, \t]+" t))))
+
 (defun lispm-websocket--read-handshake (connection)
   "Answer CONNECTION's HTTP upgrade request once it has fully arrived.
 A request that is not a WebSocket upgrade, or that the authorizer refuses,
@@ -116,13 +130,18 @@ is answered with an HTTP error and the connection is dropped."
     (let* ((input (process-get connection :input))
            (end (string-search "\r\n\r\n" input)))
       (cond
+       ((and end (> end 16384))
+        (lispm-websocket--refuse connection "431 Request Header Fields Too Large"))
        (end
         (let* ((headers (lispm-local-http-headers (substring input 0 end)))
                (key (cdr (assoc "sec-websocket-key" headers)))
+               (version (cdr (assoc "sec-websocket-version" headers)))
                (protocols (cdr (assoc "sec-websocket-protocol" headers))))
           (process-put connection :input (substring input (+ end 4)))
           (cond
-           ((not (and key
+           ((not (and (lispm-websocket--valid-key-p key)
+                      (equal version "13")
+                      (lispm-websocket--connection-upgrade-p headers)
                       (string-match-p "\\`GET " input)
                       (string-equal-ignore-case
                        (or (cdr (assoc "upgrade" headers)) "") "websocket")))
@@ -186,8 +205,11 @@ is answered with an HTTP error and the connection is dropped."
 Return (FIN OPCODE PAYLOAD . CONSUMED), nil while the frame is incomplete,
 or `invalid' for an unmasked or oversized frame."
   (when (>= (length input) 2)
-    (let* ((fin (/= 0 (logand (aref input 0) #x80)))
-           (opcode (logand (aref input 0) #x0f))
+    (let* ((b0 (aref input 0))
+           (fin (/= 0 (logand b0 #x80)))
+           (rsv (logand b0 #x70))
+           (opcode (logand b0 #x0f))
+           (control-p (>= opcode 8))
            (masked (/= 0 (logand (aref input 1) #x80)))
            (short (logand (aref input 1) #x7f))
            (offset (pcase short (126 4) (127 10) (_ 2)))
@@ -197,7 +219,9 @@ or `invalid' for an unmasked or oversized frame."
                           (127 (lispm-websocket--big-endian input 2 8))
                           (_ short)))))
       (cond
+       ((/= rsv 0) 'invalid)
        ((not masked) 'invalid)
+       ((and control-p (or (not fin) (> short 125))) 'invalid)
        ((and length (> length lispm-websocket-max-message)) 'invalid)
        ((and length (>= (length input) (+ offset 4 length)))
         (let ((mask (substring input offset (+ offset 4)))
@@ -221,14 +245,26 @@ connection."
            (process-put connection :input
                         (substring (process-get connection :input) consumed))
            (pcase opcode
-             ((or 0 1)
-              (let ((message (concat (process-get connection :fragments) payload)))
-                (if (> (length message) lispm-websocket-max-message)
+             (0
+              (let ((pending (process-get connection :fragments)))
+                (if (null pending)
                     (delete-process connection)
-                  (process-put connection :fragments (unless fin message))
+                  (let ((message (concat pending payload)))
+                    (if (> (length message) lispm-websocket-max-message)
+                        (delete-process connection)
+                      (process-put connection :fragments (unless fin message))
+                      (when fin
+                        (funcall (lispm-websocket--server-get connection :on-message)
+                                 connection (decode-coding-string message 'utf-8-unix))))))))
+             (1
+              (if (process-get connection :fragments)
+                  (delete-process connection)
+                (if (> (length payload) lispm-websocket-max-message)
+                    (delete-process connection)
+                  (process-put connection :fragments (unless fin payload))
                   (when fin
                     (funcall (lispm-websocket--server-get connection :on-message)
-                             connection (decode-coding-string message 'utf-8))))))
+                             connection (decode-coding-string payload 'utf-8-unix))))))
              (9 (process-send-string connection (lispm-websocket--frame 10 payload)))
              (10 nil)
              (_ (lispm-websocket-close connection)))))))))

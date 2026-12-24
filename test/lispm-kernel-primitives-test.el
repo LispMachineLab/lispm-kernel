@@ -66,5 +66,26 @@
   (should (fboundp 'lispm-websocket-send))
   (should (fboundp 'lispm-websocket-close)))
 
+(ert-deftest lispm-kernel-primitives-test-http-transfer-encoding-rejected ()
+  "Transfer-Encoding headers are detected and rejected before dispatch."
+  (should (lispm-local-http--transfer-encoding-p '(("transfer-encoding" . "chunked"))))
+  (should-not (lispm-local-http--transfer-encoding-p '(("content-length" . "4")))))
+
+(ert-deftest lispm-kernel-primitives-test-websocket-validation ()
+  "WebSocket handshake validators and frame parser reject protocol violations."
+  ;; Valid 16-byte base64 key ("dGhlIHNhbXBsZSBub25jZQ==" decodes to 16 bytes).
+  (should (lispm-websocket--valid-key-p "dGhlIHNhbXBsZSBub25jZQ=="))
+  (should-not (lispm-websocket--valid-key-p ""))
+  (should-not (lispm-websocket--valid-key-p "c2hvcnQ="))
+  ;; Connection header must contain Upgrade token.
+  (should (lispm-websocket--connection-upgrade-p '(("connection" . "keep-alive, Upgrade"))))
+  (should-not (lispm-websocket--connection-upgrade-p '(("connection" . "keep-alive"))))
+  ;; Non-zero RSV bit rejected.
+  (should (eq 'invalid (lispm-websocket--parse-frame (unibyte-string #xc1 #x80 0 0 0 0))))
+  ;; Fragmented ping (FIN=0, opcode=9) rejected.
+  (should (eq 'invalid (lispm-websocket--parse-frame (unibyte-string #x09 #x80 0 0 0 0))))
+  ;; Control frame > 125 bytes (short=126) rejected.
+  (should (eq 'invalid (lispm-websocket--parse-frame (unibyte-string #x89 #xfe 0 126 0 0 0 0)))))
+
 (provide 'lispm-kernel-primitives-test)
 ;;; lispm-kernel-primitives-test.el ends here

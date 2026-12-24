@@ -68,6 +68,10 @@ handler that answers later keeps it and returns `deferred'.")
          "\\`https?://\\(?:127\\.0\\.0\\.1\\|localhost\\|\\[::1\\]\\)\\(?::[0-9]+\\)?\\'"
          origin))))
 
+(defun lispm-local-http--transfer-encoding-p (headers)
+  "Return non-nil when HEADERS contain a Transfer-Encoding header."
+  (and (assoc "transfer-encoding" headers) t))
+
 (defun lispm-local-http--content-length (headers)
   "Parse Content-Length from HEADERS: a non-negative integer, or nil if invalid."
   (let ((entries (seq-filter (lambda (h) (equal (car h) "content-length")) headers)))
@@ -109,6 +113,8 @@ is `(process-contact SERVER :service)'."
              (end (string-search "\r\n\r\n" input)))
         (process-put connection :input input)
         (cond
+         ((and end (> end 16384))
+          (lispm-local-http--reply connection '("431 Request Header Fields Too Large")))
          (end
           (let* ((head (substring input 0 end))
                  (headers (lispm-local-http-headers head))
@@ -116,6 +122,8 @@ is `(process-contact SERVER :service)'."
                  (handler (plist-get (process-plist (process-get connection :server)) :handler))
                  (authorize (plist-get (process-plist (process-get connection :server)) :authorize)))
             (cond
+             ((lispm-local-http--transfer-encoding-p headers)
+              (lispm-local-http--reply connection '("501 Not Implemented")))
              ((null length)
               (lispm-local-http--reply connection '("400 Bad Request")))
              ((> length lispm-local-http-max-request)
@@ -131,21 +139,24 @@ is `(process-contact SERVER :service)'."
                             (lispm-local-http--reply connection response))))
                        (_ (process-put connection :deferred t))
                        (response
-                        (cond
-                         ((not (lispm-local-http-loopback-host-p (cdr (assoc "host" headers))))
-                          '("403 Forbidden"))
-                         ((not (funcall authorize headers))
-                          '("401 Unauthorized"))
-                         ((not (lispm-local-http-loopback-origin-p
-                                (cdr (assoc "origin" headers))))
-                          '("403 Forbidden"))
-                         (t (funcall handler method path headers
-                                     (decode-coding-string
-                                      (substring input (+ end 4) (+ end 4 length))
-                                      'utf-8))))))
+                        (condition-case nil
+                            (cond
+                             ((not (lispm-local-http-loopback-host-p (cdr (assoc "host" headers))))
+                              '("403 Forbidden"))
+                             ((not (funcall authorize headers))
+                              '("401 Unauthorized"))
+                             ((not (lispm-local-http-loopback-origin-p
+                                    (cdr (assoc "origin" headers))))
+                              '("403 Forbidden"))
+                             (t (funcall handler method path headers
+                                         (decode-coding-string
+                                          (substring input (+ end 4) (+ end 4 length))
+                                          'utf-8-unix))))
+                          (error '("500 Internal Server Error")))))
                   (unless (eq response 'deferred)
                     (process-put connection :deferred nil)
-                    (lispm-local-http--reply connection response))))))))
+                    (unless (process-get connection :done)
+                      (lispm-local-http--reply connection response)))))))))
          ((> (length input) 16384)
           (lispm-local-http--reply connection '("431 Request Header Fields Too Large"))))))))
 
@@ -164,7 +175,7 @@ is `(process-contact SERVER :service)'."
              (format "Content-Length: %d\r\nConnection: close\r\n\r\n" (length body))
              body))
     (process-send-eof connection)
-    (when (and (processp connection) (string-match-p "\\`4\\(?:00\\|13\\|31\\) " status))
+    (when (and (processp connection) (string-match-p "\\`[45]\\(?:00\\|13\\|31\\|01\\) " status))
       (delete-process connection))))
 
 (provide 'lispm-local-http)

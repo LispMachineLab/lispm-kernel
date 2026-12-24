@@ -154,7 +154,7 @@ returns), call it."
 CALLBACK gets PROGRAM's exit code, an integer, or a string saying why it
 did not run or exit, then what it printed to its standard output and its
 standard error, strings read as UTF-8.  It is called later, never before
-this returns.  PROGRAM is found in `exec-path', and runs in
+this returns.  PROGRAM is found in variable `exec-path', and runs in
 `default-directory' with `process-environment', reading INPUT, a string,
 when given, else nothing; ARGS are strings.  When TIMEOUT is given,
 stop PROGRAM after TIMEOUT seconds.  See `lispm-exec-function'."
@@ -169,7 +169,8 @@ stop PROGRAM after TIMEOUT seconds.  See `lispm-exec-function'."
     (apply callback arguments)))
 
 (cl-defun lispm-exec-locally (program args callback &key input (timeout lispm-exec-timeout))
-  "Run PROGRAM with ARGS as a process of Emacs's own, as `lispm-exec' says."
+  "Run PROGRAM with ARGS as a process of Emacs's own, calling CALLBACK.
+INPUT and TIMEOUT work as described in `lispm-exec'."
   (let ((output (generate-new-buffer " *lispm-exec*" t))
         (errors (generate-new-buffer " *lispm-exec errors*" t))
         stderr timer started)
