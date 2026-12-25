@@ -151,20 +151,29 @@ When FIELD is non-nil, it must be a keyword projecting a field from a
 
 (defun lispm-kernel-plan--local-root (runtime root)
   "Validate ROOT against RUNTIME's host and return its host-local path."
-  (let ((expanded (expand-file-name (or root "."))))
-    (unless (lispm-kernel-same-host-p runtime expanded)
+  (let ((raw (or root ".")))
+    (when (and (stringp raw) (file-remote-p raw)
+               (not (lispm-kernel-same-host-p runtime raw)))
       (signal 'lispm-kernel-state-error
-              (list (format "Plan root %S does not match kernel host" expanded))))
-    (lispm-kernel-local-path expanded)))
+              (list (format "Plan root %S does not match kernel host" raw))))
+    (let ((expanded (expand-file-name raw)))
+      (unless (lispm-kernel-same-host-p runtime expanded)
+        (signal 'lispm-kernel-state-error
+                (list (format "Plan root %S does not match kernel host" expanded))))
+      (lispm-kernel-local-path expanded))))
 
 (defun lispm-kernel-plan--local-path (runtime path)
   "Validate PATH against RUNTIME's host when remote and return host-local path."
   (if (and (stringp path) (file-remote-p path))
-      (let ((expanded (expand-file-name path)))
-        (unless (lispm-kernel-same-host-p runtime expanded)
+      (progn
+        (unless (lispm-kernel-same-host-p runtime path)
           (signal 'lispm-kernel-state-error
-                  (list (format "Plan path %S does not match kernel host" expanded))))
-        (lispm-kernel-local-path expanded))
+                  (list (format "Plan path %S does not match kernel host" path))))
+        (let ((expanded (expand-file-name path)))
+          (unless (lispm-kernel-same-host-p runtime expanded)
+            (signal 'lispm-kernel-state-error
+                    (list (format "Plan path %S does not match kernel host" expanded))))
+          (lispm-kernel-local-path expanded)))
     path))
 
 (defun lispm-kernel-plan--normalize-plist (runtime plist)

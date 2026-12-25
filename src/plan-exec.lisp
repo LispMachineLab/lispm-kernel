@@ -326,11 +326,12 @@ Returns (values VALUE HIT-P)."
 ;;;; Execution context & fail-closed algebraic effect handlers
 
 (defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes)) (:copier nil))
-  "Thread-safe execution context collecting staged patches and enforcing wire byte budgets."
+  "Thread-safe execution context collecting staged patches, wire budgets, and overlay indexes."
   (lock (sb-thread:make-mutex :name "plan-exec-ctx") :read-only t)
   (staged-patches '() :type list)
   (max-bytes nil :type (or null (integer 1)) :read-only t)
-  (acc-bytes 0 :type (integer 0)))
+  (acc-bytes 0 :type (integer 0))
+  (overlay-cache (make-hash-table :test #'eq) :read-only t))
 
 (defun record-exec-bytes (ctx datum)
   "Account for DATUM's encoded wire size in CTX; signal `plan-budget-error' once over budget."
@@ -366,43 +367,45 @@ Returns (values VALUE HIT-P)."
       (dolist (p patches)
         (record-staged-patch parent p)))))
 
-(defun overlay-lookup (config path root)
-  "Look up already-normalized PATH in an `:overlay' handler CONFIG of `(KEY . TEXT)' or `(KEY TEXT)'."
-  (let ((norm-target (and (stringp path) (normalize-plan-path "." path))))
-    (dolist (entry config (values nil nil))
+(defun build-overlay-index (config root)
+  "Build a normalized hash-table index for `:overlay' CONFIG under ROOT (first-match wins)."
+  (let ((tbl (make-hash-table :test #'equal))
+        (count 0))
+    (dolist (entry config tbl)
+      (when (zerop (logand count 255))
+        (checkpoint))
+      (incf count)
       (when (consp entry)
         (let* ((k (car entry))
                (v (if (consp (cdr entry)) (cadr entry) (cdr entry)))
                (norm-k (and (stringp k) (normalize-plan-path root k))))
-          (when (and norm-target norm-k (equal norm-k norm-target))
-            (return (values v t))))))))
+          (when (and norm-k (not (nth-value 1 (gethash norm-k tbl))))
+            (setf (gethash norm-k tbl) v)))))))
 
-(defun truncate-utf8-string (str max-bytes)
-  "Return (values PREFIX BYTES TRUNCATED-P) fitting within UTF-8 MAX-BYTES."
-  (let ((bytes 0)
-        (end 0)
-        (len (length str)))
-    (loop for i below len
-          for code = (char-code (char str i))
-          for ch-bytes = (cond ((< code #x80) 1)
-                               ((< code #x800) 2)
-                               ((< code #x10000) 3)
-                               (t 4))
-          while (<= (+ bytes ch-bytes) max-bytes)
-          do (incf bytes ch-bytes)
-             (setf end (1+ i)))
-    (if (= end len)
-        (values str bytes nil)
-        (values (subseq str 0 end) bytes t))))
+(defun overlay-lookup (config path root &optional ctx)
+  "Look up already-normalized PATH in `:overlay' CONFIG, caching the normalized index in CTX."
+  (let ((norm-target (and (stringp path) (normalize-plan-path "." path))))
+    (if (not norm-target)
+        (values nil nil)
+        (let ((idx (if ctx
+                       (or (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+                             (gethash config (plan-exec-ctx-overlay-cache ctx)))
+                           (let ((built (build-overlay-index config root)))
+                             (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+                               (or (gethash config (plan-exec-ctx-overlay-cache ctx))
+                                   (setf (gethash config (plan-exec-ctx-overlay-cache ctx)) built)))))
+                       (build-overlay-index config root))))
+          (gethash norm-target idx)))))
 
 (defun slice-string-lines (text offset limit max-bytes)
-  "Slice TEXT by 1-based OFFSET, LIMIT, and UTF-8 MAX-BYTES matching `read-forward-lines'."
+  "Slice TEXT by 1-based OFFSET, LIMIT, and exact UTF-8 MAX-BYTES matching `read-forward-lines'."
   (let ((len (length text))
         (pos 0)
         (line-no 0)
         (kept '())
+        (kept-count 0)
         (kept-bytes 0))
-    (loop while (and (< pos len) (< (length kept) limit) (< kept-bytes max-bytes))
+    (loop while (and (< pos len) (< kept-count limit))
           for nl = (position #\Newline text :start pos)
           for end = (or nl len)
           for trim-end = (if (and (> end pos) (char= (char text (1- end)) #\Return))
@@ -410,14 +413,15 @@ Returns (values VALUE HIT-P)."
                              end)
           do (incf line-no)
              (when (>= line-no offset)
-               (let ((seg (subseq text pos trim-end)))
-                 (multiple-value-bind (chunk chunk-bytes truncated-p)
-                     (truncate-utf8-string seg (- max-bytes kept-bytes))
-                   (when truncated-p
-                     (error 'plan-budget-error
-                            :reason (format nil "Overlay read exceeds ~D-byte line/read budget" max-bytes)))
-                   (push chunk kept)
-                   (incf kept-bytes (1+ chunk-bytes)))))
+               (let* ((seg (subseq text pos trim-end))
+                      (seg-bytes (utf8-byte-length seg max-bytes))
+                      (added (+ seg-bytes (if kept 1 0))))
+                 (when (> (+ kept-bytes added) max-bytes)
+                   (error 'plan-budget-error
+                          :reason (format nil "Overlay read exceeds ~D-byte line/read budget" max-bytes)))
+                 (push seg kept)
+                 (incf kept-count)
+                 (incf kept-bytes added)))
              (if nl
                  (setf pos (1+ nl))
                  (return)))
@@ -451,13 +455,18 @@ Returns (values VALUE HANDLED-P)."
              (let* ((args (plan-call-args call))
                     (path (getf args :path)))
                (multiple-value-bind (val found-p)
-                   (overlay-lookup config path root)
+                   (overlay-lookup config path root ctx)
                  (case op
                    (:read-file
                     (if (and found-p (stringp val))
                         (let ((off (max 1 (or (getf args :offset) 1)))
-                              (lim (min 2000 (max 1 (or (getf args :limit) 2000)))))
-                          (return (values (slice-string-lines val off lim (* 2 1024 1024)) t)))
+                              (raw-lim (getf args :limit)))
+                          (when (and raw-lim (> raw-lim 2000))
+                            (error 'plan-validation-error
+                                   :reason (format nil "read-file :limit ~D exceeds maximum supported limit (2000)"
+                                                   raw-lim)))
+                          (let ((lim (max 1 (or raw-lim 2000))))
+                            (return (values (slice-string-lines val off lim (* 2 1024 1024)) t))))
                         (error 'plan-effect-error
                                :reason (format nil "Overlay miss for ~A (isolated from disk)" path))))
                    (:stat-file
@@ -493,26 +502,29 @@ Returns (values VALUE HANDLED-P)."
           (if (< avail need) start len)))))
 
 (defun read-forward-lines (stream offset limit max-bytes)
-  "Read lines forward from STREAM starting at 1-based OFFSET with strictly bounded memory."
+  "Read lines forward from STREAM starting at 1-based OFFSET with exact byte-budget checks."
   (let ((buf (make-array 8192 :element-type '(unsigned-byte 8)))
         (line-buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
         (line-no 1)
         (kept '())
+        (kept-count 0)
         (kept-bytes 0)
         (stop-early nil)
         (saw-any nil))
-    (flet ((flush-line (&optional truncated-p)
+    (flet ((flush-line ()
              (when (>= line-no offset)
-               (let* ((raw-len (length line-buf))
-                      (len (if truncated-p
-                               (trim-incomplete-utf8-tail line-buf raw-len)
-                               raw-len))
+               (let* ((len (length line-buf))
                       (trim-len (if (and (plusp len) (= (aref line-buf (1- len)) 13))
                                     (1- len)
-                                    len)))
+                                    len))
+                      (added (+ trim-len (if kept 1 0))))
+                 (when (> (+ kept-bytes added) max-bytes)
+                   (error 'plan-budget-error
+                          :reason (format nil "File read exceeds ~D-byte line/read budget" max-bytes)))
                  (push (octets-text line-buf 0 trim-len) kept)
-                 (incf kept-bytes (1+ trim-len))
-                 (when (or (>= (length kept) limit) (>= kept-bytes max-bytes))
+                 (incf kept-count)
+                 (incf kept-bytes added)
+                 (when (>= kept-count limit)
                    (setf stop-early t))))
              (setf (fill-pointer line-buf) 0)
              (incf line-no)))
@@ -527,13 +539,13 @@ Returns (values VALUE HANDLED-P)."
                      do (if (= byte 10)
                             (flush-line)
                             (when (>= line-no offset)
-                              (let ((remaining (- max-bytes kept-bytes)))
-                                (when (< (length line-buf) remaining)
-                                  (vector-push-extend byte line-buf))
-                                (when (>= (length line-buf) remaining)
-                                  (error 'plan-budget-error
-                                         :reason (format nil "File read exceeds ~D-byte line/read budget"
-                                                         max-bytes))))))))
+                              ;; Allow an exact-fit line (plus optional CR) before rejecting.
+                              (let ((avail (- max-bytes kept-bytes (if kept 1 0))))
+                                (if (<= (length line-buf) avail)
+                                    (vector-push-extend byte line-buf)
+                                    (error 'plan-budget-error
+                                           :reason (format nil "File read exceeds ~D-byte line/read budget"
+                                                           max-bytes))))))))
       (when (and (not stop-early) saw-any (plusp (length line-buf)))
         (flush-line))
       (format nil "~{~A~^~%~}" (nreverse kept)))))
@@ -542,18 +554,23 @@ Returns (values VALUE HANDLED-P)."
   "Read bounded lines forward from `:path' preserving blank lines; return (values TEXT STAMP)."
   (let* ((path (getf args :path))
          (offset (max 1 (or (getf args :offset) 1)))
-         (limit (min 2000 (max 1 (or (getf args :limit) 2000))))
-         (handled nil)
-         (text "")
-         (read-stamp nil))
-    (with-regular-file (stream stamp path)
-      (when (stamp-p stamp)
-        (setf handled t
-              read-stamp stamp
-              text (read-forward-lines stream offset limit (* 2 1024 1024)))))
-    (unless handled
-      (error 'plan-effect-error :reason (format nil "Cannot read file: ~A" path)))
-    (values text read-stamp)))
+         (raw-lim (getf args :limit)))
+    (when (and raw-lim (> raw-lim 2000))
+      (error 'plan-validation-error
+             :reason (format nil "read-file :limit ~D exceeds maximum supported limit (2000)"
+                             raw-lim)))
+    (let ((limit (max 1 (or raw-lim 2000)))
+          (handled nil)
+          (text "")
+          (read-stamp nil))
+      (with-regular-file (stream stamp path)
+        (when (stamp-p stamp)
+          (setf handled t
+                read-stamp stamp
+                text (read-forward-lines stream offset limit (* 2 1024 1024)))))
+      (unless handled
+        (error 'plan-effect-error :reason (format nil "Cannot read file: ~A" path)))
+      (values text read-stamp))))
 
 (defun exec-stat-file-op (args)
   "Return (values PLIST STAMP) describing the nanosecond file stamp of `:path'."

@@ -1017,10 +1017,11 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
   "Partition CALLS into conflict-free waves and attach idempotent dedup dependents.
 Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entries."
   (when (> (length calls) *agent-max-planned-calls*)
+    ;; Fall back to sequential single-call waves so ordering barriers are preserved in O(N).
     (return-from agent-plan-tool-waves
-      (list (mapcar (lambda (c)
-                      (cons c (and (member (agent-call-wire-id c) invalid :test #'string=) t)))
-                    calls))))
+      (mapcar (lambda (c)
+                (list (cons c (and (member (agent-call-wire-id c) invalid :test #'string=) t))))
+              calls)))
   (let ((waves (make-array 0 :adjustable t :fill-pointer 0))
         (seen (make-hash-table :test #'equal))
         (saw-barrier nil))
