@@ -797,12 +797,20 @@ Returns (values VALUE HANDLED-P)."
              (inner-threads (if multi 1 threads))
              (item-results
                (if multi
-                   (parallel-map
-                    (lambda (item)
-                      (execute-wave-item item registry cache executors
-                                         use-cache inner-threads by-id plan-root ctx strict-par saw-world))
-                    items
-                    :threads threads)
+                   (let ((budget-box (cons nil nil)))
+                     (handler-case
+                         (parallel-map
+                          (lambda (item)
+                            (handler-bind
+                                ((plan-budget-error
+                                   (lambda (e)
+                                     (sb-ext:compare-and-swap (car budget-box) nil e))))
+                              (execute-wave-item item registry cache executors
+                                                 use-cache inner-threads by-id plan-root ctx strict-par saw-world)))
+                          items
+                          :threads threads)
+                       (error (e)
+                         (error (or (car budget-box) e)))))
                    (mapcar (lambda (item)
                              (execute-wave-item item registry cache executors
                                                 use-cache threads by-id plan-root ctx strict-par saw-world))
@@ -882,13 +890,21 @@ Returns (values VALUE HANDLED-P)."
                              (plan-cache-bump-epoch cache))))
                      (plan-cache-bump-epoch cache)))))
            (if (> threads 1)
-               (parallel-map
-                (lambda (call)
-                  (multiple-value-bind (id val cached-p)
-                      (execute-single-call call registry cache executors use-cache by-id root ctx)
-                    (list id val cached-p)))
-                raw-members
-                :threads threads)
+               (let ((budget-box (cons nil nil)))
+                 (handler-case
+                     (parallel-map
+                      (lambda (call)
+                        (handler-bind
+                            ((plan-budget-error
+                               (lambda (e)
+                                 (sb-ext:compare-and-swap (car budget-box) nil e))))
+                          (multiple-value-bind (id val cached-p)
+                              (execute-single-call call registry cache executors use-cache by-id root ctx)
+                            (list id val cached-p))))
+                      raw-members
+                      :threads threads)
+                   (error (e)
+                     (error (or (car budget-box) e)))))
                (mapcar (lambda (call)
                          (multiple-value-bind (id val cached-p)
                              (execute-single-call call registry cache executors use-cache by-id root ctx)
@@ -934,7 +950,8 @@ Returns (values VALUE HANDLED-P)."
                    :reason (format nil "Execution registry spec for ~S differs from compiled snapshot"
                                    op))))))))
 
-(defun execute-plan (plan-or-sexp &key (root ".") (registry *default-op-registry* registry-supplied-p)
+(defun execute-plan (plan-or-sexp &key (root "." root-supplied-p)
+                                       (registry *default-op-registry* registry-supplied-p)
                                        (cache *kernel-plan-cache*) (use-cache t)
                                        executors (strict-par nil) (threads 4) max-bytes)
   "Compile (if needed) and execute PLAN-OR-SEXP across `lispm-kernel' parallel waves.
@@ -946,6 +963,12 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
          (eff-registry
            (if (compiled-plan-p plan-or-sexp)
                (let ((bound (compiled-plan-registry compiled)))
+                 (when root-supplied-p
+                   (unless (and (stringp root) (plusp (length root))
+                                (equal root (compiled-plan-root compiled)))
+                     (error 'plan-effect-error
+                            :reason (format nil "Compiled plan root ~S does not match requested :root ~S"
+                                            (compiled-plan-root compiled) root))))
                  (when (and registry-supplied-p bound)
                    (verify-registry-matches-snapshot compiled registry bound))
                  (when (and strict-par (not (compiled-plan-strict-par compiled)))

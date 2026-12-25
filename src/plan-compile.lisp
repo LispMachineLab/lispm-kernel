@@ -506,18 +506,19 @@
             ;; `canon-args' already normalized `:path' against ROOT; pass "." to avoid double-rooting.
             (raw-resource (if res-fn (funcall res-fn canon-args ".") :all))
             (handled-p (and spec (find (op-spec-effect spec) all-handlers :key #'first :test #'eq)))
+            (eff-handlers (when handled-p (list handled-p)))
             (resource (if (and (not handled-p)
                                spec
                                (eq (effect-domain (op-spec-effect spec)) :fs))
                           (resolve-disk-resource raw-resource)
                           raw-resource))
             (key (list* op (canonical-key-args canon-args)
-                        (when all-handlers (list :handlers all-handlers)))))
+                        (when eff-handlers (list :handlers eff-handlers)))))
        (make-plan-call (plan-call-id node) op canon-args
                        :canonical-key key
                        :resource resource
                        :effectful (plan-call-effectful node)
-                       :handlers all-handlers)))
+                       :handlers eff-handlers)))
     (plan-par
      (let* ((mapped (mapcar (lambda (c) (canonicalize-with-handlers c root registry handlers))
                             (plan-par-children node)))
