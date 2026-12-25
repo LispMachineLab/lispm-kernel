@@ -486,18 +486,22 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
   (body nil :type plan-node :read-only t))
 
 (defstruct (plan-retry (:include plan-node)
-                       (:constructor make-plan-retry (max-attempts body))
+                       (:constructor make-plan-retry (max-attempts body &optional compiled-body))
                        (:copier nil))
   "Idempotent retry combinator statically requiring idempotent descendants."
   (max-attempts 2 :type (integer 1 16) :read-only t)
-  (body nil :type plan-node :read-only t))
+  (body nil :type plan-node :read-only t)
+  (compiled-body nil :type t :read-only t))
 
 (defstruct (plan-fallback (:include plan-node)
-                          (:constructor make-plan-fallback (primary backup))
+                          (:constructor make-plan-fallback
+                              (primary backup &optional compiled-primary compiled-backup))
                           (:copier nil))
   "Recovery combinator running BACKUP if PRIMARY fails; requires rollback-safe PRIMARY."
   (primary nil :type plan-node :read-only t)
-  (backup nil :type plan-node :read-only t))
+  (backup nil :type plan-node :read-only t)
+  (compiled-primary nil :type t :read-only t)
+  (compiled-backup nil :type t :read-only t))
 
 (defstruct (plan-batch (:include plan-node)
                        (:constructor make-plan-batch (op merge-group members))

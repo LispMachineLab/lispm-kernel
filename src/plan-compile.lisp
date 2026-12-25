@@ -483,10 +483,19 @@
   (loop for (k v) on args by #'cddr
         append (list k (canonical-key-value v))))
 
+(defun wire-safe-value (val)
+  "Deep-copy VAL for serialization, rendering `plan-arg-ref' into its S-expression."
+  (cond
+    ((plan-arg-ref-p val) (clone-plan-value (plan-arg-ref-sexp val)))
+    ((stringp val) (copy-seq val))
+    ((vectorp val) (map 'vector #'wire-safe-value val))
+    ((consp val) (cons (wire-safe-value (car val)) (wire-safe-value (cdr val))))
+    (t val)))
+
 (defun wire-safe-args (args)
-  "Convert ARGS into a wire-printable plist, preserving vectors and rendering `plan-arg-ref' only."
+  "Convert ARGS into a wire-printable plist, deep-copying mutable values and rendering `plan-arg-ref'."
   (loop for (k v) on args by #'cddr
-        append (list k (if (plan-arg-ref-p v) (plan-arg-ref-sexp v) v))))
+        append (list k (wire-safe-value v))))
 
 (defun flatten-par-children (children)
   "Apply associativity law: (par (par a b) c) -> (par a b c)."
@@ -869,13 +878,16 @@ Signals `plan-type-error' if the combined graph contains a cycle."
       (values out merged))))
 
 (defun validate-recovery-item (item root registry strict-par saw-world)
-  "Recursively compile-check `plan-retry' or `plan-fallback' ITEM with SAW-WORLD context."
+  "Recursively compile-check `plan-retry' or `plan-fallback' ITEM and retain its schedule."
   (typecase item
     (plan-retry
-     (compile-canonical-node (plan-retry-body item) root registry strict-par '() saw-world))
+     (let ((sub (compile-canonical-node (plan-retry-body item) root registry strict-par '() saw-world)))
+       (make-plan-retry (plan-retry-max-attempts item) (plan-retry-body item) sub)))
     (plan-fallback
-     (compile-canonical-node (plan-fallback-primary item) root registry strict-par '() saw-world)
-     (compile-canonical-node (plan-fallback-backup item) root registry strict-par '() saw-world))))
+     (let ((sub-p (compile-canonical-node (plan-fallback-primary item) root registry strict-par '() saw-world))
+           (sub-b (compile-canonical-node (plan-fallback-backup item) root registry strict-par '() saw-world)))
+       (make-plan-fallback (plan-fallback-primary item) (plan-fallback-backup item) sub-p sub-b)))
+    (t item)))
 
 (defun compile-canonical-node (canon root registry strict-par effect-row &optional initial-world)
   "Schedule canonicalized CANON into waves, apply CSE alias rewriting and batch fusion."
@@ -898,8 +910,8 @@ Signals `plan-type-error' if the combined graph contains a cycle."
         (dolist (raw-item wave-items)
           (let ((item (rewrite-item-aliases raw-item alias-map)))
             (if (not (plan-call-p item))
-                (let ((leaves (item-leaf-calls item)))
-                  (validate-recovery-item item root registry strict-par saw-world)
+                (let* ((compiled-item (validate-recovery-item item root registry strict-par saw-world))
+                       (leaves (item-leaf-calls compiled-item)))
                   (incf original-calls (length leaves))
                   ;; Conservatively invalidate CSE bindings for any mutating leaf inside wrapper.
                   (dolist (leaf leaves)
@@ -908,7 +920,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                                  (not (find :world (plan-call-handlers leaf) :key #'first :test #'eq)))
                         (setf wave-has-world t))
                       (invalidate-seen-for-call seen leaf lspec)))
-                  (push item kept))
+                  (push compiled-item kept))
                 (progn
                   (incf original-calls)
                   (let* ((spec (find-op-spec (plan-call-op item) registry))

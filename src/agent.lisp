@@ -840,38 +840,42 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                           when c collect c))
                        (err-msg "BUDGET_EXCEEDED")
                        (err-len (length err-msg))
-                       (total-fanout (loop for c in batch-calls
-                                           sum (1+ (length (agent-call-dependents c)))))
-                       (remaining (max 0 (- *agent-max-batch-reply-chars* (* total-fanout err-len))))
                        (batch-err-text (unless (eq status :ok)
-                                         (agent-coerce-effect-text result))))
+                                         (agent-coerce-effect-text result)))
+                       (entries
+                         (loop for cid in batch-ids
+                               for call = (gethash cid (agent-turn-calls-by-id turn))
+                               when (and call (eq (agent-call-status call) :awaiting-effect))
+                                 collect
+                                 (let* ((wid (agent-call-wire-id call))
+                                        (unique-wire-p
+                                          (= 1 (count wid batch-calls
+                                                      :key #'agent-call-wire-id :test #'equal)))
+                                        (item (and items
+                                                   (agent-find-batch-reply-item items cid wid unique-wire-p)))
+                                        (raw-text (if item
+                                                      (agent-coerce-effect-text (getf item :result))
+                                                      (if (eq status :ok)
+                                                          "Malformed or missing item in :editor-read-batch reply."
+                                                          batch-err-text)))
+                                        (is-err (if item
+                                                    (not (eq (getf item :status :ok) :ok))
+                                                    t))
+                                        (fanout (1+ (length (agent-call-dependents call))))
+                                        (cost (* fanout (length raw-text)))
+                                        (reserve (min cost (* fanout err-len))))
+                                   (list call raw-text is-err cost reserve))))
+                       (total-reserve (loop for entry in entries sum (fifth entry)))
+                       (remaining (max 0 (- *agent-max-batch-reply-chars* total-reserve))))
                   (setf (agent-turn-dispatching turn) t)
                   (unwind-protect
-                       (dolist (cid batch-ids)
-                         (let ((call (gethash cid (agent-turn-calls-by-id turn))))
-                           (when (and call (eq (agent-call-status call) :awaiting-effect))
-                             (let* ((wid (agent-call-wire-id call))
-                                    (unique-wire-p
-                                      (= 1 (count wid batch-calls
-                                                  :key #'agent-call-wire-id :test #'equal)))
-                                    (item (and items
-                                               (agent-find-batch-reply-item items cid wid unique-wire-p)))
-                                    (raw-text (if item
-                                                  (agent-coerce-effect-text (getf item :result))
-                                                  (if (eq status :ok)
-                                                      "Malformed or missing item in :editor-read-batch reply."
-                                                      batch-err-text)))
-                                    (is-err (if item
-                                                (not (eq (getf item :status :ok) :ok))
-                                                t))
-                                    (fanout (1+ (length (agent-call-dependents call))))
-                                    (call-reserve (* fanout err-len))
-                                    (cost (* fanout (length raw-text))))
-                               (if (> cost (+ remaining call-reserve))
-                                   (agent-settle-call mgr actor call err-msg t)
-                                   (progn
-                                     (setf remaining (- (+ remaining call-reserve) cost))
-                                     (agent-settle-call mgr actor call raw-text is-err)))))))
+                       (dolist (entry entries)
+                         (destructuring-bind (call raw-text is-err cost reserve) entry
+                           (if (> cost (+ remaining reserve))
+                               (agent-settle-call mgr actor call err-msg t)
+                               (progn
+                                 (setf remaining (- (+ remaining reserve) cost))
+                                 (agent-settle-call mgr actor call raw-text is-err)))))
                     (when (eq (agent-actor-turn actor) turn)
                       (setf (agent-turn-dispatching turn) nil)))
                   (agent-refresh-acting-state actor)

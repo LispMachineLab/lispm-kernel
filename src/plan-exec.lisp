@@ -868,9 +868,11 @@ Returns (values VALUE HANDLED-P)."
     (nreverse triples)))
 
 (defun execute-subplan (node registry cache executors use-cache threads parent-by-id root parent-ctx
-                        &optional (strict-par nil) (saw-world nil))
-  "Compile and execute canonical recovery body NODE with isolated local results and staged patches."
-  (let* ((sub-compiled (compile-canonical-node node root registry strict-par '() saw-world))
+                        &optional (strict-par nil) (saw-world nil) compiled-subplan)
+  "Execute canonical recovery body NODE with isolated local results, reusing COMPILED-SUBPLAN when given."
+  (let* ((sub-compiled (if (compiled-plan-p compiled-subplan)
+                           compiled-subplan
+                           (compile-canonical-node node root registry strict-par '() saw-world)))
          (local-by-id (copy-result-table parent-by-id))
          (local-ctx (make-plan-exec-ctx
                      :max-bytes (and parent-ctx (plan-exec-ctx-max-bytes parent-ctx))
@@ -950,12 +952,14 @@ Returns (values VALUE HANDLED-P)."
                        raw-members)))))
     (plan-retry
      (let ((max-n (plan-retry-max-attempts item))
-           (body (plan-retry-body item)))
+           (body (plan-retry-body item))
+           (compiled-body (plan-retry-compiled-body item)))
        (loop for attempt from 1 to max-n
              do (checkpoint)
                 (handler-case
                     (return (execute-subplan body registry cache executors
-                                             use-cache threads by-id root ctx strict-par saw-world))
+                                             use-cache threads by-id root ctx strict-par saw-world
+                                             compiled-body))
                   (plan-budget-error (e)
                     (error e))
                   (error (e)
@@ -965,13 +969,15 @@ Returns (values VALUE HANDLED-P)."
      (checkpoint)
      (handler-case
          (execute-subplan (plan-fallback-primary item) registry cache executors
-                          use-cache threads by-id root ctx strict-par saw-world)
+                          use-cache threads by-id root ctx strict-par saw-world
+                          (plan-fallback-compiled-primary item))
        (plan-budget-error (e)
          (error e))
        (error ()
          (checkpoint)
          (execute-subplan (plan-fallback-backup item) registry cache executors
-                          use-cache threads by-id root ctx strict-par saw-world))))
+                          use-cache threads by-id root ctx strict-par saw-world
+                          (plan-fallback-compiled-backup item)))))
     ((or plan-par plan-seq)
      (execute-subplan item registry cache executors use-cache threads by-id root ctx strict-par saw-world))))
 
