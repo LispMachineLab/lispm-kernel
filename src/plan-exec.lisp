@@ -34,14 +34,34 @@
   "Maximum approximate bytes retained in a `plan-cache' before eviction.")
 
 (defparameter *plan-cache-max-item-bytes* (* 1 1024 1024)
-  "Single cache values larger than this byte cap are not retained.")
+  "Single cache entries (key + value) larger than this byte cap are not retained.")
 
-(defun estimate-cache-value-bytes (value)
-  "Return an approximate byte size for cached VALUE."
-  (cond
-    ((stringp value) (length value))
-    ((listp value) (* 64 (length value)))
-    (t 64)))
+(defparameter *plan-max-wire-bytes* (* 3 1024 1024)
+  "Aggregate byte budget for `:plan-run' wire payloads before scheduler serialization.")
+
+(defun estimate-datum-bytes (datum limit)
+  "Return approximate serialized byte size of DATUM, stopping once > LIMIT."
+  (let ((total 0))
+    (labels ((walk (x depth)
+               (when (> total limit)
+                 (return-from estimate-datum-bytes total))
+               (when (> depth 64)
+                 (incf total limit)
+                 (return-from estimate-datum-bytes total))
+               (cond
+                 ((stringp x) (incf total (+ 2 (length x))))
+                 ((symbolp x) (incf total (+ 2 (length (symbol-name x)))))
+                 ((numberp x) (incf total 16))
+                 ((consp x)
+                  (incf total 2)
+                  (walk (car x) (1+ depth))
+                  (walk (cdr x) (1+ depth)))
+                 ((vectorp x)
+                  (incf total 4)
+                  (loop for elem across x do (walk elem (1+ depth))))
+                 (t (incf total 64)))))
+      (walk datum 0)
+      total)))
 
 (defstruct (cache-entry (:constructor make-cache-entry (value stamp epoch &optional (bytes 64)))
                         (:copier nil))
@@ -84,12 +104,13 @@
                   (and (stringp kp) (path-prefix-p kp path)))))))
 
 (defun plan-cache-invalidate-path (cache path)
-  "Remove cached entries referencing PATH from CACHE and bump epoch."
+  "Remove cached entries referencing PATH from CACHE, updating retained bytes and epoch."
   (sb-thread:with-mutex ((plan-cache-lock cache))
     (maphash (lambda (k v)
-               (declare (ignore v))
                (when (cache-key-matches-path-p k path)
-                 (remhash k (plan-cache-entries cache))))
+                 (remhash k (plan-cache-entries cache))
+                 (setf (plan-cache-bytes cache)
+                       (max 0 (- (plan-cache-bytes cache) (cache-entry-bytes v))))))
              (plan-cache-entries cache))
     (incf (plan-cache-epoch cache)))
   t)
@@ -175,7 +196,10 @@ Returns (values VALUE HIT-P)."
                     (plan-cache-epoch cache))))
           (plan-cache-store-entry
            cache ckey
-           (make-cache-entry value st ep (estimate-cache-value-bytes value)))))))
+           (make-cache-entry
+            value st ep
+            (+ (estimate-datum-bytes ckey *plan-cache-max-item-bytes*)
+               (estimate-datum-bytes value *plan-cache-max-item-bytes*))))))))
   value)
 
 (defvar *kernel-plan-cache* (make-plan-cache)
@@ -202,7 +226,10 @@ Returns (values VALUE HIT-P)."
                 (plan-cache-epoch cache))))
       (plan-cache-store-entry
        cache key
-       (make-cache-entry value stamp ep (estimate-cache-value-bytes value)))))
+       (make-cache-entry
+        value stamp ep
+        (+ (estimate-datum-bytes key *plan-cache-max-item-bytes*)
+           (estimate-datum-bytes value *plan-cache-max-item-bytes*))))))
   value)
 
 (defun plan-cache-invalidate-kernel-path (path)
@@ -656,10 +683,15 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
   (destructuring-bind (&key plan (root ".") (use-cache t) strict-par (threads 4)) input
     (check-type threads (integer 1 32))
     (handler-case
-        (execute-plan plan
-                      :root (if (stringp root) root ".")
-                      :use-cache (and use-cache t)
-                      :strict-par (and strict-par t)
-                      :threads threads)
+        (let ((payload (execute-plan plan
+                                     :root (if (stringp root) root ".")
+                                     :use-cache (and use-cache t)
+                                     :strict-par (and strict-par t)
+                                     :threads threads)))
+          (when (> (estimate-datum-bytes payload *plan-max-wire-bytes*) *plan-max-wire-bytes*)
+            (error 'plan-effect-error
+                   :reason (format nil "Plan response exceeds ~D-byte wire budget"
+                                   *plan-max-wire-bytes*)))
+          payload)
       (plan-error (condition)
         (job-error "~A" condition)))))

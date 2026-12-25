@@ -907,9 +907,9 @@ editor and unknown tools route to `:editor' with `:ask'."
   (lispm-kernel/plan:make-op-spec
    :name :editor-read-fallback
    :host :editor
-   :effect :read-editor
-   :algebra '(:idempotent :commutative))
-  "Editor-domain read `op-spec' used when kernel fs reads route to Emacs for unsaved buffers.")
+   :effect :world)
+  "Conservative barrier `op-spec' when kernel fs reads route to Emacs for unsaved buffers,
+ensuring conflicts with both filesystem writes and editor buffer writes.")
 
 (defun agent-call-algebra-proxy (call root &optional unsaved-files)
   "Build (values PLAN-CALL OP-SPEC) for algebraic conflict and dedup analysis."

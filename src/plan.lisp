@@ -453,7 +453,7 @@
                :out-type :list
                :host :kernel
                :effect :read-fs
-               :algebra '(:idempotent :commutative :cacheable)
+               :algebra '(:idempotent :commutative)
                :resource-fn #'dir-resource)
               (make-op-spec
                :name :search-files
