@@ -856,29 +856,31 @@ Returns (values VALUE HANDLED-P)."
        (if batch-fn
            (let* ((members (mapcar (lambda (c) (resolve-plan-call c by-id root registry))
                                    raw-members))
-                  (vals (funcall batch-fn (mapcar #'plan-call-args members))))
-             (unless (and (listp vals) (= (length vals) (length members)))
-               (error 'plan-effect-error
-                      :reason (format nil "Batch executor for ~S returned ~D results for ~D members"
-                                      op (if (listp vals) (length vals) 0) (length members))))
-             (let ((spec (find-op-spec op registry)))
-               (dolist (val vals)
-                 (when spec
-                   (unless (value-matches-type-p val (op-spec-out-type spec))
-                     (error 'plan-type-error
-                            :op op
-                            :reason (format nil "Batch executor result ~S does not match output type ~S of ~S"
-                                            val (op-spec-out-type spec) op))))
-                 (record-exec-bytes ctx val))
-               (when (and cache spec (effect-write-p (op-spec-effect spec)))
+                  (spec (find-op-spec op registry))
+                  (write-op-p (and spec (effect-write-p (op-spec-effect spec)))))
+             (unwind-protect
+                  (let ((vals (funcall batch-fn (mapcar #'plan-call-args members))))
+                    (unless (and (listp vals) (= (length vals) (length members)))
+                      (error 'plan-effect-error
+                             :reason (format nil "Batch executor for ~S returned ~D results for ~D members"
+                                             op (if (listp vals) (length vals) 0) (length members))))
+                    (dolist (val vals)
+                      (when spec
+                        (unless (value-matches-type-p val (op-spec-out-type spec))
+                          (error 'plan-type-error
+                                 :op op
+                                 :reason (format nil "Batch executor result ~S does not match output type ~S of ~S"
+                                                 val (op-spec-out-type spec) op))))
+                      (record-exec-bytes ctx val))
+                    (mapcar (lambda (call val) (list (plan-call-id call) val nil)) members vals))
+               (when (and cache write-op-p)
                  (if (eq (op-spec-effect spec) :write-fs)
                      (dolist (member members)
                        (let ((res (plan-call-resource member)))
                          (if (stringp res)
                              (plan-cache-invalidate-path cache res)
                              (plan-cache-bump-epoch cache))))
-                     (plan-cache-bump-epoch cache))))
-             (mapcar (lambda (call val) (list (plan-call-id call) val nil)) members vals))
+                     (plan-cache-bump-epoch cache)))))
            (if (> threads 1)
                (parallel-map
                 (lambda (call)
@@ -949,16 +951,31 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                  (when (and strict-par (not (compiled-plan-strict-par compiled)))
                    (error 'plan-effect-error
                           :reason "Compiled plan was not validated with :strict-par t"))
-                 (dolist (assumption (compiled-plan-fs-assumptions compiled))
-                   (destructuring-bind (raw-path raw-res expected-res expected-dev-ino) assumption
-                     (let* ((cur-res (resolve-disk-resource raw-res))
-                            (st (file-stamp raw-path :follow t))
-                            (cur-dev-ino (and st (cons (stamp-device st) (stamp-inode st)))))
-                       (unless (and (equal cur-res expected-res)
-                                    (equal cur-dev-ino expected-dev-ino))
-                         (error 'plan-effect-error
-                                :reason (format nil "Compiled plan filesystem alias/inode changed for ~S; recompile plan"
-                                                raw-path))))))
+                 (let ((checked (make-hash-table :test #'equal))
+                       (res-memo (make-hash-table :test #'equal))
+                       (stamp-memo (make-hash-table :test #'equal)))
+                   (dolist (assumption (compiled-plan-fs-assumptions compiled))
+                     (unless (gethash assumption checked)
+                       (setf (gethash assumption checked) t)
+                       (destructuring-bind (raw-path raw-res expected-res expected-dev-ino) assumption
+                         (let* ((cur-res
+                                  (multiple-value-bind (hit found-p) (gethash raw-res res-memo)
+                                    (if found-p
+                                        hit
+                                        (setf (gethash raw-res res-memo)
+                                              (resolve-disk-resource raw-res)))))
+                                (cur-dev-ino
+                                  (multiple-value-bind (hit found-p) (gethash raw-path stamp-memo)
+                                    (if found-p
+                                        hit
+                                        (let ((st (file-stamp raw-path :follow t)))
+                                          (setf (gethash raw-path stamp-memo)
+                                                (and st (cons (stamp-device st) (stamp-inode st)))))))))
+                           (unless (and (equal cur-res expected-res)
+                                        (equal cur-dev-ino expected-dev-ino))
+                             (error 'plan-effect-error
+                                    :reason (format nil "Compiled plan filesystem alias/inode changed for ~S; recompile plan"
+                                                    raw-path))))))))
                  (or bound registry))
                (or (compiled-plan-registry compiled) registry)))
          (eff-strict-par (or strict-par (compiled-plan-strict-par compiled)))

@@ -866,16 +866,30 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                   (agent-maybe-finish-wave mgr actor))
                 (let ((call (gethash (agent-effect-call-id eff) (agent-turn-calls-by-id turn))))
                   (when (and call (eq (agent-call-status call) :awaiting-effect))
-                    (when (member status '(:cancelled :timeout) :test #'eq)
-                      (agent-abort-on-unconfirmed-mutation
-                       mgr actor turn eff
-                       (if (eq status :timeout) "mutation_timeout" "mutation_cancelled")
-                       (if (eq status :timeout)
-                           "ABORTED: prior editor mutation timed out without confirmed completion."
-                           "ABORTED: prior editor mutation was cancelled without confirmed completion.")))
-                    (agent-settle-call mgr actor call
-                                       (agent-coerce-effect-text result)
-                                       (not (eq status :ok))))))))))))
+                    (let* ((raw-text (agent-coerce-effect-text result))
+                           (is-err (not (eq status :ok)))
+                           (timed-out-p
+                             (or (eq status :timeout)
+                                 (and is-err (>= (agent-now) (agent-effect-deadline eff)))
+                                 (and (eq status :error)
+                                      (search "timed out" (string-downcase raw-text)))))
+                           (fanout (1+ (length (agent-call-dependents call))))
+                           (over-budget-p
+                             (and (> fanout 1)
+                                  (> (* fanout (length raw-text)) *agent-max-batch-reply-chars*))))
+                      (when (or timed-out-p (eq status :cancelled))
+                        (agent-abort-on-unconfirmed-mutation
+                         mgr actor turn eff
+                         (if timed-out-p "mutation_timeout" "mutation_cancelled")
+                         (if timed-out-p
+                             "ABORTED: prior editor mutation timed out without confirmed completion."
+                             "ABORTED: prior editor mutation was cancelled without confirmed completion.")))
+                      (if over-budget-p
+                          (agent-settle-call
+                           mgr actor call
+                           "Editor reply exceeded maximum aggregate fan-out size budget (262144 chars)."
+                           t)
+                          (agent-settle-call mgr actor call raw-text is-err))))))))))))
 
 (defun agent-abort-on-unconfirmed-mutation (mgr actor turn eff stop-reason reason-msg)
   "Abort queued waves and block auto-continue when an experimental mutating effect is unconfirmed."
@@ -928,6 +942,12 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
   (case (first cmd)
     (:agent-start
      (destructuring-bind (session config) (rest cmd)
+       (let* ((existing (gethash session (agent-manager-actors mgr)))
+              (active-turn (and existing (agent-actor-turn existing)))
+              (new-root (getf config :root)))
+         (when (and active-turn new-root
+                    (not (equal new-root (agent-turn-root active-turn))))
+           (agent-cmd-cancel mgr existing "Workspace root changed during active turn.")))
        (let ((actor (agent-ensure-actor mgr session config)))
          (agent-emit-turn-event mgr actor (list :type :session-ready :dialect (agent-actor-dialect actor))))))
     (:agent-turn
