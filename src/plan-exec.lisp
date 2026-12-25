@@ -185,18 +185,6 @@ Traverses proper list tails iteratively at the same nesting depth."
 (defparameter *plan-cache-freshness-seconds* 2
   "Minimum age in seconds for both mtime and ctime before trusting a file stamp for reuse.")
 
-(defun volatile-pseudo-path-p (path)
-  "Return true when PATH or its resolved target lies under `/proc', `/sys', or `/dev'."
-  (labels ((pseudo-p (p)
-             (and (stringp p)
-                  (or (path-prefix-p "/proc" p)
-                      (path-prefix-p "/sys" p)
-                      (path-prefix-p "/dev" p)))))
-    (and (stringp path)
-         (or (pseudo-p path)
-             (let ((resolved (resolve-disk-path-with-ancestor path)))
-               (and (stringp resolved) (pseudo-p resolved)))))))
-
 (defun stamp-safe-for-reuse-p (st &optional path value)
   "Return true when ST is safe to trust for stamp-validated caching."
   (and (stamp-p st)
@@ -449,12 +437,12 @@ Returns (values VALUE HANDLED-P)."
                       :op op
                       :reason (format nil ":mock value ~S does not match output type ~S of ~S"
                                       config (op-spec-out-type spec) op)))
-             (return (values config t)))
+             (return (values (clone-plan-value config) t)))
             (:stage-patch
              (let ((patch (list :id (plan-call-id call)
                                 :op op
-                                :path (plan-call-resource call)
-                                :args (plan-call-args call))))
+                                :path (clone-plan-value (plan-call-resource call))
+                                :args (clone-plan-value (plan-call-args call)))))
                (record-exec-bytes ctx patch)
                (record-staged-patch ctx patch)
                (return (values t t))))

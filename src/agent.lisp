@@ -521,26 +521,31 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
          (wave-entries (pop (agent-turn-pending-waves turn))))
     (when (and turn wave-entries)
       ;; Re-check current session tool policy for queued waves in case agent-start updated policies;
-      ;; detach deduplicated dependents if the updated policy no longer allows automatic execution.
+      ;; never relax an existing approval requirement across context changes, and detach
+      ;; deduplicated dependents if the updated policy no longer allows automatic execution.
       (let ((expanded '()))
         (dolist (entry wave-entries)
-          (let ((call (car entry)))
+          (let* ((call (car entry))
+                 (old-approval (agent-call-approval call)))
             (multiple-value-bind (host approval reasons)
                 (agent-classify-tool (agent-actor-tool-policies actor) (agent-call-name call))
-              (setf (agent-call-host call) host
-                    (agent-call-approval call) approval
-                    (agent-call-reasons call) reasons)
-              (push entry expanded)
-              (when (and (agent-call-dependents call)
-                         (not (eq approval :auto)))
-                (let ((deps (agent-call-dependents call)))
-                  (setf (agent-call-dependents call) '())
-                  (dolist (dep deps)
-                    (setf (agent-call-dedup-of dep) nil
-                          (agent-call-host dep) host
-                          (agent-call-approval dep) approval
-                          (agent-call-reasons dep) reasons)
-                    (push (cons dep nil) expanded)))))))
+              (let ((eff-approval (cond ((or (eq old-approval :deny) (eq approval :deny)) :deny)
+                                        ((or (eq old-approval :ask) (eq approval :ask)) :ask)
+                                        (t :auto))))
+                (setf (agent-call-host call) host
+                      (agent-call-approval call) eff-approval
+                      (agent-call-reasons call) reasons)
+                (push entry expanded)
+                (when (and (agent-call-dependents call)
+                           (not (eq eff-approval :auto)))
+                  (let ((deps (agent-call-dependents call)))
+                    (setf (agent-call-dependents call) '())
+                    (dolist (dep deps)
+                      (setf (agent-call-dedup-of dep) nil
+                            (agent-call-host dep) host
+                            (agent-call-approval dep) eff-approval
+                            (agent-call-reasons dep) reasons)
+                      (push (cons dep nil) expanded))))))))
         (setf wave-entries (nreverse expanded)))
       (let* ((batch-enabled (and (agent-turn-experimental-plan turn)
                                  (agent-actor-batch-editor-reads actor)))
@@ -555,7 +560,13 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
         (unwind-protect
              (progn
                (when use-batch
-                 (agent-dispatch-editor-read-batch mgr actor batch-calls))
+                 ;; Cap each editor-read-batch RPC to 8 calls to bound editor thread work.
+                 (loop for rest = batch-calls then (nthcdr 8 rest)
+                       while rest
+                       for chunk = (loop for c in rest repeat 8 collect c)
+                       do (if (> (length chunk) 1)
+                              (agent-dispatch-editor-read-batch mgr actor chunk)
+                              (agent-dispatch-editor-effect mgr actor (first chunk)))))
                (dolist (entry wave-entries)
                  (let ((call (car entry))
                        (inv-p (cdr entry)))

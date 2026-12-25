@@ -812,9 +812,16 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                          (eff (op-spec-effect spec))
                          (ckey (plan-call-canonical-key item))
                          (fs-after-world (and saw-world (eq eff :read-fs)))
-                         (prior (and (op-idempotent-p spec)
-                                     (not fs-after-world)
-                                     (gethash ckey seen))))
+                         (volatile-read
+                           (and (eq eff :read-fs)
+                                (not (find :read-fs (plan-call-handlers item) :key #'first :test #'eq))
+                                (or (not (stringp (plan-call-resource item)))
+                                    (volatile-pseudo-path-p (plan-call-resource item))
+                                    (volatile-pseudo-path-p (getf (plan-call-args item) :path)))))
+                         (can-cse (and (op-idempotent-p spec)
+                                       (not fs-after-world)
+                                       (not volatile-read)))
+                         (prior (and can-cse (gethash ckey seen))))
                     (if prior
                         (progn
                           (incf deduped)
@@ -828,7 +835,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                                      (not (find :world (plan-call-handlers item) :key #'first :test #'eq)))
                             (setf wave-has-world t))
                           (invalidate-seen-for-call seen item spec)
-                          (when (and (op-idempotent-p spec) (not fs-after-world))
+                          (when can-cse
                             (setf (gethash ckey seen) (cons item spec)))
                           (push item kept))))))))
         (when wave-has-world
@@ -879,11 +886,13 @@ Signals `plan-type-error' if the combined graph contains a cycle."
 (defun compile-plan (sexp &key (root ".") (registry *default-op-registry*) (strict-par nil))
   "Compile surface SEXP into a typed, effect-checked, deduplicated, wave-scheduled `compiled-plan'."
   (let* ((*plan-fs-id-cache* (or *plan-fs-id-cache* (make-hash-table :test #'equal)))
-         (ast (parse-plan sexp))
+         (snap-sexp (clone-plan-value sexp))
+         (snap-root (copy-seq root))
+         (ast (parse-plan snap-sexp))
          (checked (type-check-plan ast :registry registry))
          (effect-row (infer-effect-row checked :registry registry))
-         (canon (canonicalize-plan checked :root root :registry registry)))
-    (compile-canonical-node canon root registry strict-par effect-row)))
+         (canon (canonicalize-plan checked :root snap-root :registry registry)))
+    (compile-canonical-node canon snap-root registry strict-par effect-row)))
 
 ;;;; S-expression serialization (wire-safe for Emacs)
 

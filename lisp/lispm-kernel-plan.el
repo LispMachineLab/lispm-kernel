@@ -287,6 +287,8 @@ is `:ok' or `:error'.  When DISPATCH-FN is nil, a built-in handler serves
 once to RUNTIME with `lispm-kernel-agent-effect-reply'."
   (let* ((items (plist-get payload :items))
          (runner (or dispatch-fn #'lispm-kernel-plan--default-editor-read))
+         (max-total-chars 262144)
+         (used-chars 0)
          (replies
           (mapcar
            (lambda (item)
@@ -295,9 +297,17 @@ once to RUNTIME with `lispm-kernel-agent-effect-reply'."
                     (tool (plist-get item :tool))
                     (input-json (or (plist-get item :input-json) "{}"))
                     (outcome
-                     (condition-case err
-                         (funcall runner tool input-json)
-                       (error (cons :error (error-message-string err))))))
+                     (if (>= used-chars max-total-chars)
+                         (cons :error "Editor read batch output budget exceeded")
+                       (condition-case err
+                           (let ((res (funcall runner tool input-json)))
+                             (if (and (stringp (cdr res))
+                                      (> (+ used-chars (length (cdr res))) max-total-chars))
+                                 (cons :error "Editor read batch output budget exceeded")
+                               (when (stringp (cdr res))
+                                 (setq used-chars (+ used-chars (length (cdr res)))))
+                               res))
+                         (error (cons :error (error-message-string err)))))))
                (list :call-id call-id
                      :key key
                      :status (car outcome)

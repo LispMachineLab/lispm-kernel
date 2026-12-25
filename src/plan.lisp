@@ -297,21 +297,39 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink."
           (ib (cached-file-dev-inode path-b)))
       (and (consp ia) (consp ib) (equal ia ib)))))
 
+(defun volatile-pseudo-path-p (path)
+  "Return true when PATH or its resolved target lies under `/proc', `/sys', or `/dev'."
+  (labels ((pseudo-p (p)
+             (and (stringp p)
+                  (or (path-prefix-p "/proc" p)
+                      (path-prefix-p "/sys" p)
+                      (path-prefix-p "/dev" p)))))
+    (and (stringp path)
+         (or (pseudo-p path)
+             (let ((resolved (resolve-disk-path-with-ancestor path)))
+               (and (stringp resolved) (pseudo-p resolved)))))))
+
+(defun path-fold-key (s)
+  "Return Unicode-NFD + case-folded comparison key for filesystem path string S."
+  (if (every (lambda (ch) (< (char-code ch) 128)) s)
+      (string-downcase s)
+      (string-downcase (sb-unicode:normalize-string s :nfd))))
+
 (defun path-prefix-ci-p (prefix path)
-  "Case-insensitive counterpart of `path-prefix-p'."
+  "Case- and Unicode-normalization-insensitive counterpart of `path-prefix-p'."
   (and (stringp prefix) (stringp path)
-       (let ((p (string-right-trim "/" prefix))
-             (q (string-right-trim "/" path)))
-         (or (string-equal p q)
+       (let ((p (path-fold-key (string-right-trim "/" prefix)))
+             (q (path-fold-key (string-right-trim "/" path))))
+         (or (string= p q)
              (and (plusp (length p))
                   (> (length q) (length p))
-                  (string-equal p q :end2 (length p))
+                  (string= p q :end2 (length p))
                   (char= (char q (length p)) #\/))))))
 
 (defun resources-overlap-p (res-a res-b &key check-disk)
   "Return true when resource keys RES-A and RES-B may alias.
 When CHECK-DISK is non-nil, also checks device/inode hard links and conservatively
-treats case-equivalent filesystem paths as potentially aliasing (e.g. APFS/casefold)."
+treats case/Unicode-equivalent filesystem paths as potentially aliasing (e.g. APFS/casefold)."
   (let ((pa (resource-path-string res-a))
         (pb (resource-path-string res-b)))
     (cond
@@ -340,7 +358,7 @@ treats case-equivalent filesystem paths as potentially aliasing (e.g. APFS/casef
              (and check-disk
                   (or (same-existing-file-p res-a res-b)
                       (and (stringp res-a) (stringp res-b)
-                           (string-equal res-a res-b)))))))))
+                           (string= (path-fold-key res-a) (path-fold-key res-b))))))))))
 
 (defun canonical-effect-row (effects)
   "Return a fresh sorted deduplicated Effect Row excluding `:pure'."
@@ -556,8 +574,25 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                (return-from utf8-byte-length bytes)))
     bytes))
 
+(defun tramp-qualified-path-p (path)
+  "Return true when PATH looks like an unresolved Emacs TRAMP path (`/method:host:local')."
+  (and (stringp path)
+       (>= (length path) 5)
+       (char= (char path 0) #\/)
+       (let* ((colon1 (position #\: path :start 1))
+              (slash2 (position #\/ path :start 1)))
+         (and colon1
+              (> colon1 1)
+              (or (null slash2) (< colon1 slash2))
+              (every (lambda (ch) (or (alpha-char-p ch) (digit-char-p ch) (char= ch #\-)))
+                     (subseq path 1 colon1))
+              (position #\: path :start (1+ colon1))))))
+
 (defun normalize-plan-path (root raw)
   "Resolve RAW path against ROOT lexically without filesystem side effects."
+  (when (tramp-qualified-path-p raw)
+    (error 'plan-validation-error
+           :reason (format nil "Unresolved TRAMP-qualified path ~S is not a local path" raw)))
   (when (and (stringp raw) (> (utf8-byte-length raw *plan-max-path-bytes*) *plan-max-path-bytes*))
     (error 'plan-validation-error
            :reason (format nil "Path exceeds ~D-byte limit" *plan-max-path-bytes*)))
@@ -779,20 +814,29 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                     :reason "REF accepts only optional `:field KEY'")))))
       val))
 
+(defparameter *plan-max-call-args* 64
+  "Maximum number of keyword arguments permitted in a single Plan IR call or option plist.")
+
 (defun normalize-arg-plist (raw-args)
   "Convert RAW-ARGS plist to a fresh plist with unique keyword keys and parsed refs."
   (unless (valid-plist-p raw-args)
     (error 'plan-syntax-error
            :form raw-args
            :reason "Call arguments must be a proper key-value plist"))
-  (let ((seen '()))
+  (let ((seen (make-hash-table :test #'eq))
+        (count 0))
     (loop for (k v) on raw-args by #'cddr
           for kw = (normalize-keyword k)
-          when (member kw seen :test #'eq)
-            do (error 'plan-syntax-error
+          do (incf count)
+             (when (> count *plan-max-call-args*)
+               (error 'plan-syntax-error
                       :form raw-args
-                      :reason (format nil "Duplicate argument key ~S" kw))
-          do (push kw seen)
+                      :reason (format nil "Argument count exceeds limit (~D)" *plan-max-call-args*)))
+             (when (gethash kw seen)
+               (error 'plan-syntax-error
+                      :form raw-args
+                      :reason (format nil "Duplicate argument key ~S" kw)))
+             (setf (gethash kw seen) t)
           append (list kw (parse-arg-value v)))))
 
 (defun parse-invocation-node (sexp tail effectful next-id-fn)
@@ -845,8 +889,20 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
   "Parse `(retry (:max N) BODY)'."
   (unless (= (length tail) 2)
     (error 'plan-syntax-error :form sexp :reason "RETRY expects ((:max N) BODY)"))
-  (let* ((opts (normalize-arg-plist (first tail)))
-         (max-n (or (getf opts :max) 2)))
+  (let ((opts (normalize-arg-plist (first tail)))
+        (has-max nil)
+        (max-n 2))
+    (loop for (k v) on opts by #'cddr
+          do (cond ((eq k :max)
+                    (setf has-max t max-n v))
+                   (t
+                    (error 'plan-syntax-error
+                           :form sexp
+                           :reason (format nil "Unknown RETRY option ~S" k)))))
+    (when (and has-max (not (and (integerp max-n) (<= 1 max-n 16))))
+      (error 'plan-syntax-error
+             :form sexp
+             :reason "RETRY :max must be an integer in [1, 16]"))
     (unless (and (integerp max-n) (<= 1 max-n 16))
       (error 'plan-syntax-error
              :form sexp
