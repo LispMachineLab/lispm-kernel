@@ -116,8 +116,14 @@
   (check-type out-type value-type-tag)
   (check-type host host-kind)
   (check-type effect effect-kind)
-  (dolist (field in-schema)
-    (check-type field arg-spec))
+  (let ((seen-keys '()))
+    (dolist (field in-schema)
+      (check-type field arg-spec)
+      (let ((k (arg-spec-key field)))
+        (when (member k seen-keys :test #'eq)
+          (error 'plan-validation-error
+                 :reason (format nil "Operator ~S declares duplicate input schema key ~S" name k)))
+        (push k seen-keys))))
   (dolist (prop algebra)
     (check-type prop algebra-prop))
   (when (and (member :pure algebra :test #'eq)
@@ -133,6 +139,16 @@
                  :algebra (copy-list algebra)
                  :resource-fn resource-fn
                  :merge-key-fn merge-key-fn))
+
+(defun schemas-compatible-p (schema-a schema-b)
+  "Return true when input schemas SCHEMA-A and SCHEMA-B declare the same unique keys, types, and required flags."
+  (and (= (length schema-a) (length schema-b))
+       (every (lambda (a)
+                (let ((b (find (arg-spec-key a) schema-b :key #'arg-spec-key :test #'eq)))
+                  (and b
+                       (eq (arg-spec-type a) (arg-spec-type b))
+                       (eq (arg-spec-required a) (arg-spec-required b)))))
+              schema-a)))
 
 ;;;; Semantic algebraic predicates & Effect Row set algebra
 
@@ -423,7 +439,7 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
 
 (defstruct (plan-call (:include plan-node)
                       (:constructor make-plan-call
-                          (id op args &key canonical-key resource effectful handlers))
+                          (id op args &key canonical-key resource lexical-resource effectful handlers))
                       (:copier nil))
   "A single typed operator invocation (`call' when pure, `perform' when effectful)."
   (id "" :type string :read-only t)
@@ -431,6 +447,7 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
   (args '() :type list :read-only t)
   (canonical-key nil :type t :read-only t)
   (resource nil :type t :read-only t)
+  (lexical-resource nil :type t :read-only t)
   (effectful nil :type boolean :read-only t)
   (handlers '() :type list :read-only t))
 
@@ -573,9 +590,14 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
       ;; Emacs indirect buffers can alias distinct buffer names; editor writes conflict with any editor access.
       ((eq (effect-domain eff-a) :editor) t)
       (t (let* ((is-fs (eq (effect-domain eff-a) :fs))
-                (disk-p (and is-fs (not handled-a) (not handled-b))))
-           (resources-overlap-p (plan-call-resource call-a)
-                                (plan-call-resource call-b)
+                (disk-p (and is-fs (not handled-a) (not handled-b)))
+                (res-a (if disk-p
+                           (plan-call-resource call-a)
+                           (or (plan-call-lexical-resource call-a) (plan-call-resource call-a))))
+                (res-b (if disk-p
+                           (plan-call-resource call-b)
+                           (or (plan-call-lexical-resource call-b) (plan-call-resource call-b)))))
+           (resources-overlap-p res-a res-b
                                 :check-disk disk-p
                                 :fs-p is-fs))))))
 

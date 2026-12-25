@@ -863,10 +863,11 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                     (fanout (1+ (length (agent-call-dependents call))))
                                     (cost (* fanout (length raw-text))))
                                (if (> cost remaining)
-                                   (agent-settle-call
-                                    mgr actor call
-                                    "Editor read batch reply exceeded maximum aggregate size budget (262144 chars)."
-                                    t)
+                                   (let* ((err-msg "Editor read batch reply exceeded maximum aggregate size budget (262144 chars).")
+                                          (err-cost (* fanout (length err-msg)))
+                                          (final-err (if (<= err-cost remaining) err-msg "BUDGET_EXCEEDED")))
+                                     (setf remaining (max 0 (- remaining (* fanout (length final-err)))))
+                                     (agent-settle-call mgr actor call final-err t))
                                    (progn
                                      (decf remaining cost)
                                      (agent-settle-call mgr actor call raw-text is-err)))))))

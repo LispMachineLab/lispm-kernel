@@ -741,16 +741,6 @@ Returns (values VALUE HANDLED-P)."
       (maphash (lambda (k v) (setf (gethash k dst) v)) src))
     dst))
 
-(defun schemas-compatible-p (schema-a schema-b)
-  "Return true when input schemas SCHEMA-A and SCHEMA-B declare the same keys, types, and required flags."
-  (and (= (length schema-a) (length schema-b))
-       (every (lambda (a)
-                (let ((b (find (arg-spec-key a) schema-b :key #'arg-spec-key :test #'eq)))
-                  (and b
-                       (eq (arg-spec-type a) (arg-spec-type b))
-                       (eq (arg-spec-required a) (arg-spec-required b)))))
-              schema-a)))
-
 (defun execute-single-call (call registry cache executors use-cache &optional by-id (root ".") ctx)
   "Execute CALL through handlers, cache, or executor; return (values ID VALUE CACHED-P)."
   (let* ((effective (if by-id (resolve-plan-call call by-id root registry) call))
@@ -1071,19 +1061,24 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
              (val (gethash target by-id)))
         (setf (gethash id by-id) val)
         (push id ordered-ids)))
-    (let ((results (loop for id in (nreverse ordered-ids)
-                         collect (list :id id :value (gethash id by-id))))
-          (cstats (compiled-plan-stats compiled)))
-      (list :ok t
-            :effect-row (compiled-plan-effect-row compiled)
-            :staged-patches (nreverse (copy-list (plan-exec-ctx-staged-patches ctx)))
-            :results results
-            :stats (list :original-calls (getf cstats :original-calls 0)
-                         :executed executed
-                         :cache-hits cache-hits
-                         :deduped (+ (getf cstats :deduped 0) sub-deduped)
-                         :merged (getf cstats :merged 0)
-                         :waves (getf cstats :waves 0))))))
+    (let* ((results (loop for id in (nreverse ordered-ids)
+                          collect (list :id id :value (gethash id by-id))))
+           (cstats (compiled-plan-stats compiled))
+           (response
+             (list :ok t
+                   :effect-row (compiled-plan-effect-row compiled)
+                   :staged-patches (nreverse (copy-list (plan-exec-ctx-staged-patches ctx)))
+                   :results results
+                   :stats (list :original-calls (getf cstats :original-calls 0)
+                                :executed executed
+                                :cache-hits cache-hits
+                                :deduped (+ (getf cstats :deduped 0) sub-deduped)
+                                :merged (getf cstats :merged 0)
+                                :waves (getf cstats :waves 0)))))
+      (when (and max-bytes (> (estimate-datum-bytes response max-bytes) max-bytes))
+        (error 'plan-budget-error
+               :reason (format nil "Plan response exceeds ~D-byte wire budget" max-bytes)))
+      response)))
 
 ;;;; Kernel wire jobs (:plan-compile and :plan-run)
 

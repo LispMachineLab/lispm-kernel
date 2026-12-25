@@ -396,9 +396,13 @@
                                          (arg-spec-type field) key val)))
                 (when (and (eq op :read-file) (eq key :limit)
                            (integerp val)
-                           (eq (op-spec-host spec) :kernel)
-                           (eq (op-spec-effect spec) :read-fs)
-                           (eq (op-spec-out-type spec) :string)
+                           (let ((builtin (find-op-spec :read-file *default-op-registry*)))
+                             (and builtin
+                                  (eq (op-spec-host spec) (op-spec-host builtin))
+                                  (eq (op-spec-effect spec) (op-spec-effect builtin))
+                                  (eq (op-spec-out-type spec) (op-spec-out-type builtin))
+                                  (schemas-compatible-p (op-spec-in-schema spec)
+                                                        (op-spec-in-schema builtin))))
                            (> val 2000))
                   (error 'plan-type-error
                          :op op :field key
@@ -524,6 +528,7 @@
        (make-plan-call (plan-call-id node) op canon-args
                        :canonical-key key
                        :resource resource
+                       :lexical-resource raw-resource
                        :effectful (plan-call-effectful node)
                        :handlers eff-handlers)))
     (plan-par
