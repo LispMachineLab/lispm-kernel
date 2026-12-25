@@ -198,6 +198,7 @@
            #:plan-budget-error
            #:plan-validation-error
            #:volatile-pseudo-path-p
+           #:effect-domain
            ;; Operator specification & registry
            #:arg-spec
            #:make-arg-spec

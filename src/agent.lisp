@@ -351,19 +351,18 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
           (agent-dispatch-editor-effect mgr actor call)))))
 
 (defun agent-refresh-acting-state (actor)
-  "Update ACTOR's high-level FSM state from its remaining pending calls."
+  "Update ACTOR's high-level FSM state from its active wave (or all calls if unpartitioned)."
   (let ((turn (agent-actor-turn actor)))
     (when (and turn
                (member (agent-actor-state actor)
                        '(:acting :awaiting-approval :awaiting-effect)))
-      (setf (agent-actor-state actor)
-            (cond ((some (lambda (c) (eq (agent-call-status c) :awaiting-approval))
-                         (agent-turn-calls turn))
-                   :awaiting-approval)
-                  ((some (lambda (c) (eq (agent-call-status c) :awaiting-effect))
-                         (agent-turn-calls turn))
-                   :awaiting-effect)
-                  (t :acting))))))
+      (let ((scope (or (agent-turn-active-wave turn) (agent-turn-calls turn))))
+        (setf (agent-actor-state actor)
+              (cond ((some (lambda (c) (eq (agent-call-status c) :awaiting-approval)) scope)
+                     :awaiting-approval)
+                    ((some (lambda (c) (eq (agent-call-status c) :awaiting-effect)) scope)
+                     :awaiting-effect)
+                    (t :acting)))))))
 
 (defun agent-collect-text (blocks)
   "Concatenate `:text' blocks from BLOCKS into a single reply string."
@@ -518,92 +517,92 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                 do (return candidate)))))
 
 (defun agent-launch-next-wave (mgr actor)
-  "Pop and launch the next scheduled algebraic wave on ACTOR's active turn."
-  (let* ((turn (agent-actor-turn actor))
-         (wave-entries (pop (agent-turn-pending-waves turn))))
-    (when (and turn wave-entries)
-      ;; Re-check current session tool policy for queued waves in case agent-start updated policies;
-      ;; never relax an existing approval requirement across context changes, and detach
-      ;; deduplicated dependents if the updated policy no longer allows automatic execution.
-      (let ((expanded '()))
-        (dolist (entry wave-entries)
-          (let* ((call (car entry))
-                 (old-host (agent-call-host call))
-                 (old-approval (agent-call-approval call))
-                 (old-reasons (agent-call-reasons call)))
-            (multiple-value-bind (host approval reasons)
-                (agent-classify-tool (agent-actor-tool-policies actor) (agent-call-name call))
-              (let ((eff-host (if (eq old-host :editor) :editor host))
-                    (eff-approval (cond ((or (eq old-approval :deny) (eq approval :deny)) :deny)
-                                        ((or (eq old-approval :ask) (eq approval :ask)) :ask)
-                                        (t :auto)))
-                    (eff-reasons (if (eq (cond ((or (eq old-approval :deny) (eq approval :deny)) :deny)
-                                               ((or (eq old-approval :ask) (eq approval :ask)) :ask)
-                                               (t :auto))
-                                         approval)
-                                     reasons
-                                     old-reasons)))
-                (setf (agent-call-host call) eff-host
-                      (agent-call-approval call) eff-approval
-                      (agent-call-reasons call) eff-reasons)
-                (push entry expanded)
-                (when (and (agent-call-dependents call)
-                           (or (not (eq eff-approval :auto))
-                               (not (eq eff-host old-host))))
-                  (let ((deps (agent-call-dependents call)))
-                    (setf (agent-call-dependents call) '())
-                    (dolist (dep deps)
-                      (setf (agent-call-dedup-of dep) nil
-                            (agent-call-host dep) eff-host
-                            (agent-call-approval dep) eff-approval
-                            (agent-call-reasons dep) eff-reasons)
-                      (push (cons dep nil) expanded))))))))
-        (setf wave-entries (nreverse expanded)))
-      (let* ((batch-enabled (and (agent-turn-experimental-plan turn)
-                                 (agent-actor-batch-editor-reads actor)))
-             (batch-calls
-               (when batch-enabled
-                 (loop for (call . inv-p) in wave-entries
-                       when (and (not inv-p) (agent-call-editor-read-batchable-p call))
-                         collect call)))
-             (use-batch (> (length batch-calls) 1)))
-        (setf (agent-turn-active-wave turn) (mapcar #'car wave-entries)
-              (agent-turn-dispatching turn) t)
-        (unwind-protect
-             (progn
-               (when use-batch
-                 ;; Cap each editor-read-batch RPC to 8 calls to bound editor thread work.
-                 (loop for rest = batch-calls then (nthcdr 8 rest)
-                       while rest
-                       for chunk = (loop for c in rest repeat 8 collect c)
-                       do (if (> (length chunk) 1)
-                              (agent-dispatch-editor-read-batch mgr actor chunk)
-                              (agent-dispatch-editor-effect mgr actor (first chunk)))))
-               (dolist (entry wave-entries)
-                 (let ((call (car entry))
-                       (inv-p (cdr entry)))
-                   (unless (and use-batch (member call batch-calls :test #'eq))
-                     (cond
-                       (inv-p
-                        (agent-settle-call
-                         mgr actor call
-                         "INVALID_JSON: the input of this call was not valid JSON. Make the call again." t))
-                       ((eq (agent-call-approval call) :deny)
-                        (agent-settle-call mgr actor call "Tool call denied by policy." t))
-                       ((eq (agent-call-approval call) :ask)
-                        (setf (agent-call-status call) :awaiting-approval)
-                        (agent-wire-emit mgr (list 'approval-request
-                                                   (agent-actor-session actor)
-                                                   (agent-call-id call)
-                                                   (agent-call-name call)
-                                                   (agent-call-input-json call)
-                                                   (agent-call-reasons call))))
-                       (t
-                        (agent-dispatch-call mgr actor call)))))))
-          (when (eq (agent-actor-turn actor) turn)
-            (setf (agent-turn-dispatching turn) nil)))
-        (agent-refresh-acting-state actor)
-        (agent-maybe-finish-wave mgr actor)))))
+  "Pop and launch scheduled algebraic waves iteratively until one awaits async completion."
+  (let ((turn (agent-actor-turn actor)))
+    (when turn
+      (setf (agent-turn-dispatching turn) t)
+      (unwind-protect
+           (loop while (and (eq (agent-actor-turn actor) turn)
+                            (consp (agent-turn-pending-waves turn)))
+                 do (let ((wave-entries (pop (agent-turn-pending-waves turn))))
+                      ;; Re-check current session tool policy for queued waves in case agent-start updated policies;
+                      ;; never relax an existing approval or editor-host restriction across context changes,
+                      ;; and detach deduplicated dependents if policy/host no longer permits automatic dedup.
+                      (let ((expanded '()))
+                        (dolist (entry wave-entries)
+                          (let* ((call (car entry))
+                                 (old-host (agent-call-host call))
+                                 (old-approval (agent-call-approval call))
+                                 (old-reasons (agent-call-reasons call)))
+                            (multiple-value-bind (host approval reasons)
+                                (agent-classify-tool (agent-actor-tool-policies actor) (agent-call-name call))
+                              (let* ((eff-host (if (eq old-host :editor) :editor host))
+                                     (eff-approval (cond ((or (eq old-approval :deny) (eq approval :deny)) :deny)
+                                                         ((or (eq old-approval :ask) (eq approval :ask)) :ask)
+                                                         (t :auto)))
+                                     (eff-reasons (if (eq eff-approval approval) reasons old-reasons)))
+                                (setf (agent-call-host call) eff-host
+                                      (agent-call-approval call) eff-approval
+                                      (agent-call-reasons call) eff-reasons)
+                                (push entry expanded)
+                                (when (and (agent-call-dependents call)
+                                           (or (not (eq eff-approval :auto))
+                                               (not (eq eff-host old-host))))
+                                  (let ((deps (agent-call-dependents call)))
+                                    (setf (agent-call-dependents call) '())
+                                    (dolist (dep deps)
+                                      (setf (agent-call-dedup-of dep) nil
+                                            (agent-call-host dep) eff-host
+                                            (agent-call-approval dep) eff-approval
+                                            (agent-call-reasons dep) eff-reasons)
+                                      (push (cons dep nil) expanded))))))))
+                        (setf wave-entries (nreverse expanded)))
+                      (let* ((batch-enabled (and (agent-turn-experimental-plan turn)
+                                                 (agent-actor-batch-editor-reads actor)))
+                             (batch-calls
+                               (when batch-enabled
+                                 (loop for (call . inv-p) in wave-entries
+                                       when (and (not inv-p) (agent-call-editor-read-batchable-p call))
+                                         collect call)))
+                             (use-batch (> (length batch-calls) 1)))
+                        (setf (agent-turn-active-wave turn) (mapcar #'car wave-entries))
+                        (when use-batch
+                          ;; Cap each editor-read-batch RPC to 8 calls to bound editor thread work.
+                          (loop for rest = batch-calls then (nthcdr 8 rest)
+                                while rest
+                                for chunk = (loop for c in rest repeat 8 collect c)
+                                do (if (> (length chunk) 1)
+                                       (agent-dispatch-editor-read-batch mgr actor chunk)
+                                       (agent-dispatch-editor-effect mgr actor (first chunk)))))
+                        (dolist (entry wave-entries)
+                          (let ((call (car entry))
+                                (inv-p (cdr entry)))
+                            (unless (and use-batch (member call batch-calls :test #'eq))
+                              (cond
+                                (inv-p
+                                 (agent-settle-call
+                                  mgr actor call
+                                  "INVALID_JSON: the input of this call was not valid JSON. Make the call again." t))
+                                ((eq (agent-call-approval call) :deny)
+                                 (agent-settle-call mgr actor call "Tool call denied by policy." t))
+                                ((eq (agent-call-approval call) :ask)
+                                 (setf (agent-call-status call) :awaiting-approval)
+                                 (agent-wire-emit mgr (list 'approval-request
+                                                            (agent-actor-session actor)
+                                                            (agent-call-id call)
+                                                            (agent-call-name call)
+                                                            (agent-call-input-json call)
+                                                            (agent-call-reasons call))))
+                                (t
+                                 (agent-dispatch-call mgr actor call))))))
+                        ;; Stop iterating once a wave has pending async calls; otherwise drain next wave immediately.
+                        (unless (every (lambda (c) (eq (agent-call-status c) :done))
+                                       (agent-turn-active-wave turn))
+                          (return)))))
+        (when (eq (agent-actor-turn actor) turn)
+          (setf (agent-turn-dispatching turn) nil)))
+      (agent-refresh-acting-state actor)
+      (agent-maybe-finish-wave mgr actor))))
 
 (defun agent-begin-tool-wave (mgr actor tool-blocks invalid)
   "Create, classify, algebraically schedule, and launch TOOL-BLOCKS for ACTOR."
@@ -987,6 +986,22 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                        :effect-id eid
                                        :call-id wire-cid
                                        :tool (agent-effect-tool eff))))
+        ;; If a mutating editor effect times out, Emacs may still be executing it;
+        ;; abort all queued later waves instead of releasing the mutation barrier.
+        (when (and (consp (agent-turn-pending-waves turn))
+                   (member (lispm-kernel/plan:op-spec-effect
+                            (agent-tool-plan-spec (agent-effect-tool eff)))
+                           '(:write-fs :write-editor :world)
+                           :test #'eq))
+          (let ((queued (agent-turn-pending-waves turn))
+                (abort-msg "ABORTED: prior editor mutation timed out; barrier not confirmed."))
+            (setf (agent-turn-pending-waves turn) '())
+            (dolist (wave queued)
+              (dolist (entry wave)
+                (let ((qcall (car entry)))
+                  (agent-record-call-settlement mgr actor qcall abort-msg t)
+                  (dolist (dep (agent-call-dependents qcall))
+                    (agent-record-call-settlement mgr actor dep abort-msg t)))))))
         (dolist (cid target-ids)
           (let ((call (gethash cid (agent-turn-calls-by-id turn))))
             (when (and call (eq (agent-call-status call) :awaiting-effect))

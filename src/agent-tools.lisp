@@ -956,20 +956,21 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
     (let* ((obj (agent-parse-json-object (agent-call-input-json call)))
          (pairs (sort (copy-list (lispm-kernel/json:json-object-pairs obj))
                       #'string< :key #'car))
+         (is-fs-domain (eq (lispm-kernel/plan:effect-domain (lispm-kernel/plan:op-spec-effect spec)) :fs))
          (is-search (string= name "search_files"))
          (raw-path (cdr (assoc "path" pairs :test #'string=)))
          (raw-buf (cdr (assoc "buffer" pairs :test #'string=)))
          (has-bracket-ref (or (and (stringp raw-path) (search "[[" raw-path))
                               (and (stringp raw-buf) (search "[[" raw-buf))))
          ;; Canonicalize non-search filesystem path once and reuse for both key and resource.
-         (resolved-path (when (and (not is-search) (stringp raw-path) (not has-bracket-ref))
+         (resolved-path (when (and is-fs-domain (not is-search) (stringp raw-path) (not has-bracket-ref))
                           (let ((res (agent-resolve-path root raw-path)))
                             (if resolve-symlinks
                                 (agent-canonicalize-with-ancestor res)
                                 res))))
          (norm-pairs (loop for (k . v) in pairs
                            collect (cons k (cond
-                                             ((and (string= k "path") (stringp v))
+                                             ((and is-fs-domain (string= k "path") (stringp v))
                                               (cond
                                                 ((and is-search (zerop (length v))) "")
                                                 (is-search (agent-resolve-path root v))

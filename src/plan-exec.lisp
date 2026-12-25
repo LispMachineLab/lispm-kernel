@@ -367,19 +367,35 @@ Returns (values VALUE HIT-P)."
       (dolist (p patches)
         (record-staged-patch parent p)))))
 
+(defparameter *plan-max-overlay-entries* 1024
+  "Maximum entries permitted in a single `:overlay' handler configuration.")
+
+(defparameter *plan-max-overlay-key-bytes* (* 1 1024 1024)
+  "Maximum aggregate normalized key bytes retained by a single `:overlay' index.")
+
 (defun build-overlay-index (config root)
-  "Build a normalized hash-table index for `:overlay' CONFIG under ROOT (first-match wins)."
+  "Build a bounded normalized hash-table index for `:overlay' CONFIG under ROOT (first-match wins)."
   (let ((tbl (make-hash-table :test #'equal))
-        (count 0))
+        (count 0)
+        (key-bytes 0))
     (dolist (entry config tbl)
       (when (zerop (logand count 255))
         (checkpoint))
       (incf count)
+      (when (> count *plan-max-overlay-entries*)
+        (error 'plan-budget-error
+               :reason (format nil "Overlay handler exceeds ~D-entry limit"
+                               *plan-max-overlay-entries*)))
       (when (consp entry)
         (let* ((k (car entry))
                (v (if (consp (cdr entry)) (cadr entry) (cdr entry)))
                (norm-k (and (stringp k) (normalize-plan-path root k))))
           (when (and norm-k (not (nth-value 1 (gethash norm-k tbl))))
+            (incf key-bytes (utf8-byte-length norm-k *plan-max-overlay-key-bytes*))
+            (when (> key-bytes *plan-max-overlay-key-bytes*)
+              (error 'plan-budget-error
+                     :reason (format nil "Overlay handler normalized keys exceed ~D-byte limit"
+                                     *plan-max-overlay-key-bytes*)))
             (setf (gethash norm-k tbl) v)))))))
 
 (defun overlay-lookup (config path root &optional ctx)
@@ -388,12 +404,10 @@ Returns (values VALUE HIT-P)."
     (if (not norm-target)
         (values nil nil)
         (let ((idx (if ctx
-                       (or (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
-                             (gethash config (plan-exec-ctx-overlay-cache ctx)))
-                           (let ((built (build-overlay-index config root)))
-                             (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
-                               (or (gethash config (plan-exec-ctx-overlay-cache ctx))
-                                   (setf (gethash config (plan-exec-ctx-overlay-cache ctx)) built)))))
+                       (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+                         (or (gethash config (plan-exec-ctx-overlay-cache ctx))
+                             (setf (gethash config (plan-exec-ctx-overlay-cache ctx))
+                                   (build-overlay-index config root))))
                        (build-overlay-index config root))))
           (gethash norm-target idx)))))
 
@@ -966,18 +980,48 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
 
 ;;;; Kernel wire jobs (:plan-compile and :plan-run)
 
+(defparameter *wire-builtin-ops* '(:echo :read-file :stat-file :list-dir)
+  "Operators with built-in kernel executors available to wire `:plan-compile'/`:plan-run' jobs.")
+
+(defun verify-wire-plan-executable (compiled)
+  "Reject unhandled operators in COMPILED that lack a built-in wire executor."
+  (let ((reg (or (compiled-plan-registry compiled) *builtin-op-registry*)))
+    (dolist (wave (compiled-plan-waves compiled))
+      (dolist (item (plan-wave-items wave))
+        (dolist (leaf (item-leaf-calls item))
+          (let* ((op (plan-call-op leaf))
+                 (spec (find-op-spec op reg))
+                 (eff (and spec (op-spec-effect spec)))
+                 (handled (and eff (find eff (plan-call-handlers leaf) :key #'first :test #'eq))))
+            (unless (or handled (member op *wire-builtin-ops* :test #'eq))
+              (error 'plan-effect-error
+                     :reason (format nil "Operator ~S is not executable by wire plan jobs without a handler"
+                                     op)))))))))
+
+(defun validate-wire-root (root supplied-p)
+  "Validate optional wire `:root'; return normalized root string or signal `plan-validation-error'."
+  (if (not supplied-p)
+      "."
+      (if (and (stringp root) (plusp (length root)))
+          root
+          (error 'plan-validation-error
+                 :reason (format nil "Invalid :root ~S; expected non-empty string" root)))))
+
 (define-job (plan-compile :class :cpu) (input)
   "Type-check, effect-check, canonicalize, deduplicate, fuse, and wave-schedule `:plan'.
 Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMENTAL_PLAN=1')."
   (unless *experimental-plan*
     (job-error "Experimental plan IR is disabled (pass --experimental-plan or set LISPM_KERNEL_EXPERIMENTAL_PLAN=1)"))
-  (destructuring-bind (&key plan (root ".") strict-par) input
+  (destructuring-bind (&key plan (root "." root-supplied-p) strict-par) input
     (handler-case
-        (let ((payload (compiled-plan-to-sexp
-                        (compile-plan plan :root (if (stringp root) root ".")
-                                      :strict-par (and strict-par t)))))
+        (let* ((eff-root (validate-wire-root root root-supplied-p))
+               (compiled (compile-plan plan :root eff-root
+                                       :strict-par (and strict-par t)))
+               (_ (verify-wire-plan-executable compiled))
+               (payload (compiled-plan-to-sexp compiled)))
+          (declare (ignore _))
           (when (> (estimate-datum-bytes payload *plan-max-wire-bytes*) *plan-max-wire-bytes*)
-            (error 'plan-effect-error
+            (error 'plan-budget-error
                    :reason (format nil "Compiled plan response exceeds ~D-byte wire budget"
                                    *plan-max-wire-bytes*)))
           payload)
@@ -989,17 +1033,22 @@ Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMEN
 Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMENTAL_PLAN=1')."
   (unless *experimental-plan*
     (job-error "Experimental plan IR is disabled (pass --experimental-plan or set LISPM_KERNEL_EXPERIMENTAL_PLAN=1)"))
-  (destructuring-bind (&key plan (root ".") (use-cache t) strict-par (threads 4)) input
+  (destructuring-bind (&key plan (root "." root-supplied-p) (use-cache t) strict-par (threads 4)) input
     (check-type threads (integer 1 32))
     (handler-case
-        (let ((payload (execute-plan plan
-                                     :root (if (stringp root) root ".")
-                                     :use-cache (and use-cache t)
-                                     :strict-par (and strict-par t)
-                                     :threads threads
-                                     :max-bytes *plan-max-wire-bytes*)))
+        (let* ((eff-root (validate-wire-root root root-supplied-p))
+               (compiled (compile-plan plan :root eff-root
+                                       :strict-par (and strict-par t)))
+               (_ (verify-wire-plan-executable compiled))
+               (payload (execute-plan compiled
+                                      :root eff-root
+                                      :use-cache (and use-cache t)
+                                      :strict-par (and strict-par t)
+                                      :threads threads
+                                      :max-bytes *plan-max-wire-bytes*)))
+          (declare (ignore _))
           (when (> (estimate-datum-bytes payload *plan-max-wire-bytes*) *plan-max-wire-bytes*)
-            (error 'plan-effect-error
+            (error 'plan-budget-error
                    :reason (format nil "Plan response exceeds ~D-byte wire budget"
                                    *plan-max-wire-bytes*)))
           payload)
