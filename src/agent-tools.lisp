@@ -921,20 +921,31 @@ editor and unknown tools route to `:editor' with `:ask'."
   "Conservative barrier `op-spec' when kernel fs reads route to Emacs for unsaved buffers,
 ensuring conflicts with both filesystem writes and editor buffer writes.")
 
-(defun agent-call-algebra-proxy (call root &optional unsaved-files (resolve-symlinks t))
+(defun agent-call-algebra-proxy (call root &optional unsaved-files (resolve-symlinks t) editor-mutated-p)
   "Build (values PLAN-CALL OP-SPEC) for algebraic conflict and dedup analysis."
   (let* ((name (agent-call-name call))
          (base-spec (agent-tool-plan-spec name))
          (routed-to-editor (and (eq (agent-call-host call) :kernel)
-                                (agent-call-needs-editor-p
-                                 root unsaved-files name (agent-call-input-json call))))
+                                (or (and editor-mutated-p
+                                         (eq (lispm-kernel/plan:op-spec-effect base-spec) :read-fs))
+                                    (agent-call-needs-editor-p
+                                     root unsaved-files name (agent-call-input-json call)))))
          (eff-host (if routed-to-editor :editor (agent-call-host call)))
          (editor-fs-read (and (eq eff-host :editor)
                               (eq (lispm-kernel/plan:op-spec-effect base-spec) :read-fs)))
          (spec (if editor-fs-read
                    *agent-editor-read-fallback-spec*
-                   base-spec))
-         (obj (agent-parse-json-object (agent-call-input-json call)))
+                   base-spec)))
+    ;; Opaque :world barriers are never deduplicated and conflict with everything;
+    ;; avoid synchronous filesystem canonicalization on the P_agents actor thread.
+    (when (eq (lispm-kernel/plan:op-spec-effect spec) :world)
+      (return-from agent-call-algebra-proxy
+        (values (lispm-kernel/plan:make-plan-call
+                 (agent-call-id call) (lispm-kernel/plan:op-spec-name spec) '()
+                 :canonical-key (list eff-host name (agent-call-input-json call))
+                 :resource :all)
+                spec)))
+    (let* ((obj (agent-parse-json-object (agent-call-input-json call)))
          (pairs (sort (copy-list (lispm-kernel/json:json-object-pairs obj))
                       #'string< :key #'car))
          (is-search (string= name "search_files"))
@@ -986,9 +997,9 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
     (values (lispm-kernel/plan:make-plan-call
              (agent-call-id call) (lispm-kernel/plan:op-spec-name spec) '()
              :canonical-key ckey :resource resource)
-            spec)))
+            spec))))
 
-(defun agent-plan-tool-waves (calls invalid root &optional unsaved-files)
+(defun agent-plan-tool-waves (calls invalid root &optional unsaved-files editor-mutated-p)
   "Partition CALLS into conflict-free waves and attach idempotent dedup dependents.
 Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entries."
   (let ((waves (make-array 0 :adjustable t :fill-pointer 0))
@@ -1001,7 +1012,7 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
                 (setf (aref waves 0) (append (aref waves 0) (list (list call nil nil inv-p))))
                 (vector-push-extend (list (list call nil nil inv-p)) waves))
             (multiple-value-bind (proxy spec)
-                (agent-call-algebra-proxy call root unsaved-files (not saw-barrier))
+                (agent-call-algebra-proxy call root unsaved-files (not saw-barrier) editor-mutated-p)
               (let* ((eff (lispm-kernel/plan:op-spec-effect spec))
                      (ckey (lispm-kernel/plan:plan-call-canonical-key proxy))
                      (has-bracket (search "[[" (agent-call-input-json call)))

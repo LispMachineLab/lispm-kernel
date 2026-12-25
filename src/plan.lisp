@@ -57,6 +57,12 @@
              (format stream "Plan effect error: ~A" (plan-error-reason c))))
   (:documentation "Signaled when an algebraic or effect-isolation constraint is violated."))
 
+(define-condition plan-validation-error (plan-error)
+  ()
+  (:report (lambda (c stream)
+             (format stream "Plan validation error: ~A" (plan-error-reason c))))
+  (:documentation "Signaled when an operator spec or plan argument fails validation."))
+
 ;;;; Types & operator specifications
 
 (deftype value-type-tag ()
@@ -208,12 +214,14 @@
 (defun resolve-disk-path-with-ancestor (path)
   "Resolve existing symlink aliases in PATH using native namestrings, walking up ancestors.
 Returns `:dangling' when PATH or an ancestor is a dangling symlink."
+  (checkpoint)
   (if (not (stringp path))
       path
       (let ((cur (string-right-trim "/" path))
             (suffix '()))
         (when (string= cur "") (setf cur "/"))
         (loop
+          (checkpoint)
           (let ((lst (ignore-errors (sb-posix:lstat cur))))
             (when (and lst
                        (sb-posix:s-islnk (sb-posix:stat-mode lst))
@@ -231,7 +239,21 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink."
                       (if (string= base "") "/" base))))))
           (let ((slash (position #\/ cur :from-end t)))
             (unless slash
-              (return path))
+              ;; Resolve implicit current-directory ancestor for missing relative paths.
+              (let* ((cwd-pn (ignore-errors (probe-file #p".")))
+                     (base (and cwd-pn
+                                (string-right-trim "/" (sb-ext:native-namestring cwd-pn))))
+                     (tail (if (and (plusp (length cur)) (string/= cur "."))
+                               (cons cur suffix)
+                               suffix)))
+                (return
+                  (if base
+                      (if tail
+                          (if (string= base "")
+                              (format nil "/~{~A~^/~}" tail)
+                              (format nil "~A/~{~A~^/~}" base tail))
+                          (if (string= base "") "/" base))
+                      path))))
             (let ((part (subseq cur (1+ slash)))
                   (parent (if (zerop slash) "/" (subseq cur 0 slash))))
               (when (string= parent cur)
@@ -473,11 +495,24 @@ Only performs filesystem device/inode hard-link checks when CHECK-DISK is non-ni
 
 ;;;; Path canonicalization & default operator registry
 
+(defun utf8-byte-length (str &optional limit)
+  "Return UTF-8 encoded byte length of STR, stopping early once exceeding LIMIT."
+  (let ((bytes 0))
+    (loop for ch across str
+          for code = (char-code ch)
+          do (incf bytes (cond ((< code #x80) 1)
+                               ((< code #x800) 2)
+                               ((< code #x10000) 3)
+                               (t 4)))
+             (when (and limit (> bytes limit))
+               (return-from utf8-byte-length bytes)))
+    bytes))
+
 (defun normalize-plan-path (root raw)
   "Resolve RAW path against ROOT lexically without filesystem side effects."
-  (when (and (stringp raw) (> (length raw) *plan-max-path-bytes*))
+  (when (and (stringp raw) (> (utf8-byte-length raw *plan-max-path-bytes*) *plan-max-path-bytes*))
     (error 'plan-validation-error
-           :reason (format nil "Path exceeds ~D-character limit" *plan-max-path-bytes*)))
+           :reason (format nil "Path exceeds ~D-byte limit" *plan-max-path-bytes*)))
   (let* ((base (if (and (stringp root) (plusp (length root))) root "."))
          (joined (if (and (plusp (length raw)) (char= (char raw 0) #\/))
                      raw
@@ -486,9 +521,9 @@ Only performs filesystem device/inode hard-link checks when CHECK-DISK is non-ni
                          (concatenate 'string (string-right-trim "/" base) "/" raw))))
          (abs-p (and (plusp (length joined)) (char= (char joined 0) #\/)))
          (stack '()))
-    (when (> (length joined) (* 2 *plan-max-path-bytes*))
+    (when (> (utf8-byte-length joined (* 2 *plan-max-path-bytes*)) (* 2 *plan-max-path-bytes*))
       (error 'plan-validation-error
-             :reason (format nil "Resolved path exceeds ~D-character limit"
+             :reason (format nil "Resolved path exceeds ~D-byte limit"
                              (* 2 *plan-max-path-bytes*))))
     (loop for start = 0 then (and sep (1+ sep))
           for sep = (and start (position #\/ joined :start start))
@@ -641,12 +676,15 @@ Only performs filesystem device/inode hard-link checks when CHECK-DISK is non-ni
       (setf (gethash (op-spec-name spec) table) spec))
     table))
 
+(defvar *builtin-op-registry* (build-default-op-registry)
+  "Private authoritative built-in operator registry for executor effect validation.")
+
 (defvar *default-op-registry* (build-default-op-registry)
-  "Default immutable operator registry for algebraic plans.")
+  "Default operator registry for algebraic plans.")
 
 (defun default-op-registry ()
-  "Return the default operator registry hash-table."
-  *default-op-registry*)
+  "Return a fresh independent copy of the default operator registry hash-table."
+  (build-default-op-registry))
 
 (defun find-op-spec (op &optional (registry *default-op-registry*))
   "Look up `op-spec' for keyword OP in REGISTRY, or NIL if absent."

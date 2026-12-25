@@ -227,20 +227,12 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
 
 (defun agent-settle-call (mgr actor call result-str is-error)
   "Record outcome of CALL and its deduplicated dependents, then advance wave."
-  (let ((turn (agent-actor-turn actor)))
-    (when turn
-      (agent-invalidate-cache-for-call actor call)
-      (when (and (not is-error)
-                 (eq (agent-call-host call) :editor)
-                 (member (lispm-kernel/plan:op-spec-effect
-                          (agent-tool-plan-spec (agent-call-name call)))
-                         '(:write-fs :write-editor :world)
-                         :test #'eq))
-        (setf (agent-turn-editor-mutated-p turn) t))
-      (agent-record-call-settlement mgr actor call result-str is-error)
-      (dolist (dep (agent-call-dependents call))
-        (agent-record-call-settlement mgr actor dep result-str is-error))
-      (agent-maybe-finish-wave mgr actor))))
+  (when (agent-actor-turn actor)
+    (agent-invalidate-cache-for-call actor call)
+    (agent-record-call-settlement mgr actor call result-str is-error)
+    (dolist (dep (agent-call-dependents call))
+      (agent-record-call-settlement mgr actor dep result-str is-error))
+    (agent-maybe-finish-wave mgr actor)))
 
 (defun agent-dispatch-kernel-tool (mgr actor call)
   "Execute kernel-hosted CALL via `P_scheduler' without blocking Emacs."
@@ -280,6 +272,11 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                  (agent-call-input-json call)
                                  (agent-deadline-sec timeout))))
     (incf (agent-manager-next-effect-id mgr))
+    (when (member (lispm-kernel/plan:op-spec-effect
+                   (agent-tool-plan-spec (agent-call-name call)))
+                  '(:write-fs :write-editor :world)
+                  :test #'eq)
+      (setf (agent-turn-editor-mutated-p turn) t))
     (setf (agent-call-status call) :awaiting-effect
           (agent-call-effect-id call) effect-id
           (gethash effect-id (agent-turn-effects-by-id turn)) eff)
@@ -330,7 +327,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
   "Dispatch approved CALL to either `:kernel' (unless editor fallback) or `:editor'."
   (let* ((turn (agent-actor-turn actor))
          (stale-fs-read-p
-           (and (agent-turn-editor-mutated-p turn)
+           (and *experimental-plan*
+                (agent-actor-experimental-plan actor)
+                (agent-turn-editor-mutated-p turn)
                 (eq (lispm-kernel/plan:op-spec-effect
                      (agent-tool-plan-spec (agent-call-name call)))
                     :read-fs))))
@@ -583,7 +582,8 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
           (agent-turn-pending-waves turn)
           (if (and *experimental-plan* (agent-actor-experimental-plan actor))
               (agent-plan-tool-waves calls invalid (agent-actor-root actor)
-                                     (agent-turn-unsaved-files turn))
+                                     (agent-turn-unsaved-files turn)
+                                     (agent-turn-editor-mutated-p turn))
               (list (mapcar (lambda (c)
                               (cons c (and (member (agent-call-wire-id c) invalid :test #'string=) t)))
                             calls))))

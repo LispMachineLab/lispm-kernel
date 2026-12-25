@@ -195,6 +195,7 @@
            #:plan-syntax-error
            #:plan-type-error
            #:plan-effect-error
+           #:plan-validation-error
            ;; Operator specification & registry
            #:arg-spec
            #:make-arg-spec

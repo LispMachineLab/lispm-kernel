@@ -202,6 +202,16 @@ Traverses proper list tails iteratively at the same nesting depth."
         p
         (cache-stamp-path (plan-call-resource call)))))
 
+(defun clone-cache-value (datum)
+  "Return a deep copy of mutable list, string, and vector structure in DATUM."
+  (cond
+    ((stringp datum) (copy-seq datum))
+    ((vectorp datum) (map 'vector #'clone-cache-value datum))
+    ((consp datum)
+     (cons (clone-cache-value (car datum))
+           (clone-cache-value (cdr datum))))
+    (t datum)))
+
 (defun plan-cache-lookup (cache call spec)
   "Look up CALL in CACHE without holding the mutex across `stat' syscalls.
 Returns (values VALUE HIT-P)."
@@ -216,7 +226,7 @@ Returns (values VALUE HIT-P)."
         (let ((spath (call-stamp-path call)))
           (cond
             ((op-pure-p spec)
-             (values (cache-entry-value entry) t))
+             (values (clone-cache-value (cache-entry-value entry)) t))
             ((and (eq (op-spec-effect spec) :read-fs)
                   (cache-entry-stamp entry)
                   (eql (cache-entry-epoch entry) cur-epoch)
@@ -225,7 +235,7 @@ Returns (values VALUE HIT-P)."
                (if (and cur
                         (stamp= cur (cache-entry-stamp entry))
                         (stamp-safe-for-reuse-p cur))
-                   (values (cache-entry-value entry) t)
+                   (values (clone-cache-value (cache-entry-value entry)) t)
                    (progn
                      (plan-cache-evict-if-same cache ckey entry)
                      (values nil nil)))))
@@ -234,7 +244,7 @@ Returns (values VALUE HIT-P)."
              (plan-cache-evict-if-same cache ckey entry)
              (values nil nil))
             ((eql (cache-entry-epoch entry) cur-epoch)
-             (values (cache-entry-value entry) t))
+             (values (clone-cache-value (cache-entry-value entry)) t))
             (t
              (plan-cache-evict-if-same cache ckey entry)
              (values nil nil))))))))
@@ -251,13 +261,14 @@ Returns (values VALUE HIT-P)."
                      (file-stamp spath :follow t)))))
       (unless (and (eq eff :read-fs) (not (stamp-safe-for-reuse-p st)))
         (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
-                    (plan-cache-epoch cache))))
+                    (plan-cache-epoch cache)))
+              (stored (clone-cache-value value)))
           (plan-cache-store-entry
            cache ckey
            (make-cache-entry
-            value st ep
+            stored st ep
             (+ (estimate-datum-bytes ckey *plan-cache-max-item-bytes*)
-               (estimate-datum-bytes value *plan-cache-max-item-bytes*))))))))
+               (estimate-datum-bytes stored *plan-cache-max-item-bytes*))))))))
   value)
 
 (defvar *kernel-plan-cache* (make-plan-cache)
@@ -277,7 +288,7 @@ Returns (values VALUE HIT-P)."
         (if (and cur
                  (stamp= cur (cache-entry-stamp entry))
                  (stamp-safe-for-reuse-p cur))
-            (values (cache-entry-value entry) t)
+            (values (clone-cache-value (cache-entry-value entry)) t)
             (progn
               (plan-cache-evict-if-same cache key entry)
               (values nil nil)))))))
@@ -668,7 +679,7 @@ Returns (values VALUE HANDLED-P)."
          (spec (find-op-spec op registry))
          (custom (and executors (gethash op executors)))
          ;; Isolate custom executors and non-default registries from read caching.
-         (builtin-spec (find-op-spec op *default-op-registry*))
+         (builtin-spec (find-op-spec op *builtin-op-registry*))
          (matches-builtin (and builtin-spec
                                (eq (op-spec-effect spec) (op-spec-effect builtin-spec))
                                (eq (op-spec-out-type spec) (op-spec-out-type builtin-spec))))
@@ -684,7 +695,7 @@ Returns (values VALUE HANDLED-P)."
         (record-exec-bytes ctx hval)
         (return-from execute-single-call (values (plan-call-id effective) hval nil))))
     (unless custom
-      (let ((builtin (find-op-spec op *default-op-registry*)))
+      (let ((builtin (find-op-spec op *builtin-op-registry*)))
         (unless (and builtin (eq (op-spec-effect spec) (op-spec-effect builtin)))
           (error 'plan-effect-error
                  :reason (format nil "Custom spec for ~S (~S) requires an explicit executor"

@@ -531,8 +531,11 @@
                         '(:perform :write-file :id "w" :path "x.txt" :content "hi")
                         :root "sub"))
              (sexp (lispm-kernel/plan:compiled-plan-to-sexp compiled))
-             (item (first (getf (first (getf sexp :waves)) :items))))
-        (is (string= "sub/x.txt" (getf item :resource))))
+             (item (first (getf (first (getf sexp :waves)) :items)))
+             (res-path (getf item :resource)))
+        (is (and (stringp res-path)
+                 (search "/sub/x.txt" res-path)
+                 (not (search "sub/sub/x.txt" res-path)))))
       (let ((res (lispm-kernel/plan:execute-plan
                   '(:pure
                     (:handle (:read-fs :overlay (("sub/x.txt" . "nested")
