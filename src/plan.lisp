@@ -194,19 +194,40 @@
         ((and (consp res) (eq (car res) :prefix) (stringp (cadr res))) (cadr res))
         (t nil)))
 
+(defun resolve-disk-path-with-ancestor (path)
+  "Resolve existing symlink aliases in PATH, walking up to the nearest existing ancestor."
+  (if (not (stringp path))
+      path
+      (let ((cur (string-right-trim "/" path))
+            (suffix '()))
+        (when (string= cur "") (setf cur "/"))
+        (loop
+          (let ((real (ignore-errors (probe-file cur))))
+            (when real
+              (let ((base (string-right-trim "/" (namestring real))))
+                (return
+                  (if suffix
+                      (if (string= base "")
+                          (format nil "/~{~A~^/~}" suffix)
+                          (format nil "~A/~{~A~^/~}" base suffix))
+                      (if (string= base "") "/" base))))))
+          (let ((slash (position #\/ cur :from-end t)))
+            (unless slash
+              (return path))
+            (let ((part (subseq cur (1+ slash)))
+                  (parent (if (zerop slash) "/" (subseq cur 0 slash))))
+              (when (string= parent cur)
+                (return path))
+              (when (plusp (length part))
+                (push part suffix))
+              (setf cur parent)))))))
+
 (defun resolve-disk-resource (res)
-  "Resolve existing filesystem symlink aliases in RES via `probe-file', preserving non-existent paths."
-  (flet ((canon-one (p)
-           (if (stringp p)
-               (let ((real (ignore-errors (probe-file p))))
-                 (if real
-                     (string-right-trim "/" (namestring real))
-                     p))
-               p)))
-    (cond ((stringp res) (canon-one res))
-          ((and (consp res) (eq (car res) :prefix) (stringp (cadr res)))
-           (list :prefix (canon-one (cadr res))))
-          (t res))))
+  "Resolve existing filesystem symlink aliases in RES, including ancestors of new paths."
+  (cond ((stringp res) (resolve-disk-path-with-ancestor res))
+        ((and (consp res) (eq (car res) :prefix) (stringp (cadr res)))
+         (list :prefix (resolve-disk-path-with-ancestor (cadr res))))
+        (t res)))
 
 (defun resources-overlap-p (res-a res-b)
   "Return true when resource keys RES-A and RES-B may alias (including directory prefixes)."
@@ -344,7 +365,7 @@
   (items '() :type list :read-only t))
 
 (defstruct (compiled-plan (:constructor make-compiled-plan
-                              (waves refs stats root &optional effect-row registry))
+                              (waves refs stats root &optional effect-row registry strict-par))
                           (:copier nil))
   "Result of compiling a surface plan into scheduled parallel waves."
   (waves '() :type list :read-only t)
@@ -352,7 +373,8 @@
   (stats '() :type list :read-only t)
   (root "." :type string :read-only t)
   (effect-row '() :type list :read-only t)
-  (registry nil :type (or null hash-table) :read-only t))
+  (registry nil :type (or null hash-table) :read-only t)
+  (strict-par nil :type boolean :read-only t))
 
 (defun plan-arg-ref-sexp (ref)
   "Serialize `plan-arg-ref' REF to a wire-safe list key."

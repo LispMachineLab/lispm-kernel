@@ -187,6 +187,13 @@ Traverses proper list tails iteratively at the same nesting depth."
                  (mtime-sec (floor (stamp-mtime st) 1000000000)))
              (< (+ mtime-sec 2) now-unix)))))
 
+(defun call-stamp-path (call)
+  "Return the current requested filesystem `:path' of CALL for stamp validation."
+  (let ((p (getf (plan-call-args call) :path)))
+    (if (stringp p)
+        p
+        (cache-stamp-path (plan-call-resource call)))))
+
 (defun plan-cache-lookup (cache call spec)
   "Look up CALL in CACHE without holding the mutex across `stat' syscalls.
 Returns (values VALUE HIT-P)."
@@ -198,7 +205,7 @@ Returns (values VALUE HIT-P)."
         (setf entry (gethash ckey (plan-cache-entries cache))
               cur-epoch (plan-cache-epoch cache)))
       (when entry
-        (let ((spath (cache-stamp-path (plan-call-resource call))))
+        (let ((spath (call-stamp-path call)))
           (cond
             ((op-pure-p spec)
              (values (cache-entry-value entry) t))
@@ -225,16 +232,16 @@ Returns (values VALUE HIT-P)."
              (values nil nil))))))))
 
 (defun plan-cache-store (cache call spec value &optional (observed-stamp nil stamp-supplied-p))
-  "Store VALUE for CALL in CACHE with OBSERVED-STAMP (never re-statting negative results)."
+  "Store VALUE for CALL in CACHE with OBSERVED-STAMP (never re-statting negative or coarse results)."
   (when (op-cacheable-p spec)
     (let* ((ckey (plan-call-canonical-key call))
            (eff (op-spec-effect spec))
-           (spath (cache-stamp-path (plan-call-resource call)))
+           (spath (call-stamp-path call))
            (st (if stamp-supplied-p
                    observed-stamp
                    (when (and (eq eff :read-fs) spath)
                      (file-stamp spath :follow t)))))
-      (unless (and (eq eff :read-fs) (not (stamp-p st)))
+      (unless (and (eq eff :read-fs) (not (stamp-safe-for-reuse-p st)))
         (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
                     (plan-cache-epoch cache))))
           (plan-cache-store-entry
@@ -270,7 +277,7 @@ Returns (values VALUE HIT-P)."
 (defun plan-cache-put-file (key path stamp value &optional (cache *kernel-plan-cache*))
   "Store VALUE for KEY in CACHE validated by file STAMP of PATH."
   (declare (ignore path))
-  (when (stamp-p stamp)
+  (when (stamp-safe-for-reuse-p stamp)
     (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
                 (plan-cache-epoch cache))))
       (plan-cache-store-entry
@@ -297,10 +304,23 @@ Returns (values VALUE HIT-P)."
 
 ;;;; Execution context & fail-closed algebraic effect handlers
 
-(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx ()) (:copier nil))
-  "Thread-safe execution context collecting staged patches for `:stage-patch' handlers."
+(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes)) (:copier nil))
+  "Thread-safe execution context collecting staged patches and enforcing wire byte budgets."
   (lock (sb-thread:make-mutex :name "plan-exec-ctx") :read-only t)
-  (staged-patches '() :type list))
+  (staged-patches '() :type list)
+  (max-bytes nil :type (or null (integer 1)) :read-only t)
+  (acc-bytes 0 :type (integer 0)))
+
+(defun record-exec-bytes (ctx datum)
+  "Account for DATUM's encoded wire size in CTX; signal `plan-effect-error' once over budget."
+  (when (and ctx (plan-exec-ctx-max-bytes ctx))
+    (let* ((cap (plan-exec-ctx-max-bytes ctx))
+           (sz (estimate-datum-bytes datum cap)))
+      (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+        (incf (plan-exec-ctx-acc-bytes ctx) sz)
+        (when (> (plan-exec-ctx-acc-bytes ctx) cap)
+          (error 'plan-effect-error
+                 :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))))))
 
 (defun record-staged-patch (ctx patch)
   "Append PATCH to CTX's staged patches safely."
@@ -327,8 +347,23 @@ Returns (values VALUE HIT-P)."
           (when (and norm-target norm-k (equal norm-k norm-target))
             (return (values v t))))))))
 
+(defun truncate-utf8-string (str max-bytes)
+  "Return the longest prefix of STR whose UTF-8 encoding fits in MAX-BYTES, and its byte length."
+  (let ((bytes 0)
+        (end 0))
+    (loop for i below (length str)
+          for code = (char-code (char str i))
+          for ch-bytes = (cond ((< code #x80) 1)
+                               ((< code #x800) 2)
+                               ((< code #x10000) 3)
+                               (t 4))
+          while (<= (+ bytes ch-bytes) max-bytes)
+          do (incf bytes ch-bytes)
+             (setf end (1+ i)))
+    (values (if (= end (length str)) str (subseq str 0 end)) bytes)))
+
 (defun slice-string-lines (text offset limit max-bytes)
-  "Slice TEXT by 1-based OFFSET, LIMIT, and MAX-BYTES matching `read-forward-lines' EOF semantics."
+  "Slice TEXT by 1-based OFFSET, LIMIT, and UTF-8 MAX-BYTES matching `read-forward-lines'."
   (let ((len (length text))
         (pos 0)
         (line-no 0)
@@ -342,10 +377,11 @@ Returns (values VALUE HIT-P)."
                              end)
           do (incf line-no)
              (when (>= line-no offset)
-               (let* ((seg (subseq text pos trim-end))
-                      (take (min (length seg) (- max-bytes kept-bytes))))
-                 (push (subseq seg 0 take) kept)
-                 (incf kept-bytes (1+ take))))
+               (let ((seg (subseq text pos trim-end)))
+                 (multiple-value-bind (chunk chunk-bytes)
+                     (truncate-utf8-string seg (- max-bytes kept-bytes))
+                   (push chunk kept)
+                   (incf kept-bytes (1+ chunk-bytes)))))
              (if nl
                  (setf pos (1+ nl))
                  (return)))
@@ -361,6 +397,11 @@ Returns (values VALUE HANDLED-P)."
         (when (eq h-eff eff)
           (ecase strategy
             (:mock
+             (unless (value-matches-type-p config (op-spec-out-type spec))
+               (error 'plan-type-error
+                      :op op
+                      :reason (format nil ":mock value ~S does not match output type ~S of ~S"
+                                      config (op-spec-out-type spec) op)))
              (return (values config t)))
             (:stage-patch
              (let ((patch (list :id (plan-call-id call)
@@ -549,28 +590,40 @@ Returns (values VALUE HANDLED-P)."
 (defun execute-single-call (call registry cache executors use-cache &optional by-id (root ".") ctx)
   "Execute CALL through handlers, cache, or executor; return (values ID VALUE CACHED-P)."
   (let* ((effective (if by-id (resolve-plan-call call by-id root registry) call))
-         (spec (find-op-spec (plan-call-op effective) registry))
-         (custom (and executors (gethash (plan-call-op effective) executors)))
-         ;; Isolate custom executors from the shared cache.
-         (cache-active (and use-cache cache (null custom))))
+         (op (plan-call-op effective))
+         (spec (find-op-spec op registry))
+         (custom (and executors (gethash op executors)))
+         ;; Isolate custom executors from read caching, while still invalidating on writes.
+         (cache-read-active (and use-cache cache (null custom))))
     (multiple-value-bind (hval handled-p)
         (try-apply-effect-handler effective spec ctx root)
       (when handled-p
+        (record-exec-bytes ctx hval)
         (return-from execute-single-call (values (plan-call-id effective) hval nil))))
-    (when cache-active
+    (when cache-read-active
       (multiple-value-bind (cached hit-p) (plan-cache-lookup cache effective spec)
         (when hit-p
+          (record-exec-bytes ctx cached)
           (return-from execute-single-call (values (plan-call-id effective) cached t)))))
+    (unless custom
+      (let ((builtin (find-op-spec op *default-op-registry*)))
+        (unless (and builtin (eq (op-spec-effect spec) (op-spec-effect builtin)))
+          (error 'plan-effect-error
+                 :reason (format nil "Custom spec for ~S (~S) requires an explicit executor"
+                                 op (op-spec-effect spec))))))
     (multiple-value-bind (value observed-stamp)
         (if custom
             (values (funcall custom (plan-call-args effective)) nil)
-            (run-builtin-op (plan-call-op effective) (plan-call-args effective)))
-      (when cache-active
-        (if (effect-write-p (op-spec-effect spec))
-            (if (stringp (plan-call-resource effective))
-                (plan-cache-invalidate-path cache (plan-call-resource effective))
-                (plan-cache-bump-epoch cache))
-            (plan-cache-store cache effective spec value observed-stamp)))
+            (run-builtin-op op (plan-call-args effective)))
+      (record-exec-bytes ctx value)
+      (when (and use-cache cache)
+        (cond
+          ((effect-write-p (op-spec-effect spec))
+           (if (stringp (plan-call-resource effective))
+               (plan-cache-invalidate-path cache (plan-call-resource effective))
+               (plan-cache-bump-epoch cache)))
+          (cache-read-active
+           (plan-cache-store cache effective spec value observed-stamp))))
       (values (plan-call-id effective) value nil))))
 
 (defun execute-scheduled-waves (compiled registry cache executors use-cache threads by-id ctx
@@ -613,7 +666,7 @@ Returns (values VALUE HANDLED-P)."
   "Compile and execute canonical recovery body NODE with isolated local results and staged patches."
   (let* ((sub-compiled (compile-canonical-node node root registry strict-par '()))
          (local-by-id (copy-result-table parent-by-id))
-         (local-ctx (make-plan-exec-ctx))
+         (local-ctx (make-plan-exec-ctx :max-bytes (and parent-ctx (plan-exec-ctx-max-bytes parent-ctx))))
          (triples (execute-scheduled-waves sub-compiled registry cache executors
                                            use-cache threads local-by-id local-ctx strict-par)))
     ;; Commit staged patches and results only after the subplan succeeds.
@@ -644,6 +697,8 @@ Returns (values VALUE HANDLED-P)."
                (error 'plan-effect-error
                       :reason (format nil "Batch executor for ~S returned ~D results for ~D members"
                                       op (if (listp vals) (length vals) 0) (length members))))
+             (dolist (val vals)
+               (record-exec-bytes ctx val))
              (mapcar (lambda (call val) (list (plan-call-id call) val nil)) members vals))
            (if (> threads 1)
                (parallel-map
@@ -683,7 +738,7 @@ Returns (values VALUE HANDLED-P)."
 
 (defun execute-plan (plan-or-sexp &key (root ".") (registry *default-op-registry* registry-supplied-p)
                                        (cache *kernel-plan-cache*) (use-cache t)
-                                       executors (strict-par nil) (threads 4))
+                                       executors (strict-par nil) (threads 4) max-bytes)
   "Compile (if needed) and execute PLAN-OR-SEXP across `lispm-kernel' parallel waves.
 Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :stats ...)."
   (let* ((compiled (if (compiled-plan-p plan-or-sexp)
@@ -696,12 +751,16 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                  (when (and registry-supplied-p bound (not (eq registry bound)))
                    (error 'plan-effect-error
                           :reason "Execution registry does not match compiled plan's validated registry"))
+                 (when (and strict-par (not (compiled-plan-strict-par compiled)))
+                   (error 'plan-effect-error
+                          :reason "Compiled plan was not validated with :strict-par t"))
                  (or bound registry))
                registry))
-         (ctx (make-plan-exec-ctx))
+         (eff-strict-par (or strict-par (compiled-plan-strict-par compiled)))
+         (ctx (make-plan-exec-ctx :max-bytes max-bytes))
          (by-id (make-hash-table :test #'equal))
          (triples (execute-scheduled-waves compiled eff-registry cache executors
-                                           use-cache threads by-id ctx strict-par))
+                                           use-cache threads by-id ctx eff-strict-par))
          (ordered-ids '())
          (executed 0)
          (cache-hits 0)
@@ -759,7 +818,8 @@ Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMEN
                                      :root (if (stringp root) root ".")
                                      :use-cache (and use-cache t)
                                      :strict-par (and strict-par t)
-                                     :threads threads)))
+                                     :threads threads
+                                     :max-bytes *plan-max-wire-bytes*)))
           (when (> (estimate-datum-bytes payload *plan-max-wire-bytes*) *plan-max-wire-bytes*)
             (error 'plan-effect-error
                    :reason (format nil "Plan response exceeds ~D-byte wire budget"

@@ -691,23 +691,32 @@ Signals `plan-type-error' if the combined graph contains a cycle."
          (original-calls 0)
          (deduped 0)
          (merged 0)
-         (wave-idx 0))
+         (wave-idx 0)
+         (saw-world nil))
     (dolist (wave-items raw-waves)
       (let ((kept '()))
         (dolist (raw-item wave-items)
           (let ((item (rewrite-item-aliases raw-item alias-map)))
             (if (not (plan-call-p item))
-                (progn
-                  (incf original-calls)
+                (let ((leaves (item-leaf-calls item)))
+                  (incf original-calls (length leaves))
                   ;; Conservatively invalidate CSE bindings for any mutating leaf inside wrapper.
-                  (dolist (leaf (item-leaf-calls item))
-                    (invalidate-seen-for-call seen leaf (find-op-spec (plan-call-op leaf) registry)))
+                  (dolist (leaf leaves)
+                    (let ((lspec (find-op-spec (plan-call-op leaf) registry)))
+                      (when (and (effect-barrier-p (op-spec-effect lspec))
+                                 (not (find :world (plan-call-handlers leaf) :key #'first :test #'eq)))
+                        (setf saw-world t))
+                      (invalidate-seen-for-call seen leaf lspec)))
                   (push item kept))
                 (progn
                   (incf original-calls)
                   (let* ((spec (find-op-spec (plan-call-op item) registry))
+                         (eff (op-spec-effect spec))
                          (ckey (plan-call-canonical-key item))
-                         (prior (and (op-idempotent-p spec) (gethash ckey seen))))
+                         (fs-after-world (and saw-world (eq eff :read-fs)))
+                         (prior (and (op-idempotent-p spec)
+                                     (not fs-after-world)
+                                     (gethash ckey seen))))
                     (if prior
                         (progn
                           (incf deduped)
@@ -717,8 +726,11 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                                                ckey)
                                 refs))
                         (progn
+                          (when (and (effect-barrier-p eff)
+                                     (not (find :world (plan-call-handlers item) :key #'first :test #'eq)))
+                            (setf saw-world t))
                           (invalidate-seen-for-call seen item spec)
-                          (when (op-idempotent-p spec)
+                          (when (and (op-idempotent-p spec) (not fs-after-world))
                             (setf (gethash ckey seen) (cons item spec)))
                           (push item kept))))))))
         (setf kept (nreverse kept))
@@ -739,7 +751,8 @@ Signals `plan-type-error' if the combined graph contains a cycle."
              :waves (length waves))
        root
        effect-row
-       registry))))
+       registry
+       (and strict-par t)))))
 
 (declaim (ftype (function (t &key (:root string) (:registry hash-table) (:strict-par boolean))
                           compiled-plan)
