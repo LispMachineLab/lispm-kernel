@@ -310,10 +310,12 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink."
                (and (stringp resolved) (pseudo-p resolved)))))))
 
 (defun path-fold-key (s)
-  "Return Unicode-NFD + case-folded comparison key for filesystem path string S."
+  "Return full Unicode case-folded and NFD-normalized key for filesystem path string S."
   (if (every (lambda (ch) (< (char-code ch) 128)) s)
       (string-downcase s)
-      (string-downcase (sb-unicode:normalize-string s :nfd))))
+      (sb-unicode:normalize-string
+       (sb-unicode:casefold (sb-unicode:normalize-string s :nfd))
+       :nfd)))
 
 (defun path-prefix-ci-p (prefix path)
   "Case- and Unicode-normalization-insensitive counterpart of `path-prefix-p'."

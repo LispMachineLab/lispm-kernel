@@ -654,7 +654,8 @@ editor and unknown tools route to `:editor' with `:ask'."
 
 (defstruct (agent-turn (:constructor make-agent-turn
                         (id url headers max-steps auto-continue body-json unsaved-files
-                         &optional (root ".") (env '()) (experimental-plan nil)))
+                         &optional (root ".") (env '()) (experimental-plan nil)
+                                   (tool-policies '())))
                        (:copier nil))
   "Transient active turn state, released cleanly upon returning to `:idle'."
   (id "" :type string :read-only t)
@@ -668,6 +669,7 @@ editor and unknown tools route to `:editor' with `:ask'."
   (root "." :type string :read-only t)
   (env '() :type list :read-only t)
   (experimental-plan nil :type boolean :read-only t)
+  (tool-policies '() :type list :read-only t)
   (stream-job-id nil :type (or null integer))
   (decoder nil)
   (text-chunks '() :type list)
@@ -1034,8 +1036,14 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
               (let* ((eff (lispm-kernel/plan:op-spec-effect spec))
                      (ckey (lispm-kernel/plan:plan-call-canonical-key proxy))
                      (has-bracket (search "[[" (agent-call-input-json call)))
+                     (volatile-read
+                       (and (eq eff :read-fs)
+                            (let ((res (lispm-kernel/plan:plan-call-resource proxy)))
+                              (or (not (stringp res))
+                                  (lispm-kernel/plan:volatile-pseudo-path-p res)))))
                      (idemp-p (and (eq (agent-call-approval call) :auto)
                                    (not has-bracket)
+                                   (not volatile-read)
                                    (lispm-kernel/plan:op-idempotent-p spec)
                                    (not (and saw-barrier (eq eff :read-fs)))))
                      (prior (and idemp-p (gethash ckey seen)))

@@ -160,11 +160,11 @@ When FIELD is non-nil, it must be a keyword projecting a field from a
 (defun lispm-kernel-plan--local-path (runtime path)
   "Validate PATH against RUNTIME's host when remote and return host-local path."
   (if (and (stringp path) (file-remote-p path))
-      (progn
-        (unless (lispm-kernel-same-host-p runtime path)
+      (let ((expanded (expand-file-name path)))
+        (unless (lispm-kernel-same-host-p runtime expanded)
           (signal 'lispm-kernel-state-error
-                  (list (format "Plan path %S does not match kernel host" path))))
-        (lispm-kernel-local-path path))
+                  (list (format "Plan path %S does not match kernel host" expanded))))
+        (lispm-kernel-local-path expanded))
     path))
 
 (defun lispm-kernel-plan--normalize-plist (runtime plist)
@@ -299,15 +299,17 @@ once to RUNTIME with `lispm-kernel-agent-effect-reply'."
                     (outcome
                      (if (>= used-chars max-total-chars)
                          (cons :error "Editor read batch output budget exceeded")
-                       (condition-case err
-                           (let ((res (funcall runner tool input-json)))
-                             (if (and (stringp (cdr res))
-                                      (> (+ used-chars (length (cdr res))) max-total-chars))
-                                 (cons :error "Editor read batch output budget exceeded")
-                               (when (stringp (cdr res))
-                                 (setq used-chars (+ used-chars (length (cdr res)))))
-                               res))
-                         (error (cons :error (error-message-string err)))))))
+                       (let* ((raw
+                               (condition-case err
+                                   (funcall runner tool input-json)
+                                 (error (cons :error (error-message-string err)))))
+                              (status (if (consp raw) (car raw) :error))
+                              (text (let ((v (if (consp raw) (cdr raw) raw)))
+                                      (if (stringp v) v (prin1-to-string v)))))
+                         (if (> (+ used-chars (length text)) max-total-chars)
+                             (cons :error "Editor read batch output budget exceeded")
+                           (setq used-chars (+ used-chars (length text)))
+                           (cons status text))))))
                (list :call-id call-id
                      :key key
                      :status (car outcome)
