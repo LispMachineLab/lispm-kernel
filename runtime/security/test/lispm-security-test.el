@@ -566,6 +566,56 @@ Helps with things.
         (let ((advice (seq-find (lambda (finding) (eq (plist-get finding :rule) 'advises)) findings)))
           (should (equal (plist-get advice :line) 36)))))))
 
+(ert-deftest lispm-security-test-elisp-funcall-ast-tracing ()
+  "Dynamic calls trace callees through let, let*, setq, defconst, and wrappers."
+  (cl-flet ((scan (code)
+              (lispm-security-test--sandbox
+                (lispm-security-test--write
+                 (car lispm-skill-directories) "trace.org"
+                 (format "#+begin_src emacs-lisp :lispm load\n%s\n#+end_src\n" code))
+                (lispm-security-elisp-check (car (lispm-security-inventory))))))
+    ;; 1. let-bound intern -> funcall.
+    (should (lispm-security-test--of
+             'computed-call
+             (scan "(let ((f (intern (concat \"shell-\" \"command\")))) (funcall f \"echo hi\"))")))
+    ;; 2. let* chain through symbol-function -> funcall.
+    (should (lispm-security-test--of
+             'computed-call
+             (scan "(let* ((s (intern \"echo-fn\")) (f (symbol-function s))) (funcall f \"hi\"))")))
+    ;; 3. setq reassignment (direct and inside a branch) -> apply/funcall.
+    (should (lispm-security-test--of
+             'computed-call
+             (scan "(let (f) (setq f (intern \"echo-fn\")) (apply f '(\"hi\")))")))
+    (should (lispm-security-test--of
+             'computed-call
+             (scan "(let (f) (when t (setq f (intern \"echo-fn\"))) (funcall f \"hi\"))")))
+    ;; 4. apply-partially wrapping a computed symbol -> funcall.
+    (should (lispm-security-test--of
+             'computed-call
+             (scan "(let ((f (apply-partially (intern \"echo-fn\") \"hi\"))) (funcall f))")))
+    ;; 5. Top-level defconst holding computed symbol called inside defun.
+    (should (lispm-security-test--of
+             'computed-call
+             (scan "(defconst my-dyn-fn (intern \"echo-fn\"))\n(defun my-run () (funcall my-dyn-fn \"hi\"))")))
+    ;; 6. Conditional branch with computed symbol.
+    (should (lispm-security-test--of
+             'computed-call
+             (scan "(let ((f (if t (intern \"echo-fn\") #'identity))) (funcall f \"hi\"))")))
+    ;; 7. Lexical shadowing clears outer computed binding.
+    (should-not (lispm-security-test--of
+                 'computed-call
+                 (scan "(let ((f (intern \"echo-fn\"))) (let ((f #'identity)) (funcall f \"hi\")))")))
+    ;; 8. Normal callback parameters and lambdas do not false-positive.
+    (should-not (lispm-security-test--of
+                 'computed-call
+                 (scan "(defun my-apply (cb x) (funcall cb x))\n(let ((g (lambda (x) x))) (funcall g 1))")))
+    ;; 9. Top-level defconst pointing to a known sensitive function.
+    (let ((findings (lispm-security-test--of
+                     'process
+                     (scan "(defconst my-exec #'call-process)\n(defun my-run (cmd) (funcall my-exec cmd))"))))
+      (should findings)
+      (should (seq-some (lambda (f) (eq (plist-get f :severity) 'medium)) findings)))))
+
 (ert-deftest lispm-security-test-elisp-instructions-apart ()
   "The text rules read a LispM skill's instructions without its code, kept
 for the Lisp rules: one finding for each thing, at its line."

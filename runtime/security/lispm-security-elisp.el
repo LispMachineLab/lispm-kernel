@@ -253,6 +253,240 @@ arguments, and the call, as read."
                (dolist (sub (lispm-security--evaluated head (cdr form)))
                  (lispm-security--walk sub visit)))))))
 
+(defun lispm-security--merge-callee (a b)
+  "Merge two abstract callee descriptors A and B.
+`computed' dominates; otherwise a `(known . SYM)' descriptor is kept."
+  (cond ((or (eq a 'computed) (eq b 'computed)) 'computed)
+        ((and (consp a) (eq (car a) 'known)) a)
+        ((and (consp b) (eq (car b) 'known)) b)
+        (t nil)))
+
+(defun lispm-security--bind-params (params env)
+  "Return ENV with parameter symbols from PARAMS shadowed as `param'."
+  (let ((out env))
+    (when (listp params)
+      (dolist (item params)
+        (let ((sym (cond ((consp item) (lispm-security--bare (car item)))
+                         (t (lispm-security--bare item)))))
+          (when (and sym (not (string-prefix-p "&" (symbol-name sym))))
+            (push (cons sym 'param) out)))))
+    out))
+
+(defun lispm-security--extend-bindings (bindings env sequential depth)
+  "Extend ENV with let-style BINDINGS.
+When SEQUENTIAL is non-nil (as in `let*'), each binding sees prior ones.
+DEPTH bounds recursion in `lispm-security--expr-callee'."
+  (let ((cur env)
+        (out env))
+    (when (listp bindings)
+      (dolist (binding bindings)
+        (let* ((var (cond ((consp binding) (lispm-security--bare (car binding)))
+                          (t (lispm-security--bare binding))))
+               (init (and (consp binding) (cdr binding) (car (last binding))))
+               (val (if init
+                        (lispm-security--expr-callee init (if sequential cur env) (1+ depth))
+                      'param)))
+          (when var
+            (setq out (cons (cons var (or val 'param)) out))
+            (when sequential
+              (setq cur out))))))
+    out))
+
+(defun lispm-security--expr-callee (expr env &optional depth)
+  "Resolve EXPR in ENV to a callee descriptor: `computed', `(known . SYM)', or nil.
+DEPTH bounds recursive AST inspection."
+  (let ((d (or depth 0)))
+    (cond
+     ((> d 16) nil)
+     ((when-let* ((sym (lispm-security--named expr)))
+        (cons 'known sym)))
+     ((when-let* ((sym (lispm-security--bare expr)))
+        (let ((found (cdr (assq sym env))))
+          (unless (eq found 'param) found))))
+     ((and (consp expr) (proper-list-p expr))
+      (let ((head (lispm-security--bare (car expr)))
+            (args (cdr expr)))
+        (pcase head
+          ('quote nil)
+          ((pred (lambda (h) (memq h lispm-security-elisp-name-makers))) 'computed)
+          ((or 'symbol-function 'indirect-function 'apply-partially)
+           (or (lispm-security--expr-callee (car args) env (1+ d))
+               (when (lispm-security--contains-call expr lispm-security-elisp-name-makers)
+                 'computed)))
+          ('if
+           (let ((res (lispm-security--expr-callee (cadr args) env (1+ d))))
+             (dolist (else-form (cddr args) res)
+               (setq res (lispm-security--merge-callee
+                          res (lispm-security--expr-callee else-form env (1+ d)))))))
+          ((or 'or 'and)
+           (let ((res nil))
+             (dolist (sub args res)
+               (setq res (lispm-security--merge-callee
+                          res (lispm-security--expr-callee sub env (1+ d)))))))
+          ('cond
+           (let ((res nil))
+             (dolist (clause args res)
+               (when (and (consp clause) (proper-list-p clause))
+                 (setq res (lispm-security--merge-callee
+                            res (lispm-security--expr-callee (car (last clause)) env (1+ d))))))))
+          ((or 'progn 'save-excursion 'save-current-buffer 'save-restriction
+               'save-match-data 'with-temp-buffer 'with-current-buffer)
+           (lispm-security--expr-callee (car (last args)) env (1+ d)))
+          ('prog1
+           (lispm-security--expr-callee (car args) env (1+ d)))
+          ((or 'let 'dlet 'cl-letf)
+           (let ((inner (lispm-security--extend-bindings (car args) env nil d)))
+             (lispm-security--expr-callee (car (last (cdr args))) inner (1+ d))))
+          ((or 'let* 'letrec 'cl-letf*)
+           (let ((inner (lispm-security--extend-bindings (car args) env t d)))
+             (lispm-security--expr-callee (car (last (cdr args))) inner (1+ d))))
+          (_ (when (lispm-security--contains-call expr lispm-security-elisp-name-makers)
+               'computed))))))))
+
+(defun lispm-security--apply-setq-env (args env)
+  "Return ENV updated with any `setq'-style VAR VAL pairs in ARGS."
+  (let ((out env)
+        (rest args))
+    (while (and (consp rest) (consp (cdr rest)))
+      (let ((var (lispm-security--bare (car rest)))
+            (val (lispm-security--expr-callee (cadr rest) out 0)))
+        (when var
+          (push (cons var (or val 'param)) out)))
+      (setq rest (cddr rest)))
+    out))
+
+(defun lispm-security--toplevel-env (forms)
+  "Collect initial callee bindings from top-level definitions in FORMS."
+  (let ((env nil))
+    (dolist (form forms env)
+      (when (and (consp form) (proper-list-p form))
+        (let ((head (lispm-security--bare (car form)))
+              (args (cdr form)))
+          (pcase head
+            ((or 'defvar 'defconst 'defcustom)
+             (when-let* ((var (lispm-security--bare (car args))))
+               (let ((val (and (cdr args)
+                               (lispm-security--expr-callee (cadr args) env 0))))
+                 (push (cons var (or val 'param)) env))))
+            ((or 'setq 'setq-default)
+             (setq env (lispm-security--apply-setq-env args env)))))))))
+
+(defun lispm-security--branch-taints (form env)
+  "Collect conservative `(VAR . computed)' taints from nested `setq' in FORM.
+Respects lexical shadowing by `let' and `lambda' forms."
+  (when (and (consp form) (proper-list-p form))
+    (let ((head (lispm-security--bare (car form)))
+          (args (cdr form)))
+      (pcase head
+        ('quote nil)
+        ((or 'setq 'setq-default)
+         (let ((rest args) (cur env) taints)
+           (while (and (consp rest) (consp (cdr rest)))
+             (let ((var (lispm-security--bare (car rest)))
+                   (val (lispm-security--expr-callee (cadr rest) cur 0)))
+               (when (eq val 'computed)
+                 (push (cons var 'computed) taints)
+                 (push (cons var 'computed) cur)))
+             (setq rest (cddr rest)))
+           taints))
+        ((or 'lambda 'closure 'defun 'defmacro 'defsubst 'cl-defun 'cl-defmacro
+             'define-inline 'cl-defgeneric 'lispm-deftool)
+         nil)
+        ((or 'let 'let* 'dlet 'letrec 'cl-letf 'cl-letf*)
+         (let* ((bound (and (listp (car args))
+                            (delq nil (mapcar (lambda (b)
+                                                (lispm-security--bare (if (consp b) (car b) b)))
+                                              (car args)))))
+                (inner (lispm-security--extend-bindings
+                        (car args) env (memq head '(let* letrec cl-letf*)) 0))
+                (raw (mapcan (lambda (sub) (lispm-security--branch-taints sub inner))
+                             (cdr args))))
+           (seq-remove (lambda (pair) (memq (car pair) bound)) raw)))
+        (_ (mapcan (lambda (sub) (lispm-security--branch-taints sub env)) args))))))
+
+(defun lispm-security--walk-body (forms env visit)
+  "Walk FORMS sequentially with ENV, propagating `setq' bindings, calling VISIT."
+  (let ((cur env))
+    (dolist (sub forms cur)
+      (lispm-security--walk-env sub cur visit)
+      (cond
+       ((and (consp sub) (proper-list-p sub)
+             (memq (lispm-security--bare (car sub)) '(setq setq-default)))
+        (setq cur (lispm-security--apply-setq-env (cdr sub) cur)))
+       ((consp sub)
+        (dolist (taint (lispm-security--branch-taints sub cur))
+          (push taint cur)))))))
+
+(defun lispm-security--walk-env (form env visit)
+  "Walk FORM with lexical binding environment ENV, calling VISIT.
+VISIT receives (HEAD ARGUMENTS FORM ENV) for each call outermost first."
+  (when (and (consp form) (proper-list-p form))
+    (let ((head (lispm-security--bare (car form)))
+          (args (cdr form)))
+      (cond
+       ((eq head 'quote))
+       ((null head)
+        (dolist (sub form) (lispm-security--walk-env sub env visit)))
+       (t
+        (funcall visit head args form env)
+        (pcase head
+          ((or 'lambda 'closure)
+           (lispm-security--walk-body
+            (cdr args) (lispm-security--bind-params (car args) env) visit))
+          ((or 'defun 'defmacro 'defsubst 'cl-defun 'cl-defmacro 'define-inline 'cl-defgeneric)
+           (lispm-security--walk-body
+            (cddr args) (lispm-security--bind-params (cadr args) env) visit))
+          ('lispm-deftool
+           (let ((params (and (listp (cadr args))
+                              (mapcar (lambda (p) (if (consp p) (car p) p)) (cadr args)))))
+             (lispm-security--walk-body
+              (nthcdr 3 args) (lispm-security--bind-params params env) visit)))
+          ('cl-defmethod
+           (let* ((tail (seq-drop-while (lambda (a) (not (listp a))) (cdr args)))
+                  (params (car tail)))
+             (lispm-security--walk-body
+              (cdr tail) (lispm-security--bind-params params env) visit)))
+          ((or 'let 'dlet 'cl-letf)
+           (if (listp (car args))
+               (let ((body-env env))
+                 (dolist (binding (car args))
+                   (when (and (consp binding) (cdr binding))
+                     (lispm-security--walk-env (car (last binding)) env visit)))
+                 (setq body-env (lispm-security--extend-bindings (car args) env nil 0))
+                 (lispm-security--walk-body (cdr args) body-env visit))
+             (lispm-security--walk-body args env visit)))
+          ((or 'let* 'letrec 'cl-letf* 'if-let 'if-let* 'when-let 'when-let*
+               'and-let* 'while-let)
+           (if (listp (car args))
+               (let ((cur env))
+                 (dolist (binding (car args))
+                   (let* ((var (cond ((consp binding) (lispm-security--bare (car binding)))
+                                     (t (lispm-security--bare binding))))
+                          (init (and (consp binding) (cdr binding) (car (last binding)))))
+                     (when init
+                       (lispm-security--walk-env init cur visit))
+                     (when var
+                       (let ((val (and init (lispm-security--expr-callee init cur 0))))
+                         (push (cons var (or val 'param)) cur)))))
+                 (lispm-security--walk-body (cdr args) cur visit))
+             (lispm-security--walk-body args env visit)))
+          ((or 'dolist 'dotimes 'cl-dolist 'cl-dotimes 'pcase-dolist)
+           (let ((spec (car args)))
+             (when (consp spec)
+               (lispm-security--walk-env (cadr spec) env visit))
+             (let* ((var (and (consp spec) (lispm-security--bare (car spec))))
+                    (body-env (if var (cons (cons var 'param) env) env)))
+               (lispm-security--walk-body (cdr args) body-env visit))))
+          ('condition-case
+           (let* ((var (lispm-security--bare (car args)))
+                  (handler-env (if var (cons (cons var 'param) env) env)))
+             (lispm-security--walk-env (cadr args) env visit)
+             (dolist (handler (cddr args))
+               (when (consp handler)
+                 (lispm-security--walk-body (cdr handler) handler-env visit)))))
+          ((pred (lambda (h) (memq h lispm-security--naming-forms))) nil)
+          (_ (lispm-security--walk-body args env visit))))))))
+
 (defun lispm-security--function-names (head arguments)
   "The functions the call of HEAD names as data among ARGUMENTS: #\='F, \='F."
   (unless (memq head lispm-security--naming-forms)
@@ -384,32 +618,46 @@ LINE-OF turns a position in the code read into a line of FILE."
                                          (funcall line-of position))
                                  (lispm-security--without properties :about))
                           findings)))))
-      (dolist (form forms)
-        (lispm-security--walk
-         form
-         (lambda (head arguments call)
-           (progn
-             ;; What it calls.
-             (dolist (function (cons head (lispm-security--function-names head arguments)))
-               (when-let* ((rule (lispm-security--call-rule function)))
-                 (pcase-let ((`(,id ,severity ,_ ,title ,_ ,detail) rule))
-                   ;; A program named as written is a lesser finding.
-                   (when (and (eq id 'process)
-                              (if (eq function head)
-                                  (lispm-security--fixed-program-p head arguments)
-                                (and (memq head '(apply funcall))
-                                     (lispm-security--fixed-program-p function (cdr arguments)))))
-                     (setq severity 'low))
-                   (add id severity (format "%s: %s" title function) call
-                        :about function :evidence (symbol-name function) :detail detail))))
-             ;; Functions whose names it computes.
-             (when (and (memq head lispm-security-elisp-dynamic-calls)
-                        (lispm-security--contains-call (car arguments) lispm-security-elisp-name-makers))
-               (add 'computed-call 'high (format "Calls a function whose name it computes, with %s" head)
-                    call :about head
-                    :evidence (lispm-security-evidence (format "%S" (lispm-security--plain call)))
-                    :detail "Which function runs is decided when the code runs, from text: reading \
+      (let ((top-env (lispm-security--toplevel-env forms)))
+        (dolist (form forms)
+          (lispm-security--walk-env
+           form top-env
+           (lambda (head arguments call env)
+             (progn
+               ;; What it calls.
+               (dolist (function (cons head (lispm-security--function-names head arguments)))
+                 (when-let* ((rule (lispm-security--call-rule function)))
+                   (pcase-let ((`(,id ,severity ,_ ,title ,_ ,detail) rule))
+                     ;; A program named as written is a lesser finding.
+                     (when (and (eq id 'process)
+                                (if (eq function head)
+                                    (lispm-security--fixed-program-p head arguments)
+                                  (and (memq head '(apply funcall))
+                                       (lispm-security--fixed-program-p function (cdr arguments)))))
+                       (setq severity 'low))
+                     (add id severity (format "%s: %s" title function) call
+                          :about function :evidence (symbol-name function) :detail detail))))
+               ;; Dynamic calls: trace the callee through local/top-level bindings.
+               (when (memq head lispm-security-elisp-dynamic-calls)
+                 (let ((callee (lispm-security--expr-callee (car arguments) env 0)))
+                   (cond
+                    ((eq callee 'computed)
+                     (add 'computed-call 'high (format "Calls a function whose name it computes, with %s" head)
+                          call :about head
+                          :evidence (lispm-security-evidence (format "%S" (lispm-security--plain call)))
+                          :detail "Which function runs is decided when the code runs, from text: reading \
 cannot tell, and it is how code hides what it calls."))
+                    ((and (consp callee) (eq (car callee) 'known)
+                          (not (lispm-security--named (car arguments))))
+                     (when-let* ((function (cdr callee))
+                                 (rule (lispm-security--call-rule function)))
+                       (pcase-let ((`(,id ,severity ,_ ,title ,_ ,detail) rule))
+                         (when (and (eq id 'process)
+                                    (memq head '(apply funcall))
+                                    (lispm-security--fixed-program-p function (cdr arguments)))
+                           (setq severity 'low))
+                         (add id severity (format "%s: %s" title function) call
+                              :about function :evidence (symbol-name function) :detail detail)))))))
              ;; Variables it changes, or binds around its calls.  Binding
              ;; Emacs's own around a call is how a program is given its
              ;; environment, and lasts the call only.
@@ -468,7 +716,7 @@ beyond any call of the skill's tools."))
              ;; Its tools.
              (when (eq head 'lispm-deftool)
                (setq findings (append (lispm-security--tool-findings item call definitions file line-of)
-                                      findings))))))))
+                                      findings)))))))))
     (nreverse findings)))
 
 (defun lispm-security--without (plist key)

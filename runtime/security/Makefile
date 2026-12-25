@@ -7,7 +7,8 @@ LISPM_UI ?= ../lispm-ui
 # path, the tests of how it works with LispM's agents run too.
 LISPM_AGENT ?= ../lispm-agent/lisp
 LISPM_AUTH ?= ../lispm-auth
-LOAD_PATH = -L . -L $(LISPM_UI) $(foreach dir,$(wildcard $(LISPM_AUTH) $(LISPM_AGENT)),-L $(dir))
+LISPM_KERNEL ?= ../../lisp
+LOAD_PATH = -L . -L $(LISPM_UI) $(foreach dir,$(wildcard $(LISPM_KERNEL) $(LISPM_AUTH) $(LISPM_AGENT)),-L $(dir))
 
 FILES = lispm-security.el lispm-security-toml.el lispm-security-inventory.el \
 	lispm-security-rules.el lispm-security-elisp.el lispm-security-pins.el \
