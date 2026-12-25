@@ -195,16 +195,17 @@
         (t nil)))
 
 (defun resolve-disk-path-with-ancestor (path)
-  "Resolve existing symlink aliases in PATH, walking up to the nearest existing ancestor."
+  "Resolve existing symlink aliases in PATH using native namestrings, walking up ancestors."
   (if (not (stringp path))
       path
       (let ((cur (string-right-trim "/" path))
             (suffix '()))
         (when (string= cur "") (setf cur "/"))
         (loop
-          (let ((real (ignore-errors (probe-file cur))))
+          (let* ((pn (ignore-errors (sb-ext:parse-native-namestring cur)))
+                 (real (and pn (ignore-errors (probe-file pn)))))
             (when real
-              (let ((base (string-right-trim "/" (namestring real))))
+              (let ((base (string-right-trim "/" (sb-ext:native-namestring real))))
                 (return
                   (if suffix
                       (if (string= base "")
@@ -238,8 +239,9 @@
            (= (stamp-inode sa) (stamp-inode sb))
            (= (stamp-device sa) (stamp-device sb))))))
 
-(defun resources-overlap-p (res-a res-b)
-  "Return true when resource keys RES-A and RES-B may alias (including prefixes and hard links)."
+(defun resources-overlap-p (res-a res-b &key check-disk)
+  "Return true when resource keys RES-A and RES-B may alias.
+Only performs filesystem device/inode hard-link checks when CHECK-DISK is non-nil."
   (let ((pa (resource-path-string res-a))
         (pb (resource-path-string res-b)))
     (cond
@@ -250,15 +252,15 @@
             (consp res-b) (eq (car res-b) :prefix))
        (or (path-prefix-p (cadr res-a) (cadr res-b))
            (path-prefix-p (cadr res-b) (cadr res-a))
-           (same-existing-file-p (cadr res-a) (cadr res-b))))
+           (and check-disk (same-existing-file-p (cadr res-a) (cadr res-b)))))
       ((and (consp res-a) (eq (car res-a) :prefix))
        (or (path-prefix-p (cadr res-a) res-b)
-           (same-existing-file-p (cadr res-a) res-b)))
+           (and check-disk (same-existing-file-p (cadr res-a) res-b))))
       ((and (consp res-b) (eq (car res-b) :prefix))
        (or (path-prefix-p (cadr res-b) res-a)
-           (same-existing-file-p (cadr res-b) res-a)))
+           (and check-disk (same-existing-file-p (cadr res-b) res-a))))
       (t (or (equal res-a res-b)
-             (same-existing-file-p res-a res-b))))))
+             (and check-disk (same-existing-file-p res-a res-b)))))))
 
 (defun canonical-effect-row (effects)
   "Return a fresh sorted deduplicated Effect Row excluding `:pure'."
@@ -418,8 +420,12 @@
       ((or (effect-barrier-p eff-a) (effect-barrier-p eff-b)) t)
       ((not (eq (effect-domain eff-a) (effect-domain eff-b))) nil)
       ((and (not (effect-write-p eff-a)) (not (effect-write-p eff-b))) nil)
-      (t (resources-overlap-p (plan-call-resource call-a)
-                              (plan-call-resource call-b))))))
+      (t (let ((disk-p (and (eq (effect-domain eff-a) :fs)
+                            (not (find eff-a (plan-call-handlers call-a) :key #'first :test #'eq))
+                            (not (find eff-b (plan-call-handlers call-b) :key #'first :test #'eq)))))
+           (resources-overlap-p (plan-call-resource call-a)
+                                (plan-call-resource call-b)
+                                :check-disk disk-p))))))
 
 (defun calls-commute-p (call-a spec-a call-b spec-b)
   "Return true when CALL-A and CALL-B commute and may run concurrently."
@@ -529,8 +535,7 @@
                :out-type :list
                :host :kernel
                :effect :read-fs
-               :algebra '(:idempotent :commutative :cacheable)
-               :resource-fn #'dir-resource)
+               :algebra '(:idempotent :commutative))
               (make-op-spec
                :name :read-buffer
                :in-schema (list (make-arg-spec :buffer :string t))

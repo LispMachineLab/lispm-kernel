@@ -566,7 +566,13 @@ Signals `plan-type-error' if the combined graph contains a cycle."
           (items-conflict-with-barrier-p item other registry after-world))
         wave-items))
 
-(defun schedule-items (items seq-edges registry strict-par)
+(defun snapshot-op-registry (registry)
+  "Return a shallow immutable snapshot of operator REGISTRY."
+  (let ((copy (make-hash-table :test #'eq)))
+    (maphash (lambda (k v) (setf (gethash k copy) v)) registry)
+    copy))
+
+(defun schedule-items (items seq-edges registry strict-par &optional initial-world)
   "Partition ITEMS into ordered waves honoring `seq' barriers, dataflow deps, and conflicts."
   (when (> (length items) *plan-max-items*)
     (error 'plan-effect-error
@@ -577,8 +583,8 @@ Signals `plan-type-error' if the combined graph contains a cycle."
          (item->idx (when strict-par (make-hash-table :test #'eq)))
          (anc-bits (when strict-par (make-array n)))
          (after-world (make-hash-table :test #'eq))
-         (world-wave nil)
-         (waves '())
+         (world-wave (when initial-world -1))
+         (waves (make-array 0 :adjustable t :fill-pointer 0))
          (wave-of-item (make-hash-table :test #'eq))
          (wave-of-id (make-hash-table :test #'equal)))
     (loop for it in sorted
@@ -600,8 +606,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                                         for pw = (gethash p wave-of-item)
                                         maximize (if pw (1+ pw) 0)))
                     (min-wave (max min-from-data min-from-seq))
-                    (placed nil)
-                    (pred-has-world nil))
+                    (pred-has-world initial-world))
                (flet ((visit-pred (p)
                         (when (or (gethash p after-world)
                                   (item-has-unhandled-world-p p registry))
@@ -620,7 +625,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                  (setf (gethash item after-world) t))
                (when strict-par
                  (let ((my-anc (aref anc-bits idx)))
-                   (dolist (w waves)
+                   (loop for w across waves do
                      (dolist (other w)
                        (let ((oi (gethash other item->idx)))
                          (when (and (or (null oi) (zerop (sbit my-anc oi)))
@@ -628,39 +633,31 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                            (error 'plan-effect-error
                                   :left item :right other
                                   :reason "Conflicting operations inside strict par")))))))
-               (loop for tail on waves
-                     for widx from 0
-                     for wave-items = (first tail)
-                     for eff-after-world =
-                       (if (and world-wave (> widx world-wave) (not (gethash item after-world)))
-                           (progn (setf (gethash item after-world) t) after-world)
-                           after-world)
-                     when (and (>= widx min-wave)
-                               (not (some (lambda (lw)
-                                            (item-conflicts-with-wave-barrier-p
-                                             item lw registry eff-after-world))
-                                          (rest tail)))
-                               (not (item-conflicts-with-wave-barrier-p
-                                     item wave-items registry eff-after-world)))
-                       do (setf (first tail) (append wave-items (list item))
-                                (gethash item wave-of-item) widx
-                                placed t)
-                          (when (item-has-unhandled-world-p item registry)
-                            (setf world-wave (if world-wave (min world-wave widx) widx)))
-                          (dolist (id (item-produced-ids item))
-                            (setf (gethash id wave-of-id) widx))
-                          (return))
-               (unless placed
-                 (let ((new-idx (length waves)))
-                   (when (and world-wave (> new-idx world-wave))
-                     (setf (gethash item after-world) t))
-                   (when (item-has-unhandled-world-p item registry)
-                     (setf world-wave (if world-wave (min world-wave new-idx) new-idx)))
-                   (setf waves (append waves (list (list item)))
-                         (gethash item wave-of-item) new-idx)
-                   (dolist (id (item-produced-ids item))
-                     (setf (gethash id wave-of-id) new-idx))))))
-    waves))
+               ;; Find the latest existing wave conflicting with ITEM in a single reverse scan.
+               (let* ((last-conflict
+                        (loop for widx from (1- (length waves)) downto 0
+                              for wave-items = (aref waves widx)
+                              when (and world-wave (> widx world-wave)
+                                        (not (gethash item after-world)))
+                                do (setf (gethash item after-world) t)
+                              when (item-conflicts-with-wave-barrier-p
+                                    item wave-items registry after-world)
+                                return widx))
+                      (target-wave (max min-wave (if last-conflict (1+ last-conflict) 0))))
+                 (when (and world-wave (> target-wave world-wave))
+                   (setf (gethash item after-world) t))
+                 (when (item-has-unhandled-world-p item registry)
+                   (setf world-wave (if world-wave (min world-wave target-wave) target-wave)))
+                 (if (< target-wave (length waves))
+                     (setf (aref waves target-wave)
+                           (append (aref waves target-wave) (list item)))
+                     (progn
+                       (setf target-wave (length waves))
+                       (vector-push-extend (list item) waves)))
+                 (setf (gethash item wave-of-item) target-wave)
+                 (dolist (id (item-produced-ids item))
+                   (setf (gethash id wave-of-id) target-wave)))))
+    (coerce waves 'list)))
 
 (defun rewrite-item-aliases (item alias-map)
   "Rewrite any `plan-arg-ref' inside ITEM whose target was deduplicated via ALIAS-MAP."
@@ -744,13 +741,13 @@ Signals `plan-type-error' if the combined graph contains a cycle."
        (compile-canonical-node (plan-fallback-primary item) root registry strict-par '())
        (compile-canonical-node (plan-fallback-backup item) root registry strict-par '())))))
 
-(defun compile-canonical-node (canon root registry strict-par effect-row)
+(defun compile-canonical-node (canon root registry strict-par effect-row &optional initial-world)
   "Schedule canonicalized CANON into waves, apply CSE alias rewriting and batch fusion."
   (let* ((seq-edges (make-hash-table :test #'eq))
          (flat-items (collect-seq-items-and-edges canon seq-edges))
          (raw-waves (progn
                       (validate-recovery-subplans flat-items root registry strict-par)
-                      (schedule-items flat-items seq-edges registry strict-par)))
+                      (schedule-items flat-items seq-edges registry strict-par initial-world)))
          (seen (make-hash-table :test #'equal))
          (alias-map (make-hash-table :test #'equal))
          (refs '())
@@ -759,7 +756,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
          (deduped 0)
          (merged 0)
          (wave-idx 0)
-         (saw-world nil))
+         (saw-world initial-world))
     (dolist (wave-items raw-waves)
       (let ((kept '()))
         (dolist (raw-item wave-items)
@@ -821,8 +818,11 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                        (not (find eff (plan-call-handlers leaf) :key #'first :test #'eq)))
               (let ((res-fn (op-spec-resource-fn spec)))
                 (when res-fn
-                  (let ((raw-res (funcall res-fn (plan-call-args leaf) ".")))
-                    (push (cons raw-res (plan-call-resource leaf)) fs-assumptions))))))))
+                  (let* ((raw-res (funcall res-fn (plan-call-args leaf) "."))
+                         (st (file-stamp raw-path :follow t))
+                         (dev-ino (and st (cons (stamp-device st) (stamp-inode st)))))
+                    (push (list raw-path raw-res (plan-call-resource leaf) dev-ino)
+                          fs-assumptions))))))))
       (make-compiled-plan
        waves
        all-refs
@@ -832,7 +832,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
              :waves (length waves))
        root
        effect-row
-       registry
+       (snapshot-op-registry registry)
        (and strict-par t)
        (nreverse fs-assumptions)))))
 

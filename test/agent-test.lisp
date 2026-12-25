@@ -686,7 +686,8 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
     (write-string (sse-event "{\"type\":\"message_stop\"}" "message_stop") out)))
 
 (deftest agent-algebraic-dedup-and-wave-barriers ()
-  (with-globals ((lispm-kernel:*experimental-plan* t))
+  (with-globals ((lispm-kernel:*experimental-plan* t)
+                 (lispm-kernel/plan::*plan-cache-freshness-seconds* 0))
     (with-directory (dir)
     (let ((target (path dir "doc.txt")))
       (write-file target "version-1")

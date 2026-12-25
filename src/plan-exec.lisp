@@ -181,17 +181,19 @@ Traverses proper list tails iteratively at the same nesting depth."
          (cadr resource))
         (t nil)))
 
+(defparameter *plan-cache-freshness-seconds* 2
+  "Minimum age in seconds for both mtime and ctime before trusting a file stamp for reuse.")
+
 (defun stamp-safe-for-reuse-p (st)
-  "Return true when ST is safe for stamp-based reuse without risking same-tick aliasing."
+  "Return true when ST is strictly older than `*plan-cache-freshness-seconds*' on both mtime and ctime."
   (and (stamp-p st)
-       (or (and (native-stat-p)
-                (not (zerop (mod (stamp-mtime st) 1000000000)))
-                (not (zerop (mod (stamp-ctime st) 1000000000))))
-           (let ((now-unix (- (get-universal-time) 2208988800))
-                 (mtime-sec (floor (stamp-mtime st) 1000000000))
-                 (ctime-sec (floor (stamp-ctime st) 1000000000)))
-             (and (< (+ mtime-sec 2) now-unix)
-                  (< (+ ctime-sec 2) now-unix))))))
+       (let ((guard *plan-cache-freshness-seconds*))
+         (or (<= guard 0)
+             (let ((now-unix (- (get-universal-time) 2208988800))
+                   (mtime-sec (floor (stamp-mtime st) 1000000000))
+                   (ctime-sec (floor (stamp-ctime st) 1000000000)))
+               (and (< (+ mtime-sec guard) now-unix)
+                    (< (+ ctime-sec guard) now-unix)))))))
 
 (defun call-stamp-path (call)
   "Return the current requested filesystem `:path' of CALL for stamp validation."
@@ -335,17 +337,17 @@ Returns (values VALUE HIT-P)."
       (push patch (plan-exec-ctx-staged-patches ctx)))))
 
 (defun merge-exec-ctx (parent child)
-  "Charge CHILD's accumulated wire bytes against PARENT and commit staged patches."
+  "Charge CHILD's accumulated wire bytes against PARENT atomically and commit staged patches."
   (when (and parent child)
     (let ((child-bytes (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                          (plan-exec-ctx-acc-bytes child))))
       (when (and (plan-exec-ctx-max-bytes parent) (plusp child-bytes))
         (let ((cap (plan-exec-ctx-max-bytes parent)))
           (sb-thread:with-mutex ((plan-exec-ctx-lock parent))
-            (incf (plan-exec-ctx-acc-bytes parent) child-bytes)
-            (when (> (plan-exec-ctx-acc-bytes parent) cap)
+            (when (> (+ (plan-exec-ctx-acc-bytes parent) child-bytes) cap)
               (error 'plan-effect-error
-                     :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))))))
+                     :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))
+            (incf (plan-exec-ctx-acc-bytes parent) child-bytes)))))
     (let ((patches (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                      (reverse (plan-exec-ctx-staged-patches child)))))
       (dolist (p patches)
@@ -428,6 +430,7 @@ Returns (values VALUE HANDLED-P)."
                                 :op op
                                 :path (plan-call-resource call)
                                 :args (plan-call-args call))))
+               (record-exec-bytes ctx patch)
                (record-staged-patch ctx patch)
                (return (values t t))))
             (:overlay
@@ -636,8 +639,11 @@ Returns (values VALUE HANDLED-P)."
          (spec (find-op-spec op registry))
          (custom (and executors (gethash op executors)))
          ;; Isolate custom executors and non-default registries from read caching.
-         (cache-read-active (and use-cache cache (null custom)
-                                 (eq registry *default-op-registry*))))
+         (builtin-spec (find-op-spec op *default-op-registry*))
+         (matches-builtin (and builtin-spec
+                               (eq (op-spec-effect spec) (op-spec-effect builtin-spec))
+                               (eq (op-spec-out-type spec) (op-spec-out-type builtin-spec))))
+         (cache-read-active (and use-cache cache (null custom) matches-builtin)))
     (multiple-value-bind (hval handled-p)
         (try-apply-effect-handler effective spec ctx root)
       (when handled-p
@@ -675,11 +681,12 @@ Returns (values VALUE HANDLED-P)."
       (values (plan-call-id effective) value nil))))
 
 (defun execute-scheduled-waves (compiled registry cache executors use-cache threads by-id ctx
-                                &optional (strict-par nil))
+                                &optional (strict-par nil) (initial-world nil))
   "Execute all waves of COMPILED into BY-ID and CTX; return list of (ID VALUE CACHED-P)."
   (let ((triples '())
         (plan-root (compiled-plan-root compiled))
-        (refs (compiled-plan-refs compiled)))
+        (refs (compiled-plan-refs compiled))
+        (saw-world initial-world))
     (dolist (wave (compiled-plan-waves compiled))
       (checkpoint)
       (let* ((items (plan-wave-items wave))
@@ -691,13 +698,16 @@ Returns (values VALUE HANDLED-P)."
                    (parallel-map
                     (lambda (item)
                       (execute-wave-item item registry cache executors
-                                         use-cache inner-threads by-id plan-root ctx strict-par))
+                                         use-cache inner-threads by-id plan-root ctx strict-par saw-world))
                     items
                     :threads threads)
                    (mapcar (lambda (item)
                              (execute-wave-item item registry cache executors
-                                                use-cache threads by-id plan-root ctx strict-par))
+                                                use-cache threads by-id plan-root ctx strict-par saw-world))
                            items))))
+        (dolist (item items)
+          (when (item-has-unhandled-world-p item registry)
+            (setf saw-world t)))
         (dolist (group item-results)
           (dolist (triple group)
             (destructuring-bind (id val cached-p) triple
@@ -710,13 +720,13 @@ Returns (values VALUE HANDLED-P)."
     (nreverse triples)))
 
 (defun execute-subplan (node registry cache executors use-cache threads parent-by-id root parent-ctx
-                        &optional (strict-par nil))
+                        &optional (strict-par nil) (saw-world nil))
   "Compile and execute canonical recovery body NODE with isolated local results and staged patches."
-  (let* ((sub-compiled (compile-canonical-node node root registry strict-par '()))
+  (let* ((sub-compiled (compile-canonical-node node root registry strict-par '() saw-world))
          (local-by-id (copy-result-table parent-by-id))
          (local-ctx (make-plan-exec-ctx :max-bytes (and parent-ctx (plan-exec-ctx-max-bytes parent-ctx))))
          (triples (execute-scheduled-waves sub-compiled registry cache executors
-                                           use-cache threads local-by-id local-ctx strict-par)))
+                                           use-cache threads local-by-id local-ctx strict-par saw-world)))
     ;; Commit staged patches and results only after the subplan succeeds.
     (merge-exec-ctx parent-ctx local-ctx)
     (dolist (ref (compiled-plan-refs sub-compiled))
@@ -726,7 +736,7 @@ Returns (values VALUE HANDLED-P)."
     triples))
 
 (defun execute-wave-item (item registry cache executors use-cache threads by-id root ctx
-                          &optional (strict-par nil))
+                          &optional (strict-par nil) (saw-world nil))
   "Execute one wave ITEM; return list of (ID VALUE CACHED-P) triples."
   (etypecase item
     (plan-call
@@ -775,7 +785,7 @@ Returns (values VALUE HANDLED-P)."
              do (checkpoint)
                 (handler-case
                     (return (execute-subplan body registry cache executors
-                                             use-cache threads by-id root ctx strict-par))
+                                             use-cache threads by-id root ctx strict-par saw-world))
                   (error (e)
                     (when (= attempt max-n)
                       (error e)))))))
@@ -783,13 +793,28 @@ Returns (values VALUE HANDLED-P)."
      (checkpoint)
      (handler-case
          (execute-subplan (plan-fallback-primary item) registry cache executors
-                          use-cache threads by-id root ctx strict-par)
+                          use-cache threads by-id root ctx strict-par saw-world)
        (error ()
          (checkpoint)
          (execute-subplan (plan-fallback-backup item) registry cache executors
-                          use-cache threads by-id root ctx strict-par))))
+                          use-cache threads by-id root ctx strict-par saw-world))))
     ((or plan-par plan-seq)
-     (execute-subplan item registry cache executors use-cache threads by-id root ctx strict-par))))
+     (execute-subplan item registry cache executors use-cache threads by-id root ctx strict-par saw-world))))
+
+(defun verify-registry-matches-snapshot (compiled registry snapshot)
+  "Verify every operator referenced in COMPILED matches SNAPSHOT in REGISTRY."
+  (dolist (wave (compiled-plan-waves compiled))
+    (dolist (item (plan-wave-items wave))
+      (dolist (leaf (item-leaf-calls item))
+        (let* ((op (plan-call-op leaf))
+               (cur (find-op-spec op registry))
+               (snap (find-op-spec op snapshot)))
+          (unless (and cur snap
+                       (eq (op-spec-effect cur) (op-spec-effect snap))
+                       (eq (op-spec-out-type cur) (op-spec-out-type snap)))
+            (error 'plan-effect-error
+                   :reason (format nil "Execution registry spec for ~S differs from compiled snapshot"
+                                   op))))))))
 
 (defun execute-plan (plan-or-sexp &key (root ".") (registry *default-op-registry* registry-supplied-p)
                                        (cache *kernel-plan-cache*) (use-cache t)
@@ -803,19 +828,23 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
          (eff-registry
            (if (compiled-plan-p plan-or-sexp)
                (let ((bound (compiled-plan-registry compiled)))
-                 (when (and registry-supplied-p bound (not (eq registry bound)))
-                   (error 'plan-effect-error
-                          :reason "Execution registry does not match compiled plan's validated registry"))
+                 (when (and registry-supplied-p bound)
+                   (verify-registry-matches-snapshot compiled registry bound))
                  (when (and strict-par (not (compiled-plan-strict-par compiled)))
                    (error 'plan-effect-error
                           :reason "Compiled plan was not validated with :strict-par t"))
                  (dolist (assumption (compiled-plan-fs-assumptions compiled))
-                   (unless (equal (resolve-disk-resource (car assumption)) (cdr assumption))
-                     (error 'plan-effect-error
-                            :reason (format nil "Compiled plan filesystem alias changed for ~S; recompile plan"
-                                            (car assumption)))))
+                   (destructuring-bind (raw-path raw-res expected-res expected-dev-ino) assumption
+                     (let* ((cur-res (resolve-disk-resource raw-res))
+                            (st (file-stamp raw-path :follow t))
+                            (cur-dev-ino (and st (cons (stamp-device st) (stamp-inode st)))))
+                       (unless (and (equal cur-res expected-res)
+                                    (equal cur-dev-ino expected-dev-ino))
+                         (error 'plan-effect-error
+                                :reason (format nil "Compiled plan filesystem alias/inode changed for ~S; recompile plan"
+                                                raw-path))))))
                  (or bound registry))
-               registry))
+               (or (compiled-plan-registry compiled) registry)))
          (eff-strict-par (or strict-par (compiled-plan-strict-par compiled)))
          (ctx (make-plan-exec-ctx :max-bytes max-bytes))
          (by-id (make-hash-table :test #'equal))

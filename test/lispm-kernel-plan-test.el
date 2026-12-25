@@ -114,7 +114,16 @@
             (should (equal "hello-from-a" (lispm-plan-result-get payload "a1")))
             (should (equal "hello-from-a" (lispm-plan-result-get payload "a2")))
             (should (equal "hello-from-b" (lispm-plan-result-get payload "b1")))
-            ;; Second run hits the kernel stamp cache.
+            ;; After files age past the freshness window, repeated runs hit the stamp cache.
+            (sleep-for 3.1)
+            (setq done nil status nil payload nil)
+            (lispm-kernel-plan-run
+             rt plan :root dir
+             :on-result (lambda (kind val)
+                          (unless (eq kind 'chunk)
+                            (setq status kind payload val done t))))
+            (should (lispm-kernel-plan-test--wait rt (lambda () done)))
+            (should (eq status 'success))
             (setq done nil status nil payload nil)
             (lispm-kernel-plan-run
              rt plan :root dir
