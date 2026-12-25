@@ -653,7 +653,8 @@ editor and unknown tools route to `:editor' with `:ask'."
   (last-stream-tools '() :type list))
 
 (defstruct (agent-turn (:constructor make-agent-turn
-                        (id url headers max-steps auto-continue body-json unsaved-files))
+                        (id url headers max-steps auto-continue body-json unsaved-files
+                         &optional (root ".") (env '())))
                        (:copier nil))
   "Transient active turn state, released cleanly upon returning to `:idle'."
   (id "" :type string :read-only t)
@@ -664,6 +665,8 @@ editor and unknown tools route to `:editor' with `:ask'."
   (auto-continue t :type boolean :read-only t)
   (body-json "{}" :type string)
   (unsaved-files '() :type list)
+  (root "." :type string :read-only t)
+  (env '() :type list :read-only t)
   (stream-job-id nil :type (or null integer))
   (decoder nil)
   (text-chunks '() :type list)
@@ -925,14 +928,16 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
   "Build (values PLAN-CALL OP-SPEC) for algebraic conflict and dedup analysis."
   (let* ((name (agent-call-name call))
          (base-spec (agent-tool-plan-spec name))
+         (is-fs-read (eq (lispm-kernel/plan:op-spec-effect base-spec) :read-fs))
+         ;; Defer synchronous filesystem routing probes for post-barrier waves until dispatch.
+         (deferred-fs-read (and (not resolve-symlinks) is-fs-read))
          (routed-to-editor (and (eq (agent-call-host call) :kernel)
-                                (or (and editor-mutated-p
-                                         (eq (lispm-kernel/plan:op-spec-effect base-spec) :read-fs))
+                                (or deferred-fs-read
+                                    (and editor-mutated-p is-fs-read)
                                     (agent-call-needs-editor-p
                                      root unsaved-files name (agent-call-input-json call)))))
          (eff-host (if routed-to-editor :editor (agent-call-host call)))
-         (editor-fs-read (and (eq eff-host :editor)
-                              (eq (lispm-kernel/plan:op-spec-effect base-spec) :read-fs)))
+         (editor-fs-read (and (eq eff-host :editor) is-fs-read))
          (spec (if editor-fs-read
                    *agent-editor-read-fallback-spec*
                    base-spec)))

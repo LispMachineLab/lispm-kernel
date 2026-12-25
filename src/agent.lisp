@@ -212,7 +212,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
 (defun agent-invalidate-cache-for-call (actor call)
   "Invalidate kernel plan cache entries impacted by mutating CALL when experimental plan is on."
   (when *experimental-plan*
-    (let* ((spec (agent-tool-plan-spec (agent-call-name call)))
+    (let* ((turn (agent-actor-turn actor))
+           (root (if turn (agent-turn-root turn) (agent-actor-root actor)))
+           (spec (agent-tool-plan-spec (agent-call-name call)))
            (eff (lispm-kernel/plan:op-spec-effect spec)))
       (cond
         ((eq eff :write-fs)
@@ -220,7 +222,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                 (raw (lispm-kernel/json:json-get obj "path")))
            (if (stringp raw)
                (lispm-kernel/plan:plan-cache-invalidate-kernel-path
-                (agent-canonicalize-with-ancestor (agent-resolve-path (agent-actor-root actor) raw)))
+                (agent-canonicalize-with-ancestor (agent-resolve-path root raw)))
                (lispm-kernel/plan:plan-cache-bump-kernel-epoch))))
         ((eq eff :world)
          (lispm-kernel/plan:plan-cache-bump-kernel-epoch))))))
@@ -240,7 +242,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
     (multiple-value-bind (job-name job-input format-fn)
         (agent-build-kernel-tool-plan
          (agent-call-name call) (agent-call-input-json call)
-         (agent-actor-root actor) (agent-actor-env actor))
+         (agent-turn-root turn) (agent-turn-env turn))
       (if (null job-name)
           (progn
             (setf (agent-call-host call) :editor)
@@ -338,7 +340,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
     (if (and (eq (agent-call-host call) :kernel)
              (not stale-fs-read-p)
              (not (agent-call-needs-editor-p
-                   (agent-actor-root actor)
+                   (agent-turn-root turn)
                    (agent-turn-unsaved-files turn)
                    (agent-call-name call)
                    (agent-call-input-json call))))
@@ -519,6 +521,14 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
   (let* ((turn (agent-actor-turn actor))
          (wave-entries (pop (agent-turn-pending-waves turn))))
     (when (and turn wave-entries)
+      ;; Re-check current session tool policy for queued waves in case agent-start updated policies.
+      (dolist (entry wave-entries)
+        (let ((call (car entry)))
+          (multiple-value-bind (host approval reasons)
+              (agent-classify-tool (agent-actor-tool-policies actor) (agent-call-name call))
+            (setf (agent-call-host call) host
+                  (agent-call-approval call) approval
+                  (agent-call-reasons call) reasons))))
       (let* ((batch-enabled (and *experimental-plan*
                                  (agent-actor-experimental-plan actor)
                                  (agent-actor-batch-editor-reads actor)))
@@ -585,7 +595,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
           (agent-turn-calls turn) calls
           (agent-turn-pending-waves turn)
           (if (and *experimental-plan* (agent-actor-experimental-plan actor))
-              (agent-plan-tool-waves calls invalid (agent-actor-root actor)
+              (agent-plan-tool-waves calls invalid (agent-turn-root turn)
                                      (agent-turn-unsaved-files turn)
                                      (agent-turn-editor-mutated-p turn))
               (list (mapcar (lambda (c)
@@ -687,7 +697,8 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
          (body (or (getf input :body) "{}"))
          (unsaved (loop for f in (agent-coerce-list (getf input :unsaved-files))
                         when (stringp f) collect f))
-         (turn (make-agent-turn turn-id url headers max-steps auto-continue body unsaved)))
+         (turn (make-agent-turn turn-id url headers max-steps auto-continue body unsaved
+                                (agent-actor-root actor) (copy-list (agent-actor-env actor)))))
     (setf (agent-actor-turn actor) turn)
     (agent-emit-turn-event mgr actor (list :turn-id turn-id :step 1 :type :turn-started))
     (agent-start-http-step mgr actor)))

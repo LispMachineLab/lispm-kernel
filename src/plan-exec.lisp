@@ -185,9 +185,23 @@ Traverses proper list tails iteratively at the same nesting depth."
 (defparameter *plan-cache-freshness-seconds* 2
   "Minimum age in seconds for both mtime and ctime before trusting a file stamp for reuse.")
 
-(defun stamp-safe-for-reuse-p (st)
-  "Return true when ST is strictly older than `*plan-cache-freshness-seconds*' on both mtime and ctime."
+(defun volatile-pseudo-path-p (path)
+  "Return true when PATH lies under a volatile pseudo-filesystem (`/proc', `/sys', `/dev')."
+  (and (stringp path)
+       (or (path-prefix-p "/proc" path)
+           (path-prefix-p "/sys" path)
+           (path-prefix-p "/dev" path))))
+
+(defun stamp-safe-for-reuse-p (st &optional path value)
+  "Return true when ST is safe to trust for stamp-validated caching."
   (and (stamp-p st)
+       (not (volatile-pseudo-path-p path))
+       ;; Exclude pseudo-files whose stat reports size 0 yet reads produce non-empty content.
+       (not (and (zerop (stamp-size st))
+                 (or (and (stringp value) (plusp (length value)))
+                     (and (consp value)
+                          (stringp (getf value :content))
+                          (plusp (length (getf value :content)))))))
        (let ((guard *plan-cache-freshness-seconds*))
          (or (<= guard 0)
              (let ((now-unix (- (get-universal-time) 2208988800))
@@ -245,7 +259,7 @@ Returns (values VALUE HIT-P)."
              (let ((cur (file-stamp spath :follow t)))
                (if (and cur
                         (stamp= cur (cache-entry-stamp entry))
-                        (stamp-safe-for-reuse-p cur))
+                        (stamp-safe-for-reuse-p cur spath (cache-entry-value entry)))
                    (values (clone-cache-value (cache-entry-value entry)) t)
                    (progn
                      (plan-cache-evict-if-same cache ckey entry)
@@ -270,7 +284,7 @@ Returns (values VALUE HIT-P)."
                    observed-stamp
                    (when (and (eq eff :read-fs) spath)
                      (file-stamp spath :follow t)))))
-      (unless (and (eq eff :read-fs) (not (stamp-safe-for-reuse-p st)))
+      (unless (and (eq eff :read-fs) (not (stamp-safe-for-reuse-p st spath value)))
         (let ((ebytes (+ (estimate-datum-bytes ckey *plan-cache-max-item-bytes*)
                          (estimate-datum-bytes value *plan-cache-max-item-bytes*))))
           (unless (> ebytes *plan-cache-max-item-bytes*)
@@ -298,7 +312,7 @@ Returns (values VALUE HIT-P)."
                       (file-stamp path :follow t))))
         (if (and cur
                  (stamp= cur (cache-entry-stamp entry))
-                 (stamp-safe-for-reuse-p cur))
+                 (stamp-safe-for-reuse-p cur path (cache-entry-value entry)))
             (values (clone-cache-value (cache-entry-value entry)) t)
             (progn
               (plan-cache-evict-if-same cache key entry)
@@ -306,8 +320,7 @@ Returns (values VALUE HIT-P)."
 
 (defun plan-cache-put-file (key path stamp value &optional (cache *kernel-plan-cache*))
   "Store VALUE for KEY in CACHE validated by file STAMP of PATH."
-  (declare (ignore path))
-  (when (stamp-safe-for-reuse-p stamp)
+  (when (stamp-safe-for-reuse-p stamp path value)
     (let ((ebytes (+ (estimate-datum-bytes key *plan-cache-max-item-bytes*)
                      (estimate-datum-bytes value *plan-cache-max-item-bytes*))))
       (unless (> ebytes *plan-cache-max-item-bytes*)
@@ -602,7 +615,9 @@ Returns (values VALUE HANDLED-P)."
                (when (zerop (logand count 255))
                  (checkpoint))
                (let ((entry (handler-case (sb-posix:readdir directory)
-                              (sb-posix:syscall-error () nil))))
+                              (sb-posix:syscall-error (err)
+                                (error 'plan-effect-error
+                                       :reason (format nil "Failed reading directory ~A: ~A" path err))))))
                  (when (or (null entry) (sb-alien:null-alien entry))
                    (return))
                  (incf count)
@@ -669,7 +684,7 @@ Returns (values VALUE HANDLED-P)."
                (resource (if res-fn (funcall res-fn canon-args ".") :all))
                (handlers (plan-call-handlers call))
                (resolved (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
-                                         :canonical-key (list* (plan-call-op call) canon-args
+                                         :canonical-key (list* (plan-call-op call) (canonical-key-args canon-args)
                                                                (when handlers (list :handlers handlers)))
                                          :resource resource
                                          :effectful (plan-call-effectful call)

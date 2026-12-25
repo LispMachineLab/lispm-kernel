@@ -375,12 +375,12 @@
           append (list k v))))
 
 (defun canonical-key-value (val)
-  "Convert VAL into a structural `equal'-comparable key representation (including vectors)."
+  "Convert VAL into an unambiguous `equal'-comparable structural key (distinguishing lists/vectors)."
   (cond
-    ((plan-arg-ref-p val) (plan-arg-ref-sexp val))
+    ((plan-arg-ref-p val) (list :ref-tag (plan-arg-ref-sexp val)))
     ((stringp val) val)
     ((vectorp val)
-     (cons :%vec (loop for el across val collect (canonical-key-value el))))
+     (cons :vec-tag (loop for el across val collect (canonical-key-value el))))
     ((consp val)
      (let* ((head (cons (canonical-key-value (car val)) nil))
             (tail head)
@@ -392,13 +392,18 @@
                         cur (cdr cur))))
        (when cur
          (setf (cdr tail) (canonical-key-value cur)))
-       head))
+       (cons :list-tag head)))
     (t val)))
 
 (defun canonical-key-args (args)
-  "Convert ARGS into a structural key plist with refs and vectors rendered structurally."
+  "Convert ARGS into a structural key plist with refs, lists, and vectors unambiguously encoded."
   (loop for (k v) on args by #'cddr
         append (list k (canonical-key-value v))))
+
+(defun wire-safe-args (args)
+  "Convert ARGS into a wire-printable plist, preserving vectors and rendering `plan-arg-ref' only."
+  (loop for (k v) on args by #'cddr
+        append (list k (if (plan-arg-ref-p v) (plan-arg-ref-sexp v) v))))
 
 (defun flatten-par-children (children)
   "Apply associativity law: (par (par a b) c) -> (par a b c)."
@@ -850,8 +855,8 @@ Signals `plan-type-error' if the combined graph contains a cycle."
               (let ((res-fn (op-spec-resource-fn spec)))
                 (when res-fn
                   (let* ((raw-res (funcall res-fn (plan-call-args leaf) "."))
-                         (st (file-stamp raw-path :follow t))
-                         (dev-ino (and st (cons (stamp-device st) (stamp-inode st)))))
+                         (cached-id (cached-file-dev-inode raw-path))
+                         (dev-ino (and (consp cached-id) cached-id)))
                     (push (list raw-path raw-res (plan-call-resource leaf) dev-ino)
                           fs-assumptions))))))))
       (make-compiled-plan
@@ -873,7 +878,8 @@ Signals `plan-type-error' if the combined graph contains a cycle."
 
 (defun compile-plan (sexp &key (root ".") (registry *default-op-registry*) (strict-par nil))
   "Compile surface SEXP into a typed, effect-checked, deduplicated, wave-scheduled `compiled-plan'."
-  (let* ((ast (parse-plan sexp))
+  (let* ((*plan-fs-id-cache* (or *plan-fs-id-cache* (make-hash-table :test #'equal)))
+         (ast (parse-plan sexp))
          (checked (type-check-plan ast :registry registry))
          (effect-row (infer-effect-row checked :registry registry))
          (canon (canonicalize-plan checked :root root :registry registry)))
@@ -888,7 +894,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
      (list :kind (if (plan-call-effectful item) :perform :call)
            :id (plan-call-id item)
            :op (plan-call-op item)
-           :args (canonical-key-args (plan-call-args item))
+           :args (wire-safe-args (plan-call-args item))
            :resource (plan-call-resource item)))
     (plan-batch
      (list :kind :batch
