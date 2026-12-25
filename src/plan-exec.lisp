@@ -691,7 +691,14 @@ Returns (values VALUE HANDLED-P)."
                                             (let ((extracted
                                                     (if fld
                                                         (if (valid-plist-p val)
-                                                            (getf val fld)
+                                                            (let* ((missing (load-time-value (list :missing)))
+                                                                   (found (getf val fld missing)))
+                                                              (when (eq found missing)
+                                                                (error 'plan-type-error
+                                                                       :op (plan-call-op call) :field k
+                                                                       :reason (format nil "Missing :field ~S in plist output of ~S"
+                                                                                       fld tid)))
+                                                              found)
                                                             (error 'plan-type-error
                                                                    :op (plan-call-op call) :field k
                                                                    :reason (format nil "Expected plist from ~S for :field ~S, got ~S"
@@ -724,6 +731,16 @@ Returns (values VALUE HANDLED-P)."
       (maphash (lambda (k v) (setf (gethash k dst) v)) src))
     dst))
 
+(defun schemas-compatible-p (schema-a schema-b)
+  "Return true when input schemas SCHEMA-A and SCHEMA-B declare the same keys, types, and required flags."
+  (and (= (length schema-a) (length schema-b))
+       (every (lambda (a)
+                (let ((b (find (arg-spec-key a) schema-b :key #'arg-spec-key :test #'eq)))
+                  (and b
+                       (eq (arg-spec-type a) (arg-spec-type b))
+                       (eq (arg-spec-required a) (arg-spec-required b)))))
+              schema-a)))
+
 (defun execute-single-call (call registry cache executors use-cache &optional by-id (root ".") ctx)
   "Execute CALL through handlers, cache, or executor; return (values ID VALUE CACHED-P)."
   (let* ((effective (if by-id (resolve-plan-call call by-id root registry) call))
@@ -735,7 +752,9 @@ Returns (values VALUE HANDLED-P)."
          (matches-builtin (and builtin-spec
                                (eq (op-spec-effect spec) (op-spec-effect builtin-spec))
                                (eq (op-spec-host spec) (op-spec-host builtin-spec))
-                               (eq (op-spec-out-type spec) (op-spec-out-type builtin-spec))))
+                               (eq (op-spec-out-type spec) (op-spec-out-type builtin-spec))
+                               (schemas-compatible-p (op-spec-in-schema spec)
+                                                     (op-spec-in-schema builtin-spec))))
          (cache-read-active (and use-cache cache (null custom) matches-builtin)))
     (multiple-value-bind (hval handled-p)
         (try-apply-effect-handler effective spec ctx root)
@@ -748,13 +767,10 @@ Returns (values VALUE HANDLED-P)."
         (record-exec-bytes ctx hval)
         (return-from execute-single-call (values (plan-call-id effective) hval nil))))
     (unless custom
-      (let ((builtin (find-op-spec op *builtin-op-registry*)))
-        (unless (and builtin
-                     (eq (op-spec-effect spec) (op-spec-effect builtin))
-                     (eq (op-spec-host spec) (op-spec-host builtin)))
-          (error 'plan-effect-error
-                 :reason (format nil "Custom spec for ~S (~S / ~S) requires an explicit executor"
-                                 op (op-spec-host spec) (op-spec-effect spec))))))
+      (unless matches-builtin
+        (error 'plan-effect-error
+               :reason (format nil "Custom spec for ~S (~S / ~S) requires an explicit executor"
+                               op (op-spec-host spec) (op-spec-effect spec)))))
     (when cache-read-active
       (multiple-value-bind (cached hit-p) (plan-cache-lookup cache effective spec)
         (when hit-p

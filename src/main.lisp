@@ -112,7 +112,11 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
         :nanoseconds (and (lispm-kernel/files:native-stat-p) t)
         :features (append '(:agent-actors :sse-decode :effect-rpc :socket-reconnect)
                           (when *experimental-plan* '(:experimental-plan)))
-        :jobs (sort (loop for name being the hash-keys of *jobs* collect name) #'string<)))
+        :jobs (sort (loop for name being the hash-keys of *jobs*
+                          when (or *experimental-plan*
+                                   (not (member name '(:plan-compile :plan-run) :test #'eq)))
+                            collect name)
+                    #'string<)))
 
 (declaim (ftype (function () *) main))
 

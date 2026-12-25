@@ -786,6 +786,8 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
         (let ((turn-id (agent-turn-id turn))
               (step (agent-turn-step turn)))
           (dolist (call (agent-turn-calls turn))
+            (when (member (agent-call-status call) '(:running :awaiting-effect) :test #'eq)
+              (agent-invalidate-cache-for-call actor call))
             (unless (eq (agent-call-status call) :done)
               (setf (agent-call-status call) :done
                     (agent-call-result call) reason
