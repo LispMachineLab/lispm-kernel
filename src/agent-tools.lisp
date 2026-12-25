@@ -980,7 +980,17 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
                  :canonical-key (list eff-host name (agent-call-input-json call))
                  :resource :all)
                 spec)))
-    (let* ((obj (agent-parse-json-object (agent-call-input-json call)))
+    (let ((decoded (handler-case
+                       (lispm-kernel/json:parse-json (agent-call-input-json call) :preserve-literals t)
+                     (error () :invalid))))
+      (unless (lispm-kernel/json:json-object-p decoded)
+        (return-from agent-call-algebra-proxy
+          (values (lispm-kernel/plan:make-plan-call
+                   (agent-call-id call) (lispm-kernel/plan:op-spec-name spec) '()
+                   :canonical-key (list :non-object eff-host name (agent-call-input-json call))
+                   :resource :all)
+                  spec)))
+      (let* ((obj decoded)
          (pairs (sort (copy-list (lispm-kernel/json:json-object-pairs obj))
                       #'string< :key #'car))
          (is-fs-domain (eq (lispm-kernel/plan:effect-domain (lispm-kernel/plan:op-spec-effect spec)) :fs))
@@ -1034,7 +1044,7 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
     (values (lispm-kernel/plan:make-plan-call
              (agent-call-id call) (lispm-kernel/plan:op-spec-name spec) '()
              :canonical-key ckey :resource resource)
-            spec))))
+            spec)))))
 
 (defparameter *agent-max-dedup-dependents* 8
   "Maximum deduplicated dependents attached to a single primary agent call.")

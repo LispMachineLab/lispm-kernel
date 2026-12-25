@@ -380,7 +380,10 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
            (and check-disk (same-existing-file-p (cadr res-b) res-a))))
       (t (or (equal res-a res-b)
              (and fs-p (stringp res-a) (stringp res-b)
-                  (string= (path-fold-key res-a) (path-fold-key res-b)))
+                  (or (path-prefix-p res-a res-b)
+                      (path-prefix-p res-b res-a)
+                      (path-prefix-ci-p res-a res-b)
+                      (path-prefix-ci-p res-b res-a)))
              (and check-disk (same-existing-file-p res-a res-b)))))))
 
 (defun canonical-effect-row (effects)
@@ -824,10 +827,11 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
 
 (defun valid-plist-p (list)
   "Return true when LIST is a proper even-length list with symbol keys."
-  (and (listp list)
-       (loop for tail on list by #'cddr
-             always (and (consp (cdr tail))
-                         (symbolp (car tail))))))
+  (loop for tail = list then (cddr tail)
+        while (consp tail)
+        unless (and (consp (cdr tail)) (symbolp (car tail)))
+          do (return nil)
+        finally (return (null tail))))
 
 (defun parse-arg-value (val)
   "Parse an argument value, recognizing `(ref TARGET-ID [:field KEY])' forms."

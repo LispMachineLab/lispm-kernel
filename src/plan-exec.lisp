@@ -785,8 +785,10 @@ Returns (values VALUE HANDLED-P)."
   "Execute all waves of COMPILED into BY-ID and CTX; return list of (ID VALUE CACHED-P)."
   (let ((triples '())
         (plan-root (compiled-plan-root compiled))
-        (refs (compiled-plan-refs compiled))
+        (refs-by-target (make-hash-table :test #'equal))
         (saw-world initial-world))
+    (dolist (ref (compiled-plan-refs compiled))
+      (push (plan-ref-id ref) (gethash (plan-ref-target-id ref) refs-by-target)))
     (dolist (wave (compiled-plan-waves compiled))
       (checkpoint)
       (let* ((items (loop for it in (plan-wave-items wave)
@@ -827,10 +829,9 @@ Returns (values VALUE HANDLED-P)."
             (destructuring-bind (id val cached-p) triple
               (setf (gethash id by-id) val)
               (push (list id val cached-p) triples)
-              ;; Publish any deduplicated alias IDs immediately as their producer settles.
-              (dolist (ref refs)
-                (when (string= (plan-ref-target-id ref) id)
-                  (setf (gethash (plan-ref-id ref) by-id) val))))))))
+              ;; Publish any deduplicated alias IDs immediately in O(aliases) as their producer settles.
+              (dolist (alias-id (gethash id refs-by-target))
+                (setf (gethash alias-id by-id) val)))))))
     (nreverse triples)))
 
 (defun execute-subplan (node registry cache executors use-cache threads parent-by-id root parent-ctx

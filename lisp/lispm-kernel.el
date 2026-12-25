@@ -170,6 +170,29 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
 
 ;;;; Starting and stopping
 
+(defun lispm-kernel--shell-inline-command-p (command)
+  "Return non-nil when COMMAND list invokes a shell `-c' inline script."
+  (and (consp command)
+       (stringp (car command))
+       (member (file-name-nondirectory (car command))
+               '("sh" "bash" "zsh" "dash" "ash" "ksh"))
+       (let ((case-fold-search nil)
+             (tail (cdr command))
+             (hit nil))
+         (while (and tail (not hit))
+           (let ((arg (pop tail)))
+             (cond
+              ((not (stringp arg)) (setq tail nil))
+              ((equal arg "--") (setq tail nil))
+              ((and (string-prefix-p "-" arg) (not (string-prefix-p "--" arg))
+                    (string-match-p "c" (substring arg 1)))
+               (setq hit t))
+              ((member arg '("-o" "+o" "-O" "+O" "--rcfile" "--init-file"))
+               (pop tail))
+              ((string-prefix-p "-" arg) nil)
+              (t (setq tail nil)))))
+         hit)))
+
 (defun lispm-kernel-start (program &optional host)
   "Run the kernel PROGRAM and return its runtime.
 PROGRAM is an executable file, or a command list (EXECUTABLE . ARGS) such
@@ -180,8 +203,12 @@ nil for this computer).  Its standard error goes to the buffer
                         ((consp program) program)
                         ((stringp program) (list program))
                         (t nil)))
+         (inline-shell (and lispm-kernel-experimental-plan
+                            (null host)
+                            (lispm-kernel--shell-inline-command-p base-command)))
          (command (if (and lispm-kernel-experimental-plan
                            (null host)
+                           (not inline-shell)
                            (consp base-command)
                            (cl-every #'stringp base-command)
                            (not (member "--experimental-plan" base-command)))
@@ -198,6 +225,10 @@ nil for this computer).  Its standard error goes to the buffer
               (list (format "No kernel program to run: %S" program))))
     (let* ((runtime (lispm-kernel--make-runtime :program program :host host))
            (default-directory (expand-file-name "~/"))
+           (process-environment
+            (if inline-shell
+                (cons "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" process-environment)
+              process-environment))
            (buffer (get-buffer-create (if host (format " *lispm-kernel %s*" host) " *lispm-kernel*")))
            (stderr (make-pipe-process :name "lispm-kernel stderr" :buffer buffer :noquery t
                                       :coding 'utf-8-unix
