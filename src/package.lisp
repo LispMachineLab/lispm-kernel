@@ -242,6 +242,7 @@
            #:plan-call-args
            #:plan-call-canonical-key
            #:plan-call-resource
+           #:plan-call-lexical-resource
            #:plan-call-effectful
            #:plan-call-handlers
            #:plan-par

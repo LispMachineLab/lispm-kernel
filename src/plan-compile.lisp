@@ -137,11 +137,24 @@
                            :reason (format nil ":stage-patch returns boolean, incompatible with ~S of ~S"
                                            (op-spec-out-type spec) (plan-call-op node)))))
                  (:overlay
-                  (unless (member (plan-call-op node) '(:read-file :stat-file) :test #'eq)
-                    (error 'plan-effect-error
-                           :left node
-                           :reason (format nil ":overlay handler does not support ~S"
-                                           (plan-call-op node))))))))))))
+                  (case (plan-call-op node)
+                    (:read-file
+                     (unless (value-matches-type-p "" (op-spec-out-type spec))
+                       (error 'plan-type-error
+                              :op (plan-call-op node)
+                              :reason (format nil ":overlay :read-file returns string, incompatible with ~S"
+                                              (op-spec-out-type spec)))))
+                    (:stat-file
+                     (unless (value-matches-type-p '(:exists t :size 0 :mtime 0) (op-spec-out-type spec))
+                       (error 'plan-type-error
+                              :op (plan-call-op node)
+                              :reason (format nil ":overlay :stat-file returns plist, incompatible with ~S"
+                                              (op-spec-out-type spec)))))
+                    (otherwise
+                     (error 'plan-effect-error
+                            :left node
+                            :reason (format nil ":overlay handler does not support ~S"
+                                            (plan-call-op node)))))))))))))
     (plan-par (dolist (c (plan-par-children node)) (check-effect-isolation c registry handled-frames)))
     (plan-seq (dolist (c (plan-seq-children node)) (check-effect-isolation c registry handled-frames)))
     (plan-pure
@@ -511,13 +524,25 @@
   (loop for (k v) on args by #'cddr
         append (list k (canonical-key-value v))))
 
+(defun wire-string-byte-length (str)
+  "Return conservative wire-encoded UTF-8 byte length of STR including quotes and escapes."
+  (let ((bytes 2))
+    (loop for ch across str
+          for code = (char-code ch)
+          do (incf bytes (cond ((<= code #x7f)
+                                (if (or (char= ch #\") (char= ch #\\)) 2 1))
+                               ((<= code #x7ff) 2)
+                               ((<= code #xffff) 3)
+                               (t 4))))
+    bytes))
+
 (defun wire-safe-value (val &optional charge-fn)
   "Deep-copy VAL for serialization, rendering `plan-arg-ref' and charging bytes incrementally."
   (cond
     ((plan-arg-ref-p val)
      (wire-safe-value (plan-arg-ref-sexp val) charge-fn))
     ((stringp val)
-     (when charge-fn (funcall charge-fn (+ 2 (length val))))
+     (when charge-fn (funcall charge-fn (wire-string-byte-length val)))
      (copy-seq val))
     ((vectorp val)
      (when charge-fn (funcall charge-fn (+ 2 (length val))))
@@ -1085,7 +1110,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
   (etypecase item
     (plan-call
      (let ((id (plan-call-id item)))
-       (when charge-fn (funcall charge-fn (+ 40 (length id))))
+       (when charge-fn (funcall charge-fn (+ 40 (wire-string-byte-length id))))
        (list :kind (if (plan-call-effectful item) :perform :call)
              :id (copy-seq id)
              :op (plan-call-op item)
@@ -1130,7 +1155,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                               :reason (format nil "Compiled plan response exceeds ~D-byte wire budget"
                                               max-bytes)))))))
     (when charge
-      (funcall charge (+ 64 (length (compiled-plan-root plan)))))
+      (funcall charge (+ 64 (wire-string-byte-length (compiled-plan-root plan)))))
     (list :root (copy-seq (compiled-plan-root plan))
           :effect-row (copy-list (compiled-plan-effect-row plan))
           :stats (copy-list (compiled-plan-stats plan))
@@ -1138,7 +1163,9 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                           (let ((id (plan-ref-id r))
                                 (tid (plan-ref-target-id r)))
                             (when charge
-                              (funcall charge (+ 24 (length id) (length tid))))
+                              (funcall charge (+ 24
+                                                 (wire-string-byte-length id)
+                                                 (wire-string-byte-length tid))))
                             (list :id (copy-seq id)
                                   :target-id (copy-seq tid))))
                         (compiled-plan-refs plan))

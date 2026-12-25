@@ -595,15 +595,19 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
       ((eq (effect-domain eff-a) :editor) t)
       (t (let* ((is-fs (eq (effect-domain eff-a) :fs))
                 (disk-p (and is-fs (not handled-a) (not handled-b)))
-                (res-a (if disk-p
-                           (plan-call-resource call-a)
-                           (or (plan-call-lexical-resource call-a) (plan-call-resource call-a))))
-                (res-b (if disk-p
-                           (plan-call-resource call-b)
-                           (or (plan-call-lexical-resource call-b) (plan-call-resource call-b)))))
-           (resources-overlap-p res-a res-b
-                                :check-disk disk-p
-                                :fs-p is-fs))))))
+                (lex-a (or (plan-call-lexical-resource call-a) (plan-call-resource call-a)))
+                (lex-b (or (plan-call-lexical-resource call-b) (plan-call-resource call-b))))
+           (if disk-p
+               (or (resources-overlap-p (plan-call-resource call-a)
+                                        (plan-call-resource call-b)
+                                        :check-disk t
+                                        :fs-p is-fs)
+                   (resources-overlap-p lex-a lex-b
+                                        :check-disk nil
+                                        :fs-p is-fs))
+               (resources-overlap-p lex-a lex-b
+                                    :check-disk nil
+                                    :fs-p is-fs)))))))
 
 (defun calls-commute-p (call-a spec-a call-b spec-b)
   "Return true when CALL-A and CALL-B commute and may run concurrently."

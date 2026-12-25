@@ -350,10 +350,25 @@ Returns (values VALUE HIT-P)."
       (let* ((cap (plan-exec-ctx-max-bytes target))
              (sz (estimate-datum-bytes datum cap)))
         (sb-thread:with-mutex ((plan-exec-ctx-lock target))
-          (incf (plan-exec-ctx-acc-bytes target) sz)
-          (when (> (plan-exec-ctx-acc-bytes target) cap)
+          (when (> (+ (plan-exec-ctx-acc-bytes target) sz) cap)
             (error 'plan-budget-error
-                   :reason (format nil "Plan response exceeds ~D-byte wire budget" cap))))))))
+                   :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))
+          (incf (plan-exec-ctx-acc-bytes target) sz))
+        (unless (eq target ctx)
+          (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+            (incf (plan-exec-ctx-acc-bytes ctx) sz)))))))
+
+(defun release-exec-bytes (ctx)
+  "Release bytes reserved by rolled-back child CTX from its shared budget owner."
+  (let ((owner (and ctx (plan-exec-ctx-budget-owner ctx))))
+    (when (and owner (not (eq owner ctx)))
+      (let ((reserved (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+                        (prog1 (plan-exec-ctx-acc-bytes ctx)
+                          (setf (plan-exec-ctx-acc-bytes ctx) 0)))))
+        (when (plusp reserved)
+          (sb-thread:with-mutex ((plan-exec-ctx-lock owner))
+            (setf (plan-exec-ctx-acc-bytes owner)
+                  (max 0 (- (plan-exec-ctx-acc-bytes owner) reserved)))))))))
 
 (defun record-staged-patch (ctx patch)
   "Append PATCH to CTX's staged patches safely."
@@ -380,14 +395,18 @@ Returns (values VALUE HIT-P)."
                                    *plan-max-overlay-key-bytes*)))
           (incf (plan-exec-ctx-overlay-key-bytes overlay-target) child-ov-bytes)))
       (when (and (plan-exec-ctx-max-bytes budget-target)
-                 (plusp child-bytes)
-                 (not (eq (plan-exec-ctx-budget-owner child) budget-target)))
-        (let ((cap (plan-exec-ctx-max-bytes budget-target)))
-          (sb-thread:with-mutex ((plan-exec-ctx-lock budget-target))
-            (when (> (+ (plan-exec-ctx-acc-bytes budget-target) child-bytes) cap)
-              (error 'plan-budget-error
-                     :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))
-            (incf (plan-exec-ctx-acc-bytes budget-target) child-bytes)))))
+                 (plusp child-bytes))
+        (if (eq (plan-exec-ctx-budget-owner child) budget-target)
+            ;; Transfer child's reserved bytes to parent so outer rollback releases them too.
+            (unless (eq parent budget-target)
+              (sb-thread:with-mutex ((plan-exec-ctx-lock parent))
+                (incf (plan-exec-ctx-acc-bytes parent) child-bytes)))
+            (let ((cap (plan-exec-ctx-max-bytes budget-target)))
+              (sb-thread:with-mutex ((plan-exec-ctx-lock budget-target))
+                (when (> (+ (plan-exec-ctx-acc-bytes budget-target) child-bytes) cap)
+                  (error 'plan-budget-error
+                         :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))
+                (incf (plan-exec-ctx-acc-bytes budget-target) child-bytes))))))
     (let ((patches (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                      (reverse (plan-exec-ctx-staged-patches child)))))
       (dolist (p patches)
@@ -876,17 +895,23 @@ Returns (values VALUE HANDLED-P)."
          (local-by-id (copy-result-table parent-by-id))
          (local-ctx (make-plan-exec-ctx
                      :max-bytes (and parent-ctx (plan-exec-ctx-max-bytes parent-ctx))
+                     :budget-owner (and parent-ctx (or (plan-exec-ctx-budget-owner parent-ctx) parent-ctx))
                      :overlay-owner (and parent-ctx (or (plan-exec-ctx-overlay-owner parent-ctx) parent-ctx))))
-         (triples (execute-scheduled-waves sub-compiled registry cache executors
-                                           use-cache threads local-by-id local-ctx strict-par saw-world)))
-    (dolist (ref (compiled-plan-refs sub-compiled))
-      (let* ((id (plan-ref-id ref))
-             (target (plan-ref-target-id ref))
-             (val (gethash target local-by-id)))
-        (push (list id val :deduped) triples)))
-    ;; Commit staged patches and results only after the subplan succeeds.
-    (merge-exec-ctx parent-ctx local-ctx)
-    triples))
+         (committed nil))
+    (unwind-protect
+         (let ((triples (execute-scheduled-waves sub-compiled registry cache executors
+                                                 use-cache threads local-by-id local-ctx strict-par saw-world)))
+           (dolist (ref (compiled-plan-refs sub-compiled))
+             (let* ((id (plan-ref-id ref))
+                    (target (plan-ref-target-id ref))
+                    (val (gethash target local-by-id)))
+               (push (list id val :deduped) triples)))
+           ;; Commit staged patches and results only after the subplan succeeds.
+           (merge-exec-ctx parent-ctx local-ctx)
+           (setf committed t)
+           triples)
+      (unless committed
+        (release-exec-bytes local-ctx)))))
 
 (defun execute-wave-item (item registry cache executors use-cache threads by-id root ctx
                           &optional (strict-par nil) (saw-world nil))

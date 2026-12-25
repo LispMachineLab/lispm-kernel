@@ -1000,11 +1000,12 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
          (has-bracket-ref (or (and (stringp raw-path) (search "[[" raw-path))
                               (and (stringp raw-buf) (search "[[" raw-buf))))
          ;; Canonicalize non-search filesystem path once and reuse for both key and resource.
-         (resolved-path (when (and is-fs-domain (not is-search) (stringp raw-path) (not has-bracket-ref))
-                          (let ((res (agent-resolve-path root raw-path)))
-                            (if resolve-symlinks
-                                (agent-canonicalize-with-ancestor res)
-                                res))))
+         (lexical-path (when (and is-fs-domain (not is-search) (stringp raw-path) (not has-bracket-ref))
+                         (agent-resolve-path root raw-path)))
+         (resolved-path (when lexical-path
+                          (if resolve-symlinks
+                              (agent-canonicalize-with-ancestor lexical-path)
+                              lexical-path)))
          (norm-pairs (loop for (k . v) in pairs
                            collect (cons k (cond
                                              ((and is-fs-domain (string= k "path") (stringp v))
@@ -1043,7 +1044,7 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
          (ckey (list eff-host name norm-pairs)))
     (values (lispm-kernel/plan:make-plan-call
              (agent-call-id call) (lispm-kernel/plan:op-spec-name spec) '()
-             :canonical-key ckey :resource resource)
+             :canonical-key ckey :resource resource :lexical-resource lexical-path)
             spec)))))
 
 (defparameter *agent-max-dedup-dependents* 8
@@ -1090,9 +1091,12 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
                      (has-bracket (search "[[" (agent-call-input-json call)))
                      (volatile-read
                        (and (eq eff :read-fs)
-                            (let ((res (lispm-kernel/plan:plan-call-resource proxy)))
+                            (let ((res (lispm-kernel/plan:plan-call-resource proxy))
+                                  (lex (lispm-kernel/plan:plan-call-lexical-resource proxy)))
                               (or (not (stringp res))
-                                  (lispm-kernel/plan:volatile-pseudo-path-p res)))))
+                                  (lispm-kernel/plan:volatile-pseudo-path-p res)
+                                  (and (stringp lex)
+                                       (lispm-kernel/plan:volatile-pseudo-path-p lex))))))
                      (idemp-p (and (eq (agent-call-approval call) :auto)
                                    (not has-bracket)
                                    (not volatile-read)
