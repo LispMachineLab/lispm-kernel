@@ -253,10 +253,15 @@ without a pinned prebuilt binary."
 
 (defun lispm-kernel-program-file ()
   "Return the executable kernel program to run now, or nil while busy/missing.
-When building, falls back to an older built binary until a rebuild completes."
+When building (or on FreeBSD fallback while SBCL can rebuild), falls back
+to an older built binary until a rebuild completes."
   (unless (lispm-kernel-program-busy-p)
     (or (lispm-kernel-program--current-file)
-        (and (lispm-kernel-program--effective-building-p) (lispm-kernel-program--built-p)
+        (and (lispm-kernel-program--built-p)
+             (or (lispm-kernel-program--building-p)
+                 (and (lispm-kernel-program--freebsd-fallback-p)
+                      (executable-find "sbcl")
+                      (lispm-kernel-program--source-files)))
              (lispm-kernel-program--built-file)))))
 
 (defun lispm-kernel-program--plan ()
@@ -273,18 +278,10 @@ When building, falls back to an older built binary until a rebuild completes."
          (executable-find "gzip")
          'download)))
 
-(defun lispm-kernel-program--why-not ()
-  "Return why no program can be had, a sentence."
+(defun lispm-kernel-program--why-not-download ()
+  "Return why no prebuilt program can be downloaded, a sentence."
   (let ((version (lispm-kernel-program-source-version)))
-    (cond ((lispm-kernel-program--effective-building-p)
-           (cond ((not version) "the kernel's sources, to build it from, are not there")
-                 ((not (executable-find "sbcl"))
-                  (if (lispm-kernel-program--freebsd-fallback-p)
-                      (format "no prebuilt kernel is published for %s; install SBCL (pkg install sbcl) to build it locally"
-                              (lispm-kernel-program--target))
-                    "building it needs SBCL"))
-                 (t "SBCL built no program: see *lispm-kernel build*")))
-          ((not (lispm-kernel-program--target))
+    (cond ((not (lispm-kernel-program--target))
            (format "none is published for %s" system-configuration))
           ((not version) "the kernel's sources, which name the program to download, are not there")
           ((not (lispm-kernel-program--pinned-sha256))
@@ -293,6 +290,19 @@ When building, falls back to an older built binary until a rebuild completes."
           ((not (executable-find "curl")) "downloading it needs curl")
           ((not (executable-find "gzip")) "unpacking it needs gzip")
           (t "none is there"))))
+
+(defun lispm-kernel-program--why-not ()
+  "Return why no program can be had, a sentence."
+  (let ((version (lispm-kernel-program-source-version)))
+    (if (lispm-kernel-program--effective-building-p)
+        (cond ((not version) "the kernel's sources, to build it from, are not there")
+              ((not (executable-find "sbcl"))
+               (if (lispm-kernel-program--freebsd-fallback-p)
+                   (format "no prebuilt kernel is published for %s; install SBCL (pkg install sbcl) to build it locally"
+                           (lispm-kernel-program--target))
+                 "building it needs SBCL"))
+              (t "SBCL built no program: see *lispm-kernel build*"))
+      (lispm-kernel-program--why-not-download))))
 
 (defun lispm-kernel-program-busy-p ()
   "Return non-nil while the program is being built or downloaded.
@@ -431,7 +441,8 @@ pinned sum; failures are recorded in `lispm-kernel-program-problem' and
   (let ((file (lispm-kernel-program--prebuilt-file))
         (sha256 (lispm-kernel-program--pinned-sha256)))
     (unless (and file sha256 (executable-find "curl") (executable-find "gzip"))
-      (user-error "No lispm-kernel program can be downloaded: %s" (lispm-kernel-program--why-not)))
+      (user-error "No lispm-kernel program can be downloaded: %s"
+                  (lispm-kernel-program--why-not-download)))
     (unless lispm-kernel-program--downloading
       (let* ((asset (lispm-kernel-program--asset (lispm-kernel-program--target)))
              (url (format "%s/kernel-program-%s/%s"
@@ -530,12 +541,15 @@ ends; nil when there is none and none can be had, and
       (lispm-kernel-stop runtime))))
 
 (defun lispm-kernel-program-batch-download ()
-  "Download and verify the kernel program in batch Emacs, exiting with 0 or 1."
+  "Obtain and verify the kernel program in batch Emacs, exiting with 0 or 1.
+Downloads a pinned prebuilt binary when available, or honors the local
+SBCL build plan (such as FreeBSD fallback)."
   (unless (lispm-kernel-program--current-file)
-    (if (not (lispm-kernel-program--plan))
-        (message "No lispm-kernel program can be downloaded: %s" (lispm-kernel-program--why-not))
-      (lispm-kernel-program-download)
-      (lispm-kernel-program--wait)))
+    (pcase (lispm-kernel-program-obtain)
+      ('pending (lispm-kernel-program--wait))
+      ('ready nil)
+      (_ (message "No lispm-kernel program can be obtained: %s"
+                  (or lispm-kernel-program-problem (lispm-kernel-program--why-not))))))
   (let ((program (lispm-kernel-program-file)))
     (kill-emacs (if (and program (lispm-kernel-program--check program)) 0 1))))
 

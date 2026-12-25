@@ -137,11 +137,21 @@ when installed, or explain `pkg install sbcl' when SBCL is missing."
                    (format "mkdir -p \"$(dirname \"$LISPM_KERNEL_OUTPUT\")\"\nprintf '%%s' %s > \"$LISPM_KERNEL_OUTPUT\"\nchmod +x \"$LISPM_KERNEL_OUTPUT\"\n"
                            (shell-quote-argument lispm-kernel-program-test--hello))))
              (exec-path (cons bin exec-path)))
+        ;; Explicit download reports missing pin rather than a build error.
+        (should (string-match-p "none is pinned"
+                                (cadr (should-error (lispm-kernel-program-download) :type 'user-error))))
         (should (eq (lispm-kernel-program--plan) 'build))
         (should (eq (lispm-kernel-program-obtain) 'pending))
         (lispm-kernel-program-test--wait)
         (should (equal (lispm-kernel-program-file) (expand-file-name "build/lispm-kernel" root)))
-        (should-not (lispm-kernel-program--plan)))
+        (should-not (lispm-kernel-program--plan))
+        ;; Stale built binary is not reused on FreeBSD fallback when SBCL is absent.
+        (lispm-kernel-program-test--file (expand-file-name "src/main.lisp" root) "(changed)")
+        (set-file-times (expand-file-name "build/lispm-kernel" root) (time-subtract nil 30))
+        (cl-letf (((symbol-function 'executable-find) #'ignore))
+          (should-not (lispm-kernel-program-file))
+          (should-not (lispm-kernel-program-obtain))
+          (should (string-match-p "pkg install sbcl" lispm-kernel-program-problem))))
       ;; When a FreeBSD prebuilt is pinned, download takes precedence.
       (lispm-kernel-program-test--pin `(("x86_64-unknown-freebsd" . ,(make-string 64 ?a))))
       (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) t)))
