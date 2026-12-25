@@ -264,6 +264,12 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                     (let ((a (car rest)))
                       (cond
                        ((not (stringp a)) (setq found t))
+                       ((and (not opts-done)
+                             (string-prefix-p "-" a)
+                             (not (string-prefix-p "--" a))
+                             (> (length a) 2)
+                             (memq (aref a 1) '(?i ?v ?0)))
+                        (setq rest (cons (concat "-" (substring a 2)) (cdr rest))))
                        ((and (not opts-done) (equal a "--"))
                         (setq opts-done t rest (cdr rest)))
                        ((and (not opts-done) (member a '("-S" "--split-string"))

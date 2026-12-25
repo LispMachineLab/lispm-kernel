@@ -780,7 +780,7 @@ Returns (values VALUE HANDLED-P)."
       (unwind-protect
            (multiple-value-bind (value observed-stamp)
                (if custom
-                   (values (funcall custom (plan-call-args effective)) nil)
+                   (values (funcall custom (clone-plan-value (plan-call-args effective))) nil)
                    (run-builtin-op op (plan-call-args effective) ctx))
              (unless (value-matches-type-p value (op-spec-out-type spec))
                (error 'plan-type-error
@@ -907,7 +907,9 @@ Returns (values VALUE HANDLED-P)."
                   (spec (find-op-spec op registry))
                   (write-op-p (and spec (effect-write-p (op-spec-effect spec)))))
              (unwind-protect
-                  (let ((vals (funcall batch-fn (mapcar #'plan-call-args members))))
+                  (let ((vals (funcall batch-fn
+                                       (mapcar (lambda (m) (clone-plan-value (plan-call-args m)))
+                                               members))))
                     (unless (and (listp vals) (= (length vals) (length members)))
                       (error 'plan-effect-error
                              :reason (format nil "Batch executor for ~S returned ~D results for ~D members"

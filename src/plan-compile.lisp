@@ -440,6 +440,7 @@
     (check-effect-isolation node registry)
     (check-dataflow-cycles env)
     (check-ref-availability node)
+    (check-combined-dag-cycles node)
     (maphash (lambda (_id entry)
                (declare (ignore _id))
                (check-call-schema (car entry) (cdr entry) env))
@@ -489,7 +490,18 @@
     ((plan-arg-ref-p val) (clone-plan-value (plan-arg-ref-sexp val)))
     ((stringp val) (copy-seq val))
     ((vectorp val) (map 'vector #'wire-safe-value val))
-    ((consp val) (cons (wire-safe-value (car val)) (wire-safe-value (cdr val))))
+    ((consp val)
+     (let* ((head (cons (wire-safe-value (car val)) nil))
+            (tail head)
+            (cur (cdr val)))
+       (loop while (consp cur)
+             do (let ((cell (cons (wire-safe-value (car cur)) nil)))
+                  (setf (cdr tail) cell
+                        tail cell
+                        cur (cdr cur))))
+       (when cur
+         (setf (cdr tail) (wire-safe-value cur)))
+       head))
     (t val)))
 
 (defun wire-safe-args (args)
@@ -625,6 +637,9 @@ EDGES-TABLE maps each item object to the list of item objects that must precede 
                                 *plan-max-items*)))
        (copy-list members)))
     (plan-ref '())
+    (plan-pure (collect-seq-items-and-edges (plan-pure-body node) edges-table count-box))
+    (plan-allow (collect-seq-items-and-edges (plan-allow-body node) edges-table count-box))
+    (plan-handle (collect-seq-items-and-edges (plan-handle-body node) edges-table count-box))
     (plan-par
      (let ((all-rev '()))
        (dolist (c (plan-par-children node))
@@ -674,6 +689,19 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                   (push it ordered)))))
       (dolist (it items) (emit it)))
     (nreverse ordered)))
+
+(defun check-combined-dag-cycles (node)
+  "Verify that combined `seq' barriers and dataflow references in NODE form an acyclic DAG."
+  (let* ((seq-edges (make-hash-table :test #'eq))
+         (items (collect-seq-items-and-edges node seq-edges)))
+    (topo-sort-items items seq-edges)
+    (dolist (it items)
+      (typecase it
+        (plan-retry (check-combined-dag-cycles (plan-retry-body it)))
+        (plan-fallback
+         (check-combined-dag-cycles (plan-fallback-primary it))
+         (check-combined-dag-cycles (plan-fallback-backup it))))))
+  nil)
 
 (defun item-has-unhandled-world-p (item registry)
   "Return true when ITEM contains an unhandled `:world' barrier leaf call."
@@ -1013,14 +1041,14 @@ Signals `plan-type-error' if the combined graph contains a cycle."
 ;;;; S-expression serialization (wire-safe for Emacs)
 
 (defun plan-item-to-sexp (item)
-  "Serialize executable wave ITEM to a wire-safe plist."
+  "Serialize executable wave ITEM to a wire-safe plist with isolated copies of mutable data."
   (etypecase item
     (plan-call
      (list :kind (if (plan-call-effectful item) :perform :call)
-           :id (plan-call-id item)
+           :id (copy-seq (plan-call-id item))
            :op (plan-call-op item)
            :args (wire-safe-args (plan-call-args item))
-           :resource (plan-call-resource item)))
+           :resource (clone-plan-value (plan-call-resource item))))
     (plan-batch
      (list :kind :batch
            :op (plan-batch-op item)
@@ -1042,13 +1070,13 @@ Signals `plan-type-error' if the combined graph contains a cycle."
            :children (mapcar #'plan-item-to-sexp (plan-seq-children item))))))
 
 (defun compiled-plan-to-sexp (plan)
-  "Serialize COMPILED-PLAN to a plain plist readable by Emacs."
-  (list :root (compiled-plan-root plan)
-        :effect-row (compiled-plan-effect-row plan)
-        :stats (compiled-plan-stats plan)
+  "Serialize COMPILED-PLAN to an isolated plain plist readable by Emacs."
+  (list :root (copy-seq (compiled-plan-root plan))
+        :effect-row (copy-list (compiled-plan-effect-row plan))
+        :stats (copy-list (compiled-plan-stats plan))
         :refs (mapcar (lambda (r)
-                        (list :id (plan-ref-id r)
-                              :target-id (plan-ref-target-id r)))
+                        (list :id (copy-seq (plan-ref-id r))
+                              :target-id (copy-seq (plan-ref-target-id r))))
                       (compiled-plan-refs plan))
         :waves (mapcar (lambda (w)
                          (list :index (plan-wave-index w)
