@@ -138,13 +138,14 @@ Returns nil when PATH exceeds 4096 characters or requires more than MAX-HOPS anc
 
 (defun agent-path-within-root-p (root target)
   "Return true when resolved TARGET lies within resolved ROOT directory."
-  (let* ((r (agent-canonicalize-with-ancestor (agent-resolve-path "." root)))
-         (p (agent-canonicalize-with-ancestor (agent-resolve-path root target))))
-    (and (stringp r) (stringp p)
-         (or (string= p r)
-             (let ((prefix (if (string= r "/") "/" (concatenate 'string r "/"))))
-               (and (>= (length p) (length prefix))
-                    (string= p prefix :end1 (length prefix))))))))
+  (when (and (stringp root) (stringp target))
+    (let* ((r (agent-canonicalize-with-ancestor (agent-resolve-path "." root)))
+           (p (agent-canonicalize-with-ancestor (agent-resolve-path root target))))
+      (and (stringp r) (stringp p)
+           (or (string= p r)
+               (let ((prefix (if (string= r "/") "/" (concatenate 'string r "/"))))
+                 (and (>= (length p) (length prefix))
+                      (string= p prefix :end1 (length prefix)))))))))
 
 (defun agent-org-link-p (path)
   "Return true when PATH uses Emacs Org link notation `[[file:...]]'."

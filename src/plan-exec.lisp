@@ -325,12 +325,19 @@ Returns (values VALUE HIT-P)."
 
 ;;;; Execution context & fail-closed algebraic effect handlers
 
+(defparameter *plan-max-overlay-entries* 1024
+  "Maximum entries permitted in a single `:overlay' handler configuration.")
+
+(defparameter *plan-max-overlay-key-bytes* (* 1 1024 1024)
+  "Maximum aggregate normalized key bytes retained by a single `:overlay' index.")
+
 (defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes)) (:copier nil))
   "Thread-safe execution context collecting staged patches, wire budgets, and overlay indexes."
   (lock (sb-thread:make-mutex :name "plan-exec-ctx") :read-only t)
   (staged-patches '() :type list)
   (max-bytes nil :type (or null (integer 1)) :read-only t)
   (acc-bytes 0 :type (integer 0))
+  (overlay-key-bytes 0 :type (integer 0))
   (overlay-cache (make-hash-table :test #'eq) :read-only t))
 
 (defun record-exec-bytes (ctx datum)
@@ -351,10 +358,20 @@ Returns (values VALUE HIT-P)."
       (push patch (plan-exec-ctx-staged-patches ctx)))))
 
 (defun merge-exec-ctx (parent child)
-  "Charge CHILD's accumulated wire bytes against PARENT atomically and commit staged patches."
+  "Charge CHILD's accumulated wire and overlay-key bytes against PARENT atomically and commit patches."
   (when (and parent child)
     (let ((child-bytes (sb-thread:with-mutex ((plan-exec-ctx-lock child))
-                         (plan-exec-ctx-acc-bytes child))))
+                         (plan-exec-ctx-acc-bytes child)))
+          (child-ov-bytes (sb-thread:with-mutex ((plan-exec-ctx-lock child))
+                            (plan-exec-ctx-overlay-key-bytes child))))
+      (when (plusp child-ov-bytes)
+        (sb-thread:with-mutex ((plan-exec-ctx-lock parent))
+          (when (> (+ (plan-exec-ctx-overlay-key-bytes parent) child-ov-bytes)
+                   *plan-max-overlay-key-bytes*)
+            (error 'plan-budget-error
+                   :reason (format nil "Aggregate overlay normalized keys exceed ~D-byte limit"
+                                   *plan-max-overlay-key-bytes*)))
+          (incf (plan-exec-ctx-overlay-key-bytes parent) child-ov-bytes)))
       (when (and (plan-exec-ctx-max-bytes parent) (plusp child-bytes))
         (let ((cap (plan-exec-ctx-max-bytes parent)))
           (sb-thread:with-mutex ((plan-exec-ctx-lock parent))
@@ -367,18 +384,12 @@ Returns (values VALUE HIT-P)."
       (dolist (p patches)
         (record-staged-patch parent p)))))
 
-(defparameter *plan-max-overlay-entries* 1024
-  "Maximum entries permitted in a single `:overlay' handler configuration.")
-
-(defparameter *plan-max-overlay-key-bytes* (* 1 1024 1024)
-  "Maximum aggregate normalized key bytes retained by a single `:overlay' index.")
-
-(defun build-overlay-index (config root)
+(defun build-overlay-index (config root &optional ctx)
   "Build a bounded normalized hash-table index for `:overlay' CONFIG under ROOT (first-match wins)."
   (let ((tbl (make-hash-table :test #'equal))
         (count 0)
-        (key-bytes 0))
-    (dolist (entry config tbl)
+        (key-bytes (if ctx (plan-exec-ctx-overlay-key-bytes ctx) 0)))
+    (dolist (entry config)
       (when (zerop (logand count 255))
         (checkpoint))
       (incf count)
@@ -394,9 +405,12 @@ Returns (values VALUE HIT-P)."
             (incf key-bytes (utf8-byte-length norm-k *plan-max-overlay-key-bytes*))
             (when (> key-bytes *plan-max-overlay-key-bytes*)
               (error 'plan-budget-error
-                     :reason (format nil "Overlay handler normalized keys exceed ~D-byte limit"
+                     :reason (format nil "Aggregate overlay normalized keys exceed ~D-byte limit"
                                      *plan-max-overlay-key-bytes*)))
-            (setf (gethash norm-k tbl) v)))))))
+            (setf (gethash norm-k tbl) v)))))
+    (when ctx
+      (setf (plan-exec-ctx-overlay-key-bytes ctx) key-bytes))
+    tbl))
 
 (defun overlay-lookup (config path root &optional ctx)
   "Look up already-normalized PATH in `:overlay' CONFIG, caching the normalized index in CTX."
@@ -407,7 +421,7 @@ Returns (values VALUE HIT-P)."
                        (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
                          (or (gethash config (plan-exec-ctx-overlay-cache ctx))
                              (setf (gethash config (plan-exec-ctx-overlay-cache ctx))
-                                   (build-overlay-index config root))))
+                                   (build-overlay-index config root ctx))))
                        (build-overlay-index config root))))
           (gethash norm-target idx)))))
 

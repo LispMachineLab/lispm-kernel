@@ -237,6 +237,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
       (agent-invalidate-cache-for-call actor call))
     (agent-record-call-settlement mgr actor call result-str is-error)
     (dolist (dep (agent-call-dependents call))
+      (setf (agent-call-host dep) (agent-call-host call))
       (agent-record-call-settlement mgr actor dep result-str is-error))
     (agent-maybe-finish-wave mgr actor)))
 

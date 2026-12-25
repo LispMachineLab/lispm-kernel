@@ -219,54 +219,67 @@
 
 (defun resolve-disk-path-with-ancestor (path)
   "Resolve existing symlink aliases in PATH using native namestrings, walking up ancestors.
-Returns `:dangling' when PATH or an ancestor is a dangling symlink."
+Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32 hops."
   (checkpoint)
   (if (not (stringp path))
       path
-      (let ((cur (string-right-trim "/" path))
-            (suffix '()))
-        (when (string= cur "") (setf cur "/"))
-        (loop
-          (checkpoint)
-          (let ((lst (ignore-errors (sb-posix:lstat cur))))
-            (when (and lst
-                       (sb-posix:s-islnk (sb-posix:stat-mode lst))
-                       (null (ignore-errors (sb-posix:stat cur))))
-              (return :dangling)))
-          (let* ((pn (ignore-errors (sb-ext:parse-native-namestring cur)))
-                 (real (and pn (ignore-errors (probe-file pn)))))
-            (when real
-              (let ((base (string-right-trim "/" (sb-ext:native-namestring real))))
-                (return
-                  (if suffix
-                      (if (string= base "")
-                          (format nil "/~{~A~^/~}" suffix)
-                          (format nil "~A/~{~A~^/~}" base suffix))
-                      (if (string= base "") "/" base))))))
-          (let ((slash (position #\/ cur :from-end t)))
-            (unless slash
-              ;; Resolve implicit current-directory ancestor for missing relative paths.
-              (let* ((cwd-pn (ignore-errors (probe-file #p".")))
-                     (base (and cwd-pn
-                                (string-right-trim "/" (sb-ext:native-namestring cwd-pn))))
-                     (tail (if (and (plusp (length cur)) (string/= cur "."))
-                               (cons cur suffix)
-                               suffix)))
-                (return
-                  (if base
-                      (if tail
-                          (if (string= base "")
-                              (format nil "/~{~A~^/~}" tail)
-                              (format nil "~A/~{~A~^/~}" base tail))
-                          (if (string= base "") "/" base))
-                      path))))
-            (let ((part (subseq cur (1+ slash)))
-                  (parent (if (zerop slash) "/" (subseq cur 0 slash))))
-              (when (string= parent cur)
-                (return path))
-              (when (plusp (length part))
-                (push part suffix))
-              (setf cur parent)))))))
+      (let ((cache-key (and *plan-fs-id-cache* (cons :res path))))
+        (when cache-key
+          (multiple-value-bind (hit found-p) (gethash cache-key *plan-fs-id-cache*)
+            (when found-p
+              (return-from resolve-disk-path-with-ancestor hit))))
+        (let ((result
+                (let ((cur (string-right-trim "/" path))
+                      (suffix '())
+                      (hops 0))
+                  (when (string= cur "") (setf cur "/"))
+                  (loop
+                    (checkpoint)
+                    (incf hops)
+                    (when (> hops 32)
+                      (return :dangling))
+                    (let ((lst (ignore-errors (sb-posix:lstat cur))))
+                      (when (and lst
+                                 (sb-posix:s-islnk (sb-posix:stat-mode lst))
+                                 (null (ignore-errors (sb-posix:stat cur))))
+                        (return :dangling)))
+                    (let* ((pn (ignore-errors (sb-ext:parse-native-namestring cur)))
+                           (real (and pn (ignore-errors (probe-file pn)))))
+                      (when real
+                        (let ((base (string-right-trim "/" (sb-ext:native-namestring real))))
+                          (return
+                            (if suffix
+                                (if (string= base "")
+                                    (format nil "/~{~A~^/~}" suffix)
+                                    (format nil "~A/~{~A~^/~}" base suffix))
+                                (if (string= base "") "/" base))))))
+                    (let ((slash (position #\/ cur :from-end t)))
+                      (unless slash
+                        ;; Resolve implicit current-directory ancestor for missing relative paths.
+                        (let* ((cwd-pn (ignore-errors (probe-file #p".")))
+                               (base (and cwd-pn
+                                          (string-right-trim "/" (sb-ext:native-namestring cwd-pn))))
+                               (tail (if (and (plusp (length cur)) (string/= cur "."))
+                                         (cons cur suffix)
+                                         suffix)))
+                          (return
+                            (if base
+                                (if tail
+                                    (if (string= base "")
+                                        (format nil "/~{~A~^/~}" tail)
+                                        (format nil "~A/~{~A~^/~}" base tail))
+                                    (if (string= base "") "/" base))
+                                path))))
+                      (let ((part (subseq cur (1+ slash)))
+                            (parent (if (zerop slash) "/" (subseq cur 0 slash))))
+                        (when (string= parent cur)
+                          (return path))
+                        (when (plusp (length part))
+                          (push part suffix))
+                        (setf cur parent)))))))
+          (when cache-key
+            (setf (gethash cache-key *plan-fs-id-cache*) result))
+          result))))
 
 (defun resolve-disk-resource (res)
   "Resolve existing filesystem symlink aliases in RES, including ancestors of new paths."
@@ -888,6 +901,33 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
         (error 'plan-syntax-error
                :form sexp
                :reason (format nil "Unknown handler strategy ~S" strat)))
+      (when (eq strat :overlay)
+        (unless (listp cfg)
+          (error 'plan-syntax-error
+                 :form sexp
+                 :reason ":overlay config must be a proper list of (PATH . TEXT) entries"))
+        (let ((count 0)
+              (tail cfg))
+          (loop while (consp tail)
+                for entry = (car tail)
+                do (incf count)
+                   (when (> count 1024)
+                     (error 'plan-budget-error
+                            :reason "Overlay handler exceeds 1024-entry limit"))
+                   (unless (and (consp entry)
+                                (stringp (car entry))
+                                (let ((v (if (consp (cdr entry))
+                                             (and (null (cddr entry)) (cadr entry))
+                                             (cdr entry))))
+                                  (stringp v)))
+                     (error 'plan-syntax-error
+                            :form entry
+                            :reason ":overlay entry must be (STRING . STRING) or (STRING STRING)"))
+                   (setf tail (cdr tail)))
+          (when tail
+            (error 'plan-syntax-error
+                   :form sexp
+                   :reason ":overlay config must be a proper list"))))
       (make-plan-handle eff strat cfg (parse-plan-node body next-id-fn)))))
 
 (defun parse-retry-node (sexp tail next-id-fn)
