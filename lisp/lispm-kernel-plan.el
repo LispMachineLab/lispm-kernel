@@ -338,10 +338,12 @@ when no custom dispatcher is provided, and bounds plain buffer reads."
         (cons :error "read_buffer selectors require a custom dispatch-fn"))
        (buf
         (with-current-buffer buf
-          (let* ((pmin (point-min))
-                 (pmax (min (point-max)
-                            (+ pmin lispm-kernel-plan--default-read-max-chars))))
-            (cons :ok (buffer-substring-no-properties pmin pmax)))))
+          (let ((len (- (point-max) (point-min))))
+            (if (> len lispm-kernel-plan--default-read-max-chars)
+                (cons :error
+                      (format "Buffer %S (%d chars) exceeds default %d-char limit; supply a custom dispatch-fn"
+                              name len lispm-kernel-plan--default-read-max-chars))
+              (cons :ok (buffer-substring-no-properties (point-min) (point-max)))))))
        (t
         (cons :error (format "No live buffer named %S" name))))))
    (t

@@ -249,42 +249,86 @@
     (plan-batch '())
     (plan-ref '())))
 
-(defun check-ref-availability (node &optional forbidden-ids)
-  "Reject impossible references: backward refs in `seq' and external refs to `fallback' branches."
+(defun ast-has-any-ref-p (node)
+  "Return true when any `plan-call' inside NODE references another call via `plan-arg-ref'."
+  (checkpoint)
+  (etypecase node
+    (plan-call (not (null (plan-call-dep-ids node))))
+    (plan-seq (some #'ast-has-any-ref-p (plan-seq-children node)))
+    (plan-par (some #'ast-has-any-ref-p (plan-par-children node)))
+    (plan-pure (ast-has-any-ref-p (plan-pure-body node)))
+    (plan-allow (ast-has-any-ref-p (plan-allow-body node)))
+    (plan-handle (ast-has-any-ref-p (plan-handle-body node)))
+    (plan-retry (ast-has-any-ref-p (plan-retry-body node)))
+    (plan-fallback (or (ast-has-any-ref-p (plan-fallback-primary node))
+                       (ast-has-any-ref-p (plan-fallback-backup node))))
+    (plan-batch (some #'ast-has-any-ref-p (plan-batch-members node)))
+    (plan-ref nil)))
+
+(defun check-ref-availability-set (node forbidden)
+  "O(N) check rejecting backward `seq' refs and external refs to `fallback' branches."
+  (checkpoint)
   (etypecase node
     (plan-call
      (dolist (dep (plan-call-dep-ids node))
-       (when (member dep forbidden-ids :test #'string=)
+       (when (plusp (gethash dep forbidden 0))
          (error 'plan-type-error
                 :op (plan-call-op node)
                 :reason (format nil "Reference ~S is not guaranteed available at ~S"
                                 dep (plan-call-id node))))))
     (plan-seq
-     (let ((children (plan-seq-children node))
-           (prior-conditional '()))
-       (loop for tail on children
-             for child = (first tail)
-             for later-ids = (mapcan #'item-produced-ids (rest tail))
-             do (check-ref-availability child (append prior-conditional later-ids forbidden-ids))
-                (setf prior-conditional (append (collect-conditional-ids child) prior-conditional)))))
+     (let* ((children (plan-seq-children node))
+            (child-ids (mapcar #'item-produced-ids children))
+            (child-conds (mapcar #'collect-conditional-ids children)))
+       ;; Pre-mark all IDs produced in this seq as later-forbidden, then release each child in order.
+       (dolist (ids child-ids)
+         (dolist (id ids) (incf (gethash id forbidden 0))))
+       (unwind-protect
+            (loop for child in children
+                  for ids in child-ids
+                  for conds in child-conds
+                  do (dolist (id ids) (decf (gethash id forbidden 0)))
+                     (check-ref-availability-set child forbidden)
+                     (dolist (cid conds) (incf (gethash cid forbidden 0))))
+         ;; Restore hash-table counts cleanly.
+         (dolist (conds child-conds)
+           (dolist (cid conds) (decf (gethash cid forbidden 0)))))))
     (plan-par
-     (let ((children (plan-par-children node)))
-       (dolist (c children)
-         (let ((sibling-cond (mapcan (lambda (other)
-                                       (unless (eq other c) (collect-conditional-ids other)))
-                                     children)))
-           (check-ref-availability c (append sibling-cond forbidden-ids))))))
-    (plan-pure (check-ref-availability (plan-pure-body node) forbidden-ids))
-    (plan-allow (check-ref-availability (plan-allow-body node) forbidden-ids))
-    (plan-handle (check-ref-availability (plan-handle-body node) forbidden-ids))
-    (plan-retry (check-ref-availability (plan-retry-body node) forbidden-ids))
+     (let* ((children (plan-par-children node))
+            (child-conds (mapcar #'collect-conditional-ids children)))
+       (dolist (conds child-conds)
+         (dolist (cid conds) (incf (gethash cid forbidden 0))))
+       (unwind-protect
+            (loop for child in children
+                  for conds in child-conds
+                  do (dolist (cid conds) (decf (gethash cid forbidden 0)))
+                     (unwind-protect (check-ref-availability-set child forbidden)
+                       (dolist (cid conds) (incf (gethash cid forbidden 0)))))
+         (dolist (conds child-conds)
+           (dolist (cid conds) (decf (gethash cid forbidden 0)))))))
+    (plan-pure (check-ref-availability-set (plan-pure-body node) forbidden))
+    (plan-allow (check-ref-availability-set (plan-allow-body node) forbidden))
+    (plan-handle (check-ref-availability-set (plan-handle-body node) forbidden))
+    (plan-retry (check-ref-availability-set (plan-retry-body node) forbidden))
     (plan-fallback
      (let ((p-ids (item-produced-ids (plan-fallback-primary node)))
            (b-ids (item-produced-ids (plan-fallback-backup node))))
-       (check-ref-availability (plan-fallback-primary node) (append b-ids forbidden-ids))
-       (check-ref-availability (plan-fallback-backup node) (append p-ids forbidden-ids))))
-    (plan-batch (dolist (m (plan-batch-members node)) (check-ref-availability m forbidden-ids)))
+       (dolist (id b-ids) (incf (gethash id forbidden 0)))
+       (unwind-protect (check-ref-availability-set (plan-fallback-primary node) forbidden)
+         (dolist (id b-ids) (decf (gethash id forbidden 0))))
+       (dolist (id p-ids) (incf (gethash id forbidden 0)))
+       (unwind-protect (check-ref-availability-set (plan-fallback-backup node) forbidden)
+         (dolist (id p-ids) (decf (gethash id forbidden 0))))))
+    (plan-batch (dolist (m (plan-batch-members node)) (check-ref-availability-set m forbidden)))
     (plan-ref nil)))
+
+(defun check-ref-availability (node &optional forbidden-ids)
+  "Reject impossible references: backward refs in `seq' and external refs to `fallback' branches."
+  (when (ast-has-any-ref-p node)
+    (let ((forbidden (make-hash-table :test #'equal)))
+      (dolist (id forbidden-ids)
+        (incf (gethash id forbidden 0)))
+      (check-ref-availability-set node forbidden))))
 
 (defun check-call-schema (call spec &optional env)
   "Validate CALL's keyword arguments and dataflow refs against SPEC's input schema."
@@ -815,9 +859,10 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                          (volatile-read
                            (and (eq eff :read-fs)
                                 (not (find :read-fs (plan-call-handlers item) :key #'first :test #'eq))
-                                (or (not (stringp (plan-call-resource item)))
-                                    (volatile-pseudo-path-p (plan-call-resource item))
-                                    (volatile-pseudo-path-p (getf (plan-call-args item) :path)))))
+                                (let ((res-path (resource-path-string (plan-call-resource item))))
+                                  (or (null res-path)
+                                      (volatile-pseudo-path-p res-path)
+                                      (volatile-pseudo-path-p (getf (plan-call-args item) :path))))))
                          (can-cse (and (op-idempotent-p spec)
                                        (not fs-after-world)
                                        (not volatile-read)))

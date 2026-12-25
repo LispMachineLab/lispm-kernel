@@ -528,23 +528,26 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
       (let ((expanded '()))
         (dolist (entry wave-entries)
           (let* ((call (car entry))
+                 (old-host (agent-call-host call))
                  (old-approval (agent-call-approval call)))
             (multiple-value-bind (host approval reasons)
                 (agent-classify-tool (agent-actor-tool-policies actor) (agent-call-name call))
-              (let ((eff-approval (cond ((or (eq old-approval :deny) (eq approval :deny)) :deny)
+              (let ((eff-host (if (eq old-host :editor) :editor host))
+                    (eff-approval (cond ((or (eq old-approval :deny) (eq approval :deny)) :deny)
                                         ((or (eq old-approval :ask) (eq approval :ask)) :ask)
                                         (t :auto))))
-                (setf (agent-call-host call) host
+                (setf (agent-call-host call) eff-host
                       (agent-call-approval call) eff-approval
                       (agent-call-reasons call) reasons)
                 (push entry expanded)
                 (when (and (agent-call-dependents call)
-                           (not (eq eff-approval :auto)))
+                           (or (not (eq eff-approval :auto))
+                               (not (eq eff-host old-host))))
                   (let ((deps (agent-call-dependents call)))
                     (setf (agent-call-dependents call) '())
                     (dolist (dep deps)
                       (setf (agent-call-dedup-of dep) nil
-                            (agent-call-host dep) host
+                            (agent-call-host dep) eff-host
                             (agent-call-approval dep) eff-approval
                             (agent-call-reasons dep) reasons)
                       (push (cons dep nil) expanded))))))))

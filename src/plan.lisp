@@ -328,8 +328,9 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink."
                   (string= p q :end2 (length p))
                   (char= (char q (length p)) #\/))))))
 
-(defun resources-overlap-p (res-a res-b &key check-disk)
+(defun resources-overlap-p (res-a res-b &key check-disk (fs-p check-disk))
   "Return true when resource keys RES-A and RES-B may alias.
+When FS-P is non-nil, applies filesystem absolute-vs-relative alias rules.
 When CHECK-DISK is non-nil, also checks device/inode hard links and conservatively
 treats case/Unicode-equivalent filesystem paths as potentially aliasing (e.g. APFS/casefold)."
   (let ((pa (resource-path-string res-a))
@@ -337,7 +338,7 @@ treats case/Unicode-equivalent filesystem paths as potentially aliasing (e.g. AP
     (cond
       ((or (null res-a) (null res-b) (eq res-a :all) (eq res-b :all)) t)
       ;; Conservatively treat relative vs absolute filesystem paths as potentially aliasing.
-      ((and pa pb (not (eq (path-absolute-p pa) (path-absolute-p pb)))) t)
+      ((and fs-p pa pb (not (eq (path-absolute-p pa) (path-absolute-p pb)))) t)
       ((and (consp res-a) (eq (car res-a) :prefix)
             (consp res-b) (eq (car res-b) :prefix))
        (or (path-prefix-p (cadr res-a) (cadr res-b))
@@ -530,12 +531,14 @@ treats case/Unicode-equivalent filesystem paths as potentially aliasing (e.g. AP
       ((or (effect-barrier-p eff-a) (effect-barrier-p eff-b)) t)
       ((not (eq (effect-domain eff-a) (effect-domain eff-b))) nil)
       ((and (not (effect-write-p eff-a)) (not (effect-write-p eff-b))) nil)
-      (t (let ((disk-p (and (eq (effect-domain eff-a) :fs)
-                            (not (find eff-a (plan-call-handlers call-a) :key #'first :test #'eq))
-                            (not (find eff-b (plan-call-handlers call-b) :key #'first :test #'eq)))))
+      (t (let* ((is-fs (eq (effect-domain eff-a) :fs))
+                (disk-p (and is-fs
+                             (not (find eff-a (plan-call-handlers call-a) :key #'first :test #'eq))
+                             (not (find eff-b (plan-call-handlers call-b) :key #'first :test #'eq)))))
            (resources-overlap-p (plan-call-resource call-a)
                                 (plan-call-resource call-b)
-                                :check-disk disk-p))))))
+                                :check-disk disk-p
+                                :fs-p is-fs))))))
 
 (defun calls-commute-p (call-a spec-a call-b spec-b)
   "Return true when CALL-A and CALL-B commute and may run concurrently."

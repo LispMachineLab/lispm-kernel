@@ -1010,9 +1010,17 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
 (defparameter *agent-max-dedup-dependents* 8
   "Maximum deduplicated dependents attached to a single primary agent call.")
 
+(defparameter *agent-max-planned-calls* 64
+  "Maximum calls per step eligible for algebraic wave planning on the P_agents thread.")
+
 (defun agent-plan-tool-waves (calls invalid root &optional unsaved-files editor-mutated-p)
   "Partition CALLS into conflict-free waves and attach idempotent dedup dependents.
 Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entries."
+  (when (> (length calls) *agent-max-planned-calls*)
+    (return-from agent-plan-tool-waves
+      (list (mapcar (lambda (c)
+                      (cons c (and (member (agent-call-wire-id c) invalid :test #'string=) t)))
+                    calls))))
   (let ((waves (make-array 0 :adjustable t :fill-pointer 0))
         (seen (make-hash-table :test #'equal))
         (saw-barrier nil))
@@ -1020,7 +1028,7 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
       (let ((inv-p (and (member (agent-call-wire-id call) invalid :test #'string=) t)))
         (if (or inv-p (eq (agent-call-approval call) :deny))
             (if (plusp (length waves))
-                (setf (aref waves 0) (append (aref waves 0) (list (list call nil nil inv-p))))
+                (push (list call nil nil inv-p) (aref waves 0))
                 (vector-push-extend (list (list call nil nil inv-p)) waves))
             (multiple-value-bind (proxy spec)
                 (if (eq (agent-call-approval call) :ask)
@@ -1076,9 +1084,7 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
                                        return widx))
                              (target-wave (if last-conflict (1+ last-conflict) 0)))
                         (if (< target-wave (length waves))
-                            (setf (aref waves target-wave)
-                                  (append (aref waves target-wave)
-                                          (list (list call proxy spec nil))))
+                            (push (list call proxy spec nil) (aref waves target-wave))
                             (vector-push-extend (list (list call proxy spec nil)) waves))))))))))
     (loop for w across waves
-          collect (mapcar (lambda (e) (cons (first e) (fourth e))) w))))
+          collect (mapcar (lambda (e) (cons (first e) (fourth e))) (nreverse w)))))

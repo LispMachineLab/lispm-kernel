@@ -413,10 +413,11 @@ Returns (values VALUE HIT-P)."
                (let ((seg (subseq text pos trim-end)))
                  (multiple-value-bind (chunk chunk-bytes truncated-p)
                      (truncate-utf8-string seg (- max-bytes kept-bytes))
-                   (push chunk kept)
-                   (incf kept-bytes (1+ chunk-bytes))
                    (when truncated-p
-                     (return)))))
+                     (error 'plan-budget-error
+                            :reason (format nil "Overlay read exceeds ~D-byte line/read budget" max-bytes)))
+                   (push chunk kept)
+                   (incf kept-bytes (1+ chunk-bytes)))))
              (if nl
                  (setf pos (1+ nl))
                  (return)))
@@ -530,8 +531,9 @@ Returns (values VALUE HANDLED-P)."
                                 (when (< (length line-buf) remaining)
                                   (vector-push-extend byte line-buf))
                                 (when (>= (length line-buf) remaining)
-                                  (flush-line t)
-                                  (setf stop-early t)))))))
+                                  (error 'plan-budget-error
+                                         :reason (format nil "File read exceeds ~D-byte line/read budget"
+                                                         max-bytes))))))))
       (when (and (not stop-early) saw-any (plusp (length line-buf)))
         (flush-line))
       (format nil "~{~A~^~%~}" (nreverse kept)))))
