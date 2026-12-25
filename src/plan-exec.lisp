@@ -331,12 +331,14 @@ Returns (values VALUE HIT-P)."
 (defparameter *plan-max-overlay-key-bytes* (* 1 1024 1024)
   "Maximum aggregate normalized key bytes retained by a single `:overlay' index.")
 
-(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes budget-owner)) (:copier nil))
+(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes budget-owner overlay-owner))
+                          (:copier nil))
   "Thread-safe execution context collecting staged patches, wire budgets, and overlay indexes."
   (lock (sb-thread:make-mutex :name "plan-exec-ctx") :read-only t)
   (staged-patches '() :type list)
   (max-bytes nil :type (or null (integer 1)) :read-only t)
   (budget-owner nil :type (or null plan-exec-ctx) :read-only t)
+  (overlay-owner nil :type (or null plan-exec-ctx) :read-only t)
   (acc-bytes 0 :type (integer 0))
   (overlay-key-bytes 0 :type (integer 0))
   (overlay-cache (make-hash-table :test #'eq) :read-only t))
@@ -360,27 +362,32 @@ Returns (values VALUE HIT-P)."
       (push patch (plan-exec-ctx-staged-patches ctx)))))
 
 (defun merge-exec-ctx (parent child)
-  "Charge CHILD's accumulated wire and overlay-key bytes against PARENT atomically and commit patches."
+  "Charge CHILD's accumulated wire and overlay-key bytes against PARENT's root owners and commit patches."
   (when (and parent child)
-    (let ((child-bytes (sb-thread:with-mutex ((plan-exec-ctx-lock child))
+    (let ((budget-target (or (plan-exec-ctx-budget-owner parent) parent))
+          (overlay-target (or (plan-exec-ctx-overlay-owner parent) parent))
+          (child-bytes (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                          (plan-exec-ctx-acc-bytes child)))
           (child-ov-bytes (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                             (plan-exec-ctx-overlay-key-bytes child))))
-      (when (plusp child-ov-bytes)
-        (sb-thread:with-mutex ((plan-exec-ctx-lock parent))
-          (when (> (+ (plan-exec-ctx-overlay-key-bytes parent) child-ov-bytes)
+      (when (and (plusp child-ov-bytes)
+                 (not (eq (plan-exec-ctx-overlay-owner child) overlay-target)))
+        (sb-thread:with-mutex ((plan-exec-ctx-lock overlay-target))
+          (when (> (+ (plan-exec-ctx-overlay-key-bytes overlay-target) child-ov-bytes)
                    *plan-max-overlay-key-bytes*)
             (error 'plan-budget-error
                    :reason (format nil "Aggregate overlay normalized keys exceed ~D-byte limit"
                                    *plan-max-overlay-key-bytes*)))
-          (incf (plan-exec-ctx-overlay-key-bytes parent) child-ov-bytes)))
-      (when (and (plan-exec-ctx-max-bytes parent) (plusp child-bytes))
-        (let ((cap (plan-exec-ctx-max-bytes parent)))
-          (sb-thread:with-mutex ((plan-exec-ctx-lock parent))
-            (when (> (+ (plan-exec-ctx-acc-bytes parent) child-bytes) cap)
+          (incf (plan-exec-ctx-overlay-key-bytes overlay-target) child-ov-bytes)))
+      (when (and (plan-exec-ctx-max-bytes budget-target)
+                 (plusp child-bytes)
+                 (not (eq (plan-exec-ctx-budget-owner child) budget-target)))
+        (let ((cap (plan-exec-ctx-max-bytes budget-target)))
+          (sb-thread:with-mutex ((plan-exec-ctx-lock budget-target))
+            (when (> (+ (plan-exec-ctx-acc-bytes budget-target) child-bytes) cap)
               (error 'plan-budget-error
                      :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))
-            (incf (plan-exec-ctx-acc-bytes parent) child-bytes)))))
+            (incf (plan-exec-ctx-acc-bytes budget-target) child-bytes)))))
     (let ((patches (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                      (reverse (plan-exec-ctx-staged-patches child)))))
       (dolist (p patches)
@@ -416,14 +423,15 @@ Returns (values VALUE HIT-P)."
 
 (defun overlay-lookup (config path root &optional ctx)
   "Look up already-normalized PATH in `:overlay' CONFIG, caching the normalized index in CTX."
-  (let ((norm-target (and (stringp path) (normalize-plan-path "." path))))
+  (let ((norm-target (and (stringp path) (normalize-plan-path "." path)))
+        (ov-ctx (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx))))
     (if (not norm-target)
         (values nil nil)
-        (let ((idx (if ctx
-                       (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
-                         (or (gethash config (plan-exec-ctx-overlay-cache ctx))
-                             (setf (gethash config (plan-exec-ctx-overlay-cache ctx))
-                                   (build-overlay-index config root ctx))))
+        (let ((idx (if ov-ctx
+                       (sb-thread:with-mutex ((plan-exec-ctx-lock ov-ctx))
+                         (or (gethash config (plan-exec-ctx-overlay-cache ov-ctx))
+                             (setf (gethash config (plan-exec-ctx-overlay-cache ov-ctx))
+                                   (build-overlay-index config root ov-ctx))))
                        (build-overlay-index config root))))
           (gethash norm-target idx)))))
 
@@ -823,11 +831,13 @@ Returns (values VALUE HANDLED-P)."
                (if multi
                    (let* ((budget-box (cons nil nil))
                           (root-budget (and ctx (or (plan-exec-ctx-budget-owner ctx) ctx)))
+                          (root-overlay (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx)))
                           (item-ctxs (loop repeat (length items)
                                            collect (when ctx
                                                      (make-plan-exec-ctx
                                                       :max-bytes (plan-exec-ctx-max-bytes ctx)
-                                                      :budget-owner root-budget))))
+                                                      :budget-owner root-budget
+                                                      :overlay-owner root-overlay))))
                           (pairs (mapcar #'cons items item-ctxs))
                           (groups
                             (handler-case
@@ -872,7 +882,9 @@ Returns (values VALUE HANDLED-P)."
   "Compile and execute canonical recovery body NODE with isolated local results and staged patches."
   (let* ((sub-compiled (compile-canonical-node node root registry strict-par '() saw-world))
          (local-by-id (copy-result-table parent-by-id))
-         (local-ctx (make-plan-exec-ctx :max-bytes (and parent-ctx (plan-exec-ctx-max-bytes parent-ctx))))
+         (local-ctx (make-plan-exec-ctx
+                     :max-bytes (and parent-ctx (plan-exec-ctx-max-bytes parent-ctx))
+                     :overlay-owner (and parent-ctx (or (plan-exec-ctx-overlay-owner parent-ctx) parent-ctx))))
          (triples (execute-scheduled-waves sub-compiled registry cache executors
                                            use-cache threads local-by-id local-ctx strict-par saw-world)))
     (dolist (ref (compiled-plan-refs sub-compiled))

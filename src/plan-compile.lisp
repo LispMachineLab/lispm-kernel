@@ -396,7 +396,9 @@
                                          (arg-spec-type field) key val)))
                 (when (and (eq op :read-file) (eq key :limit)
                            (integerp val)
-                           (eq spec (find-op-spec :read-file *default-op-registry*))
+                           (eq (op-spec-host spec) :kernel)
+                           (eq (op-spec-effect spec) :read-fs)
+                           (eq (op-spec-out-type spec) :string)
                            (> val 2000))
                   (error 'plan-type-error
                          :op op :field key

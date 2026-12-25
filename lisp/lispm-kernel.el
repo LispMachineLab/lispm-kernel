@@ -217,6 +217,38 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                   (t (setq tail nil)))))
              hit)))))
 
+(defun lispm-kernel--inject-env-plan (command)
+  "Insert `LISPM_KERNEL_EXPERIMENTAL_PLAN=1' after `env' options in COMMAND."
+  (let ((rest (copy-sequence (cdr command)))
+        (opts-done nil)
+        (inserted nil)
+        (out (list (car command))))
+    (while rest
+      (let ((a (pop rest)))
+        (cond
+         (inserted (push a out))
+         ((not (stringp a))
+          (push "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" out)
+          (setq inserted t)
+          (push a out))
+         ((and (not opts-done) (equal a "--"))
+          (setq opts-done t)
+          (push a out))
+         ((and (not opts-done)
+               (member a '("-u" "--unset" "-C" "--chdir" "-P" "-a" "--argv0"
+                           "-S" "--split-string")))
+          (push a out)
+          (when rest (push (pop rest) out)))
+         ((and (not opts-done) (string-prefix-p "-" a))
+          (push a out))
+         ((string-match-p "=" a)
+          (push a out))
+         (t
+          (push "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" out)
+          (setq inserted t)
+          (push a out)))))
+    (nreverse out)))
+
 (defun lispm-kernel-start (program &optional host)
   "Run the kernel PROGRAM and return its runtime.
 PROGRAM is an executable file, or a command list (EXECUTABLE . ARGS) such
@@ -230,14 +262,21 @@ nil for this computer).  Its standard error goes to the buffer
          (inline-shell (and lispm-kernel-experimental-plan
                             (null host)
                             (lispm-kernel--shell-inline-command-p base-command)))
-         (command (if (and lispm-kernel-experimental-plan
-                           (null host)
-                           (not inline-shell)
-                           (consp base-command)
-                           (cl-every #'stringp base-command)
-                           (not (member "--experimental-plan" base-command)))
-                      (append base-command '("--experimental-plan"))
-                    base-command)))
+         (env-inline-shell (and inline-shell
+                                (consp base-command)
+                                (stringp (car base-command))
+                                (equal (file-name-nondirectory (car base-command)) "env")))
+         (command (cond
+                   (env-inline-shell
+                    (lispm-kernel--inject-env-plan base-command))
+                   ((and lispm-kernel-experimental-plan
+                         (null host)
+                         (not inline-shell)
+                         (consp base-command)
+                         (cl-every #'stringp base-command)
+                         (not (member "--experimental-plan" base-command)))
+                    (append base-command '("--experimental-plan")))
+                   (t base-command))))
     (unless (and (consp command)
                  (cl-every #'stringp command)
                  (if (consp program)
@@ -250,7 +289,7 @@ nil for this computer).  Its standard error goes to the buffer
     (let* ((runtime (lispm-kernel--make-runtime :program program :host host))
            (default-directory (expand-file-name "~/"))
            (process-environment
-            (if inline-shell
+            (if (and inline-shell (not env-inline-shell))
                 (cons "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" process-environment)
               process-environment))
            (buffer (get-buffer-create (if host (format " *lispm-kernel %s*" host) " *lispm-kernel*")))
