@@ -699,17 +699,21 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
         (t (princ-to-string result))))
 
 (defun agent-find-batch-reply-item (items cid wire-id unique-wire-p)
-  "Find validated reply plist in ITEMS for call CID (preferring exact `:key')."
-  (or (find-if (lambda (e)
-                 (and (agent-valid-plist-p e)
-                      (equal (getf e :key) cid)))
-               items)
-      (when unique-wire-p
-        (find-if (lambda (e)
-                   (and (agent-valid-plist-p e)
-                        (not (agent-plist-member-p e :key))
-                        (equal (getf e :call-id) wire-id)))
-                 items))))
+  "Find validated reply plist with `:status' and `:result' in ITEMS for call CID."
+  (flet ((complete-reply-p (e)
+           (and (agent-valid-plist-p e)
+                (agent-plist-member-p e :status)
+                (agent-plist-member-p e :result))))
+    (or (find-if (lambda (e)
+                   (and (complete-reply-p e)
+                        (equal (getf e :key) cid)))
+                 items)
+        (when unique-wire-p
+          (find-if (lambda (e)
+                     (and (complete-reply-p e)
+                          (not (agent-plist-member-p e :key))
+                          (equal (getf e :call-id) wire-id)))
+                   items)))))
 
 (defun agent-handle-effect-reply-cmd (mgr actor effect-id status result)
   "Apply `:agent-effect-reply' for ACTOR/EFFECT-ID (single or batched)."
@@ -893,13 +897,15 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                           (agent-effect-tool eff)
                           (or (agent-actor-effect-timeout actor) *agent-effect-timeout*))))
         (remhash eid (agent-turn-effects-by-id turn))
-        (agent-emit-turn-event mgr actor
-                               (list :turn-id (agent-turn-id turn)
-                                     :step (agent-turn-step turn)
-                                     :type :effect-timeout
-                                     :effect-id eid
-                                     :call-id (agent-effect-call-id eff)
-                                     :tool (agent-effect-tool eff)))
+        (let* ((primary-call (gethash (agent-effect-call-id eff) (agent-turn-calls-by-id turn)))
+               (wire-cid (if primary-call (agent-call-wire-id primary-call) (agent-effect-call-id eff))))
+          (agent-emit-turn-event mgr actor
+                                 (list :turn-id (agent-turn-id turn)
+                                       :step (agent-turn-step turn)
+                                       :type :effect-timeout
+                                       :effect-id eid
+                                       :call-id wire-cid
+                                       :tool (agent-effect-tool eff))))
         (dolist (cid target-ids)
           (let ((call (gethash cid (agent-turn-calls-by-id turn))))
             (when (and call (eq (agent-call-status call) :awaiting-effect))

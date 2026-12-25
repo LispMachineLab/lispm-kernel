@@ -176,7 +176,8 @@
 (defun path-prefix-p (dir path)
   "Return true when PATH equals DIR or is a strict descendant of DIR."
   (and (stringp dir) (stringp path)
-       (or (string= dir "/")
+       (or (and (string= dir "/") (plusp (length path)) (char= (char path 0) #\/))
+           (and (string= dir ".") (plusp (length path)) (char/= (char path 0) #\/))
            (string= dir path)
            (let ((dlen (length dir)))
              (and (> (length path) dlen)
@@ -684,7 +685,7 @@
 (declaim (ftype (function (t) plan-node) parse-plan))
 
 (defun collect-explicit-ids (sexp table)
-  "Record all explicit `:id' strings present in surface SEXP into TABLE."
+  "Record all explicit `:id' strings present in child-plan positions of SEXP."
   (when (consp sexp)
     (let ((head (first sexp))
           (tail (rest sexp)))
@@ -694,9 +695,15 @@
            (loop for (k v) on (rest tail) by #'cddr
                  when (and (form-tag-p k "ID") (stringp v))
                    do (setf (gethash v table) t))))
-        (t
-         (dolist (sub tail)
-           (collect-explicit-ids sub table)))))))
+        ((or (form-tag-p head "PAR") (form-tag-p head "SEQ"))
+         (dolist (sub tail) (collect-explicit-ids sub table)))
+        ((form-tag-p head "PURE")
+         (when (consp tail) (collect-explicit-ids (first tail) table)))
+        ((or (form-tag-p head "ALLOW") (form-tag-p head "HANDLE") (form-tag-p head "RETRY"))
+         (when (consp (rest tail)) (collect-explicit-ids (second tail) table)))
+        ((form-tag-p head "FALLBACK")
+         (when (consp tail) (collect-explicit-ids (first tail) table))
+         (when (consp (rest tail)) (collect-explicit-ids (second tail) table)))))))
 
 (defun parse-plan (sexp)
   "Parse surface S-expression SEXP into a typed `plan-node' AST."

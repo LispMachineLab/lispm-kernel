@@ -30,22 +30,39 @@
 (defparameter *plan-cache-max-entries* 1024
   "Maximum entries retained in a `plan-cache' before eviction.")
 
-(defstruct (cache-entry (:constructor make-cache-entry (value stamp epoch)) (:copier nil))
+(defparameter *plan-cache-max-bytes* (* 16 1024 1024)
+  "Maximum approximate bytes retained in a `plan-cache' before eviction.")
+
+(defparameter *plan-cache-max-item-bytes* (* 1 1024 1024)
+  "Single cache values larger than this byte cap are not retained.")
+
+(defun estimate-cache-value-bytes (value)
+  "Return an approximate byte size for cached VALUE."
+  (cond
+    ((stringp value) (length value))
+    ((listp value) (* 64 (length value)))
+    (t 64)))
+
+(defstruct (cache-entry (:constructor make-cache-entry (value stamp epoch &optional (bytes 64)))
+                        (:copier nil))
   "One cached result validated by file STAMP or global EPOCH."
   (value nil :type t :read-only t)
   (stamp nil :type (or null stamp) :read-only t)
-  (epoch 0 :type (integer 0) :read-only t))
+  (epoch 0 :type (integer 0) :read-only t)
+  (bytes 64 :type (integer 0) :read-only t))
 
 (defstruct (plan-cache (:constructor make-plan-cache ()) (:copier nil))
   "Thread-safe bounded stamp/epoch cache for pure and read-fs plan calls."
   (lock (sb-thread:make-mutex :name "plan-cache") :read-only t)
   (entries (make-hash-table :test #'equal) :type hash-table :read-only t)
+  (bytes 0 :type (integer 0))
   (epoch 0 :type (integer 0)))
 
 (defun plan-cache-clear (cache)
   "Remove all entries from CACHE and advance its epoch."
   (sb-thread:with-mutex ((plan-cache-lock cache))
     (clrhash (plan-cache-entries cache))
+    (setf (plan-cache-bytes cache) 0)
     (incf (plan-cache-epoch cache)))
   t)
 
@@ -78,19 +95,36 @@
   t)
 
 (defun plan-cache-store-entry (cache key entry)
-  "Insert ENTRY under KEY into CACHE while enforcing `*plan-cache-max-entries*'."
-  (sb-thread:with-mutex ((plan-cache-lock cache))
-    (let ((tbl (plan-cache-entries cache)))
-      (when (and (>= (hash-table-count tbl) *plan-cache-max-entries*)
-                 (not (nth-value 1 (gethash key tbl))))
-        (clrhash tbl))
-      (setf (gethash key tbl) entry))))
+  "Insert ENTRY under KEY into CACHE while enforcing count and byte budgets."
+  (let ((ebytes (cache-entry-bytes entry)))
+    (unless (> ebytes *plan-cache-max-item-bytes*)
+      (sb-thread:with-mutex ((plan-cache-lock cache))
+        (let* ((tbl (plan-cache-entries cache))
+               (old (gethash key tbl)))
+          (when old
+            (setf (plan-cache-bytes cache)
+                  (max 0 (- (plan-cache-bytes cache) (cache-entry-bytes old)))))
+          (when (or (and (>= (hash-table-count tbl) *plan-cache-max-entries*) (null old))
+                    (> (+ (plan-cache-bytes cache) ebytes) *plan-cache-max-bytes*))
+            (clrhash tbl)
+            (setf (plan-cache-bytes cache) 0))
+          (setf (gethash key tbl) entry)
+          (incf (plan-cache-bytes cache) ebytes))))))
 
 (defun plan-cache-evict-if-same (cache key entry)
   "Remove KEY from CACHE only if it still maps to ENTRY."
   (sb-thread:with-mutex ((plan-cache-lock cache))
     (when (eq (gethash key (plan-cache-entries cache)) entry)
-      (remhash key (plan-cache-entries cache)))))
+      (remhash key (plan-cache-entries cache))
+      (setf (plan-cache-bytes cache)
+            (max 0 (- (plan-cache-bytes cache) (cache-entry-bytes entry)))))))
+
+(defun cache-stamp-path (resource)
+  "Extract filesystem path to `stat' from RESOURCE (file string or `(:prefix DIR)')."
+  (cond ((stringp resource) resource)
+        ((and (consp resource) (eq (car resource) :prefix) (stringp (cadr resource)))
+         (cadr resource))
+        (t nil)))
 
 (defun plan-cache-lookup (cache call spec)
   "Look up CALL in CACHE without holding the mutex across `stat' syscalls.
@@ -103,45 +137,45 @@ Returns (values VALUE HIT-P)."
         (setf entry (gethash ckey (plan-cache-entries cache))
               cur-epoch (plan-cache-epoch cache)))
       (when entry
-        (cond
-          ((op-pure-p spec)
-           (values (cache-entry-value entry) t))
-          ((and (eq (op-spec-effect spec) :read-fs)
-                (cache-entry-stamp entry)
-                (stringp (plan-call-resource call)))
-           ;; Perform stat outside the mutex.
-           (let ((cur (file-stamp (plan-call-resource call) :follow t)))
-             (if (and cur (stamp= cur (cache-entry-stamp entry)))
-                 (values (cache-entry-value entry) t)
-                 (progn
-                   (plan-cache-evict-if-same cache ckey entry)
-                   (values nil nil)))))
-          ((and (eq (op-spec-effect spec) :read-fs)
-                (null (cache-entry-stamp entry))
-                (stringp (plan-call-resource call)))
-           ;; Never trust unstamped negative file-stat results across external creates.
-           (plan-cache-evict-if-same cache ckey entry)
-           (values nil nil))
-          ((eql (cache-entry-epoch entry) cur-epoch)
-           (values (cache-entry-value entry) t))
-          (t
-           (plan-cache-evict-if-same cache ckey entry)
-           (values nil nil)))))))
+        (let ((spath (cache-stamp-path (plan-call-resource call))))
+          (cond
+            ((op-pure-p spec)
+             (values (cache-entry-value entry) t))
+            ((and (eq (op-spec-effect spec) :read-fs)
+                  (cache-entry-stamp entry)
+                  spath)
+             (let ((cur (file-stamp spath :follow t)))
+               (if (and cur (stamp= cur (cache-entry-stamp entry)))
+                   (values (cache-entry-value entry) t)
+                   (progn
+                     (plan-cache-evict-if-same cache ckey entry)
+                     (values nil nil)))))
+            ((eq (op-spec-effect spec) :read-fs)
+             ;; Never trust unstamped filesystem results across external changes.
+             (plan-cache-evict-if-same cache ckey entry)
+             (values nil nil))
+            ((eql (cache-entry-epoch entry) cur-epoch)
+             (values (cache-entry-value entry) t))
+            (t
+             (plan-cache-evict-if-same cache ckey entry)
+             (values nil nil))))))))
 
-(defun plan-cache-store (cache call spec value &optional observed-stamp)
-  "Store VALUE for CALL in CACHE with OBSERVED-STAMP (or epoch for directory/pure ops)."
+(defun plan-cache-store (cache call spec value &optional (observed-stamp nil stamp-supplied-p))
+  "Store VALUE for CALL in CACHE with OBSERVED-STAMP (never re-statting negative results)."
   (when (op-cacheable-p spec)
     (let* ((ckey (plan-call-canonical-key call))
            (eff (op-spec-effect spec))
-           (res (plan-call-resource call))
-           (st (or observed-stamp
-                   (when (and (eq eff :read-fs) (stringp res))
-                     (file-stamp res :follow t)))))
-      ;; Do not cache negative file-stat results (no valid stamp).
-      (unless (and (eq eff :read-fs) (stringp res) (not (stamp-p st)))
+           (spath (cache-stamp-path (plan-call-resource call)))
+           (st (if stamp-supplied-p
+                   observed-stamp
+                   (when (and (eq eff :read-fs) spath)
+                     (file-stamp spath :follow t)))))
+      (unless (and (eq eff :read-fs) (not (stamp-p st)))
         (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
                     (plan-cache-epoch cache))))
-          (plan-cache-store-entry cache ckey (make-cache-entry value st ep))))))
+          (plan-cache-store-entry
+           cache ckey
+           (make-cache-entry value st ep (estimate-cache-value-bytes value)))))))
   value)
 
 (defvar *kernel-plan-cache* (make-plan-cache)
@@ -166,7 +200,9 @@ Returns (values VALUE HIT-P)."
   (when (stamp-p stamp)
     (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
                 (plan-cache-epoch cache))))
-      (plan-cache-store-entry cache key (make-cache-entry value stamp ep))))
+      (plan-cache-store-entry
+       cache key
+       (make-cache-entry value stamp ep (estimate-cache-value-bytes value)))))
   value)
 
 (defun plan-cache-invalidate-kernel-path (path)
@@ -215,6 +251,30 @@ Returns (values VALUE HIT-P)."
           (when (and norm-target (or (equal k path) (equal norm-k norm-target)))
             (return (values v t))))))))
 
+(defun slice-string-lines (text offset limit max-bytes)
+  "Slice TEXT by 1-based OFFSET, LIMIT, and MAX-BYTES preserving empty lines."
+  (let ((len (length text))
+        (pos 0)
+        (line-no 0)
+        (kept '())
+        (kept-bytes 0))
+    (loop while (and (<= pos len) (< (length kept) limit) (< kept-bytes max-bytes))
+          for nl = (position #\Newline text :start pos)
+          for end = (or nl len)
+          for trim-end = (if (and (> end pos) (char= (char text (1- end)) #\Return))
+                             (1- end)
+                             end)
+          do (incf line-no)
+             (when (>= line-no offset)
+               (let* ((seg (subseq text pos trim-end))
+                      (take (min (length seg) (- max-bytes kept-bytes))))
+                 (push (subseq seg 0 take) kept)
+                 (incf kept-bytes (1+ take))))
+             (if nl
+                 (setf pos (1+ nl))
+                 (return)))
+    (format nil "~{~A~^~%~}" (nreverse kept))))
+
 (defun try-apply-effect-handler (call spec ctx root)
   "Attempt to handle CALL via its lexical handler stack (fail-closed when discharged).
 Returns (values VALUE HANDLED-P)."
@@ -232,71 +292,70 @@ Returns (values VALUE HANDLED-P)."
                                 :path (plan-call-resource call)
                                 :args (plan-call-args call))))
                (record-staged-patch ctx patch)
-               ;; Preserve declared `:boolean' out-type of `:write-file' / `:edit-file'.
                (return (values t t))))
             (:overlay
-             (let ((path (getf (plan-call-args call) :path)))
+             (let* ((args (plan-call-args call))
+                    (path (getf args :path)))
                (multiple-value-bind (val found-p)
                    (overlay-lookup config path root)
                  (case op
                    (:read-file
                     (if (and found-p (stringp val))
-                        (return (values val t))
-                        ;; Fail closed: never escape to real filesystem when :read-fs is discharged.
+                        (let ((off (max 1 (or (getf args :offset) 1)))
+                              (lim (min 2000 (max 1 (or (getf args :limit) 2000)))))
+                          (return (values (slice-string-lines val off lim (* 2 1024 1024)) t)))
                         (error 'plan-effect-error
                                :reason (format nil "Overlay miss for ~A (isolated from disk)" path))))
                    (:stat-file
                     (if (and found-p (stringp val))
-                        (return (values (list :exists t :kind :regular
-                                              :size (length val) :mtime 0 :ctime 0 :inode 0)
-                                        t))
+                        (let ((byte-len (length (sb-ext:string-to-octets val :external-format :utf-8))))
+                          (return (values (list :exists t :kind :regular
+                                                :size byte-len :mtime 0 :ctime 0 :inode 0)
+                                          t)))
                         (return (values (list :exists nil) t))))
                    (otherwise
                     (error 'plan-effect-error
                            :reason (format nil ":overlay handler does not support ~S" op)))))))))))))
 
-;;;; Built-in kernel executors (forward blank-preserving reader + exact read stamp)
+;;;; Built-in kernel executors (bounded forward reader + exact read stamp)
 
 (defun read-forward-lines (stream offset limit max-bytes)
-  "Read lines from STREAM starting at 1-based OFFSET, preserving empty lines."
+  "Read lines forward from STREAM starting at 1-based OFFSET with strictly bounded memory."
   (let ((buf (make-array 8192 :element-type '(unsigned-byte 8)))
-        (pending (make-array 0 :element-type '(unsigned-byte 8)))
-        (line-no 0)
+        (line-buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+        (line-no 1)
         (kept '())
         (kept-bytes 0)
-        (stop-early nil))
-    (flet ((consume-line (raw)
-             (incf line-no)
-             (let* ((len (length raw))
-                    (trim-len (if (and (plusp len) (= (aref raw (1- len)) 13))
-                                  (1- len)
-                                  len)))
-               (cond
-                 ((< line-no offset) nil)
-                 ((< (length kept) limit)
-                  (if (>= kept-bytes max-bytes)
-                      (setf stop-early t)
-                      (let ((take (min trim-len (- max-bytes kept-bytes))))
-                        (push (octets-text raw 0 take) kept)
-                        (incf kept-bytes (1+ take)))))
-                 (t (setf stop-early t))))))
+        (stop-early nil)
+        (saw-any nil))
+    (flet ((flush-line ()
+             (when (>= line-no offset)
+               (let* ((len (length line-buf))
+                      (trim-len (if (and (plusp len) (= (aref line-buf (1- len)) 13))
+                                    (1- len)
+                                    len)))
+                 (push (octets-text line-buf 0 trim-len) kept)
+                 (incf kept-bytes (1+ trim-len))
+                 (when (or (>= (length kept) limit) (>= kept-bytes max-bytes))
+                   (setf stop-early t))))
+             (setf (fill-pointer line-buf) 0)
+             (incf line-no)))
       (loop until stop-early
             for count = (read-sequence buf stream)
             while (plusp count)
             do (checkpoint)
-               (let* ((combined (if (plusp (length pending))
-                                    (concatenate '(vector (unsigned-byte 8))
-                                                 pending (subseq buf 0 count))
-                                    (subseq buf 0 count)))
-                      (end (length combined))
-                      (pos 0))
-                 (loop for nl = (position 10 combined :start pos :end end)
-                       while (and nl (not stop-early))
-                       do (consume-line (subseq combined pos nl))
-                          (setf pos (1+ nl)))
-                 (setf pending (if stop-early #() (subseq combined pos end)))))
-      (when (and (not stop-early) (plusp (length pending)))
-        (consume-line pending))
+               (setf saw-any t)
+               (loop for i below count
+                     until stop-early
+                     for byte = (aref buf i)
+                     do (if (= byte 10)
+                            (flush-line)
+                            (when (>= line-no offset)
+                              (let ((remaining (- max-bytes kept-bytes)))
+                                (when (< (length line-buf) remaining)
+                                  (vector-push-extend byte line-buf)))))))
+      (when (and (not stop-early) saw-any (plusp (length line-buf)))
+        (flush-line))
       (format nil "~{~A~^~%~}" (nreverse kept)))))
 
 (defun exec-read-file-op (args)
@@ -331,12 +390,16 @@ Returns (values VALUE HANDLED-P)."
         (values (list :exists nil) nil))))
 
 (defun exec-list-dir-op (args)
-  "Return sorted entry names in directory `:path' (empty list for empty dir, error if absent)."
+  "Return (values NAMES STAMP) for directory `:path', failing if unreadable."
   (let* ((path (getf args :path))
          (st (file-stamp path :follow t)))
     (unless (and st (eq (stamp-kind st) :directory))
       (error 'plan-effect-error :reason (format nil "Cannot list directory: ~A" path)))
-    (values (sort (copy-list (directory-names path)) #'string<) nil)))
+    (multiple-value-bind (names _undecodable ok) (directory-names path)
+      (declare (ignore _undecodable))
+      (unless ok
+        (error 'plan-effect-error :reason (format nil "Cannot open directory: ~A" path)))
+      (values (sort (copy-list names) #'string<) st))))
 
 (defun run-builtin-op (op args)
   "Execute built-in kernel OP on ARGS; return (values VALUE OBSERVED-STAMP)."
@@ -495,6 +558,10 @@ Returns (values VALUE HANDLED-P)."
             (batch-fn (and executors (gethash batch-key executors))))
        (if batch-fn
            (let ((vals (funcall batch-fn (mapcar #'plan-call-args members))))
+             (unless (and (listp vals) (= (length vals) (length members)))
+               (error 'plan-effect-error
+                      :reason (format nil "Batch executor for ~S returned ~D results for ~D members"
+                                      op (if (listp vals) (length vals) 0) (length members))))
              (mapcar (lambda (call val) (list (plan-call-id call) val nil)) members vals))
            (if (> threads 1)
                (parallel-map

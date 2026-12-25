@@ -903,15 +903,26 @@ editor and unknown tools route to `:editor' with `:ask'."
                  collect (agent-canonical-json-value item))))
     (t val)))
 
+(defparameter *agent-editor-read-fallback-spec*
+  (lispm-kernel/plan:make-op-spec
+   :name :editor-read-fallback
+   :host :editor
+   :effect :read-editor
+   :algebra '(:idempotent :commutative))
+  "Editor-domain read `op-spec' used when kernel fs reads route to Emacs for unsaved buffers.")
+
 (defun agent-call-algebra-proxy (call root &optional unsaved-files)
   "Build (values PLAN-CALL OP-SPEC) for algebraic conflict and dedup analysis."
   (let* ((name (agent-call-name call))
-         (spec (agent-tool-plan-spec name))
-         (eff-host (if (and (eq (agent-call-host call) :kernel)
-                            (agent-call-needs-editor-p
-                             root unsaved-files name (agent-call-input-json call)))
-                       :editor
-                       (agent-call-host call)))
+         (base-spec (agent-tool-plan-spec name))
+         (routed-to-editor (and (eq (agent-call-host call) :kernel)
+                                (agent-call-needs-editor-p
+                                 root unsaved-files name (agent-call-input-json call))))
+         (eff-host (if routed-to-editor :editor (agent-call-host call)))
+         (spec (if (and routed-to-editor
+                        (eq (lispm-kernel/plan:op-spec-effect base-spec) :read-fs))
+                   *agent-editor-read-fallback-spec*
+                   base-spec))
          (obj (agent-parse-json-object (agent-call-input-json call)))
          (pairs (sort (copy-list (lispm-kernel/json:json-object-pairs obj))
                       #'string< :key #'car))
@@ -922,7 +933,8 @@ editor and unknown tools route to `:editor' with `:ask'."
                                                (agent-canonical-json-value v)))))
          (path-pair (assoc "path" norm-pairs :test #'string=))
          (buf-pair (assoc "buffer" norm-pairs :test #'string=))
-         (resource (cond ((and (string= name "search_files")
+         (resource (cond (routed-to-editor :all)
+                         ((and (string= name "search_files")
                                path-pair (stringp (cdr path-pair)))
                           (list :prefix (cdr path-pair)))
                          ((and path-pair (stringp (cdr path-pair)))

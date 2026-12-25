@@ -435,4 +435,44 @@
                     (:call :echo :id "n1" :value 10)
                     (:call :echo :value 20))
                   :root dir)))
-        (is (eql 10 (plan-test-result-by-id res "n1")))))))
+        (is (eql 10 (plan-test-result-by-id res "n1"))))
+      ;; Re-review P1 #1: Combined seq + dataflow cycle rejected statically.
+      (signals lispm-kernel/plan:plan-type-error
+        (lispm-kernel/plan:compile-plan
+         '(:par
+           (:seq (:call :echo :id "a" :value (:ref "c"))
+                 (:call :echo :id "b" :value 1))
+           (:call :echo :id "c" :value (:ref "b")))))
+      ;; Re-review P1 #3: Directory listing cache revalidates against directory stamp.
+      (let ((cache (lispm-kernel/plan:make-plan-cache)))
+        (let ((r1 (lispm-kernel/plan:execute-plan
+                   '(:perform :list-dir :id "d" :path "empty-sub")
+                   :root dir :cache cache)))
+          (is (null (plan-test-result-by-id r1 "d"))))
+        (write-file (path empty-dir "new-entry.txt") "hi")
+        (let ((r2 (lispm-kernel/plan:execute-plan
+                   '(:perform :list-dir :id "d" :path "empty-sub")
+                   :root dir :cache cache)))
+          (is (equal '("new-entry.txt") (plan-test-result-by-id r2 "d")))))
+      ;; Re-review P2: Multi-entry dotted-pair overlay + :offset/:limit slicing.
+      (let ((res (lispm-kernel/plan:execute-plan
+                  `(:pure
+                    (:handle (:read-fs :overlay (("a.txt" . ,(format nil "l1~%l2~%l3"))
+                                                 ("b.txt" . "beta")))
+                     (:perform :read-file :id "r" :path "a.txt" :offset 2 :limit 1)))
+                  :root dir)))
+        (is (string= "l2" (plan-test-result-by-id res "r"))))
+      ;; Re-review P2: Empty par inside seq preserves A-before-B barrier.
+      (let* ((compiled (lispm-kernel/plan:compile-plan
+                        '(:seq (:call :echo :id "a" :value 1)
+                               (:par)
+                               (:call :echo :id "b" :value 2))))
+             (stats (lispm-kernel/plan:compiled-plan-stats compiled)))
+        (is (= 2 (getf stats :waves))))
+      ;; Re-review P2: External ref to conditional fallback output inside seq rejected.
+      (signals lispm-kernel/plan:plan-type-error
+        (lispm-kernel/plan:compile-plan
+         '(:seq
+           (:fallback (:perform :read-file :id "p" :path "blanks.txt")
+                      (:call :echo :id "b" :value "alt"))
+           (:call :echo :id "use" :value (:ref "b"))))))))

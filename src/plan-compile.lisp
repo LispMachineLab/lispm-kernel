@@ -235,6 +235,20 @@
                  (visit id))
                table))))
 
+(defun collect-conditional-ids (node)
+  "Return all call IDs produced inside any `plan-fallback' nested in NODE."
+  (etypecase node
+    (plan-call '())
+    (plan-par (mapcan #'collect-conditional-ids (plan-par-children node)))
+    (plan-seq (mapcan #'collect-conditional-ids (plan-seq-children node)))
+    (plan-pure (collect-conditional-ids (plan-pure-body node)))
+    (plan-allow (collect-conditional-ids (plan-allow-body node)))
+    (plan-handle (collect-conditional-ids (plan-handle-body node)))
+    (plan-retry (collect-conditional-ids (plan-retry-body node)))
+    (plan-fallback (item-produced-ids node))
+    (plan-batch '())
+    (plan-ref '())))
+
 (defun check-ref-availability (node &optional forbidden-ids)
   "Reject impossible references: backward refs in `seq' and external refs to `fallback' branches."
   (etypecase node
@@ -246,21 +260,20 @@
                 :reason (format nil "Reference ~S is not guaranteed available at ~S"
                                 dep (plan-call-id node))))))
     (plan-seq
-     (let ((children (plan-seq-children node)))
+     (let ((children (plan-seq-children node))
+           (prior-conditional '()))
        (loop for tail on children
              for child = (first tail)
              for later-ids = (mapcan #'item-produced-ids (rest tail))
-             do (check-ref-availability child (append later-ids forbidden-ids)))))
+             do (check-ref-availability child (append prior-conditional later-ids forbidden-ids))
+                (setf prior-conditional (append (collect-conditional-ids child) prior-conditional)))))
     (plan-par
-     (let* ((children (plan-par-children node))
-            (branch-only (mapcan (lambda (c)
-                                   (when (plan-fallback-p c) (item-produced-ids c)))
-                                 children)))
+     (let ((children (plan-par-children node)))
        (dolist (c children)
-         (check-ref-availability
-          c (if (plan-fallback-p c)
-                forbidden-ids
-                (append branch-only forbidden-ids))))))
+         (let ((sibling-cond (mapcan (lambda (other)
+                                       (unless (eq other c) (collect-conditional-ids other)))
+                                     children)))
+           (check-ref-availability c (append sibling-cond forbidden-ids))))))
     (plan-pure (check-ref-availability (plan-pure-body node) forbidden-ids))
     (plan-allow (check-ref-availability (plan-allow-body node) forbidden-ids))
     (plan-handle (check-ref-availability (plan-handle-body node) forbidden-ids))
@@ -469,32 +482,41 @@ EDGES-TABLE maps each item object to the list of item objects that must precede 
            (all '()))
        (dolist (child (plan-seq-children node))
          (let ((cur-group (collect-seq-items-and-edges child edges-table)))
-           (when prev-group
+           (when (and prev-group cur-group)
              (dolist (cur cur-group)
                (setf (gethash cur edges-table)
                      (union (gethash cur edges-table) prev-group :test #'eq))))
-           (setf prev-group cur-group
-                 all (append all cur-group))))
+           (when cur-group
+             (setf prev-group cur-group
+                   all (append all cur-group)))))
        all))))
 
 (defun topo-sort-items (items seq-edges)
-  "Topologically sort ITEMS by both dataflow references and `seq' barrier edges."
+  "Topologically sort ITEMS by both dataflow references and `seq' barrier edges.
+Signals `plan-type-error' if the combined graph contains a cycle."
   (let ((id->item (make-hash-table :test #'equal))
-        (visited (make-hash-table :test #'eq))
+        (state (make-hash-table :test #'eq))
         (ordered '()))
     (dolist (it items)
       (dolist (id (item-produced-ids it))
         (setf (gethash id id->item) it)))
     (labels ((emit (it)
-               (unless (gethash it visited)
-                 (setf (gethash it visited) t)
-                 (dolist (pred (gethash it seq-edges))
-                   (emit pred))
-                 (dolist (dep-id (item-external-dep-ids it))
-                   (let ((pred (gethash dep-id id->item)))
-                     (when (and pred (not (eq pred it)))
-                       (emit pred))))
-                 (push it ordered))))
+               (case (gethash it state)
+                 (:visiting
+                  (error 'plan-type-error
+                         :reason (format nil "Cyclic dependency combining seq barrier and dataflow involving ~S"
+                                         (item-produced-ids it))))
+                 (:visited nil)
+                 (otherwise
+                  (setf (gethash it state) :visiting)
+                  (dolist (pred (gethash it seq-edges))
+                    (emit pred))
+                  (dolist (dep-id (item-external-dep-ids it))
+                    (let ((pred (gethash dep-id id->item)))
+                      (when (and pred (not (eq pred it)))
+                        (emit pred))))
+                  (setf (gethash it state) :visited)
+                  (push it ordered)))))
       (dolist (it items) (emit it)))
     (nreverse ordered)))
 
@@ -527,11 +549,10 @@ EDGES-TABLE maps each item object to the list of item objects that must precede 
         (loop for tail on waves
               for idx from 0
               for wave-items = (first tail)
-              for later-conflict = (some (lambda (lw)
-                                           (item-conflicts-with-wave-p item lw registry))
-                                         (rest tail))
               when (and (>= idx min-wave)
-                        (not later-conflict)
+                        (not (some (lambda (lw)
+                                     (item-conflicts-with-wave-p item lw registry))
+                                   (rest tail)))
                         (not (item-conflicts-with-wave-p item wave-items registry)))
                 do (setf (first tail) (append wave-items (list item))
                          (gethash item wave-of-item) idx
