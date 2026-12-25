@@ -1,4 +1,4 @@
-;;;; plan-exec.lisp --- Stamp/epoch cache, effect handlers, parallel wave executor, and wire jobs
+;;;; plan-exec.lisp --- Bounded stamp cache, fail-closed handlers, recovery, and parallel executor
 
 ;; Copyright (C) 2026  Ryan.K
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -17,15 +17,18 @@
 ;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 ;;; Stateful side-effect boundary for `lispm-kernel/plan':
-;;;   - Thread-safe file-stamp / filesystem-epoch cache (`plan-cache')
-;;;   - Algebraic effect handlers (`:stage-patch', `:overlay', `:mock')
-;;;   - Built-in kernel I/O executors (`:echo', `:read-file', `:stat-file', `:list-dir')
-;;;   - Recovery combinators (`retry', `fallback') and `parallel-map' wave execution
+;;;   - Bounded, lock-minimal file-stamp / epoch cache (`plan-cache')
+;;;   - Fail-closed algebraic effect handlers (`:stage-patch', `:overlay', `:mock')
+;;;   - Forward blank-preserving file reader returning exact read stamp
+;;;   - Branch-isolated `retry' / `fallback' execution and `parallel-map' waves
 ;;;   - Kernel wire jobs (`:plan-compile', `:plan-run')
 
 (in-package #:lispm-kernel/plan)
 
-;;;; Stamp & epoch cache
+;;;; Bounded lock-minimal stamp & epoch cache
+
+(defparameter *plan-cache-max-entries* 1024
+  "Maximum entries retained in a `plan-cache' before eviction.")
 
 (defstruct (cache-entry (:constructor make-cache-entry (value stamp epoch)) (:copier nil))
   "One cached result validated by file STAMP or global EPOCH."
@@ -34,7 +37,7 @@
   (epoch 0 :type (integer 0) :read-only t))
 
 (defstruct (plan-cache (:constructor make-plan-cache ()) (:copier nil))
-  "Thread-safe stamp/epoch cache for pure and read-fs plan calls."
+  "Thread-safe bounded stamp/epoch cache for pure and read-fs plan calls."
   (lock (sb-thread:make-mutex :name "plan-cache") :read-only t)
   (entries (make-hash-table :test #'equal) :type hash-table :read-only t)
   (epoch 0 :type (integer 0)))
@@ -52,14 +55,16 @@
     (incf (plan-cache-epoch cache))))
 
 (defun cache-key-matches-path-p (key path)
-  "Return true when cache KEY references filesystem PATH."
+  "Return true when cache KEY references filesystem PATH (exact or parent directory)."
   (and (consp key)
-       (or (equal (second key) path)
+       (or (and (stringp (second key)) (path-prefix-p (second key) path))
            (and (valid-plist-p (cdr key))
-                (equal (getf (cdr key) :path) path))
+                (let ((kp (getf (cdr key) :path)))
+                  (and (stringp kp) (path-prefix-p kp path))))
            (and (consp (second key))
                 (valid-plist-p (second key))
-                (equal (getf (second key) :path) path)))))
+                (let ((kp (getf (second key) :path)))
+                  (and (stringp kp) (path-prefix-p kp path)))))))
 
 (defun plan-cache-invalidate-path (cache path)
   "Remove cached entries referencing PATH from CACHE and bump epoch."
@@ -72,66 +77,96 @@
     (incf (plan-cache-epoch cache)))
   t)
 
-(defun plan-cache-lookup (cache call spec)
-  "Look up CALL in CACHE; return (values VALUE HIT-P) when stamp/epoch still valid."
-  (when (op-cacheable-p spec)
-    (let ((ckey (plan-call-canonical-key call)))
-      (sb-thread:with-mutex ((plan-cache-lock cache))
-        (let ((entry (gethash ckey (plan-cache-entries cache))))
-          (when entry
-            (cond
-              ((op-pure-p spec)
-               (values (cache-entry-value entry) t))
-              ((and (eq (op-spec-effect spec) :read-fs)
-                    (cache-entry-stamp entry)
-                    (stringp (plan-call-resource call)))
-               (let ((cur (file-stamp (plan-call-resource call) :follow t)))
-                 (if (and cur (stamp= cur (cache-entry-stamp entry)))
-                     (values (cache-entry-value entry) t)
-                     (progn
-                       (remhash ckey (plan-cache-entries cache))
-                       (values nil nil)))))
-              ((eql (cache-entry-epoch entry) (plan-cache-epoch cache))
-               (values (cache-entry-value entry) t))
-              (t
-               (remhash ckey (plan-cache-entries cache))
-               (values nil nil)))))))))
+(defun plan-cache-store-entry (cache key entry)
+  "Insert ENTRY under KEY into CACHE while enforcing `*plan-cache-max-entries*'."
+  (sb-thread:with-mutex ((plan-cache-lock cache))
+    (let ((tbl (plan-cache-entries cache)))
+      (when (and (>= (hash-table-count tbl) *plan-cache-max-entries*)
+                 (not (nth-value 1 (gethash key tbl))))
+        (clrhash tbl))
+      (setf (gethash key tbl) entry))))
 
-(defun plan-cache-store (cache call spec value)
-  "Store VALUE for CALL in CACHE with current file stamp or epoch."
+(defun plan-cache-evict-if-same (cache key entry)
+  "Remove KEY from CACHE only if it still maps to ENTRY."
+  (sb-thread:with-mutex ((plan-cache-lock cache))
+    (when (eq (gethash key (plan-cache-entries cache)) entry)
+      (remhash key (plan-cache-entries cache)))))
+
+(defun plan-cache-lookup (cache call spec)
+  "Look up CALL in CACHE without holding the mutex across `stat' syscalls.
+Returns (values VALUE HIT-P)."
+  (when (op-cacheable-p spec)
+    (let ((ckey (plan-call-canonical-key call))
+          (entry nil)
+          (cur-epoch 0))
+      (sb-thread:with-mutex ((plan-cache-lock cache))
+        (setf entry (gethash ckey (plan-cache-entries cache))
+              cur-epoch (plan-cache-epoch cache)))
+      (when entry
+        (cond
+          ((op-pure-p spec)
+           (values (cache-entry-value entry) t))
+          ((and (eq (op-spec-effect spec) :read-fs)
+                (cache-entry-stamp entry)
+                (stringp (plan-call-resource call)))
+           ;; Perform stat outside the mutex.
+           (let ((cur (file-stamp (plan-call-resource call) :follow t)))
+             (if (and cur (stamp= cur (cache-entry-stamp entry)))
+                 (values (cache-entry-value entry) t)
+                 (progn
+                   (plan-cache-evict-if-same cache ckey entry)
+                   (values nil nil)))))
+          ((and (eq (op-spec-effect spec) :read-fs)
+                (null (cache-entry-stamp entry))
+                (stringp (plan-call-resource call)))
+           ;; Never trust unstamped negative file-stat results across external creates.
+           (plan-cache-evict-if-same cache ckey entry)
+           (values nil nil))
+          ((eql (cache-entry-epoch entry) cur-epoch)
+           (values (cache-entry-value entry) t))
+          (t
+           (plan-cache-evict-if-same cache ckey entry)
+           (values nil nil)))))))
+
+(defun plan-cache-store (cache call spec value &optional observed-stamp)
+  "Store VALUE for CALL in CACHE with OBSERVED-STAMP (or epoch for directory/pure ops)."
   (when (op-cacheable-p spec)
     (let* ((ckey (plan-call-canonical-key call))
+           (eff (op-spec-effect spec))
            (res (plan-call-resource call))
-           (st (when (and (eq (op-spec-effect spec) :read-fs) (stringp res))
-                 (file-stamp res :follow t))))
-      (sb-thread:with-mutex ((plan-cache-lock cache))
-        (setf (gethash ckey (plan-cache-entries cache))
-              (make-cache-entry value st (plan-cache-epoch cache))))))
+           (st (or observed-stamp
+                   (when (and (eq eff :read-fs) (stringp res))
+                     (file-stamp res :follow t)))))
+      ;; Do not cache negative file-stat results (no valid stamp).
+      (unless (and (eq eff :read-fs) (stringp res) (not (stamp-p st)))
+        (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
+                    (plan-cache-epoch cache))))
+          (plan-cache-store-entry cache ckey (make-cache-entry value st ep))))))
   value)
 
 (defvar *kernel-plan-cache* (make-plan-cache)
   "Kernel-wide stamp/epoch cache cleared on `(clear-caches)'.")
 
 (defun plan-cache-get-file (key path &optional (cache *kernel-plan-cache*))
-  "Look up KEY in CACHE validated against PATH's current `file-stamp'.
+  "Look up KEY in CACHE validated against PATH's current `file-stamp' outside lock.
 Returns (values VALUE HIT-P)."
-  (sb-thread:with-mutex ((plan-cache-lock cache))
-    (let ((entry (gethash key (plan-cache-entries cache))))
-      (when (and entry (cache-entry-stamp entry))
-        (let ((cur (file-stamp path :follow t)))
-          (if (and cur (stamp= cur (cache-entry-stamp entry)))
-              (values (cache-entry-value entry) t)
-              (progn
-                (remhash key (plan-cache-entries cache))
-                (values nil nil))))))))
+  (let ((entry (sb-thread:with-mutex ((plan-cache-lock cache))
+                 (gethash key (plan-cache-entries cache)))))
+    (when (and entry (cache-entry-stamp entry))
+      (let ((cur (file-stamp path :follow t)))
+        (if (and cur (stamp= cur (cache-entry-stamp entry)))
+            (values (cache-entry-value entry) t)
+            (progn
+              (plan-cache-evict-if-same cache key entry)
+              (values nil nil)))))))
 
 (defun plan-cache-put-file (key path stamp value &optional (cache *kernel-plan-cache*))
   "Store VALUE for KEY in CACHE validated by file STAMP of PATH."
   (declare (ignore path))
   (when (stamp-p stamp)
-    (sb-thread:with-mutex ((plan-cache-lock cache))
-      (setf (gethash key (plan-cache-entries cache))
-            (make-cache-entry value stamp (plan-cache-epoch cache)))))
+    (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
+                (plan-cache-epoch cache))))
+      (plan-cache-store-entry cache key (make-cache-entry value stamp ep))))
   value)
 
 (defun plan-cache-invalidate-kernel-path (path)
@@ -148,7 +183,7 @@ Returns (values VALUE HIT-P)."
 
 (pushnew 'clear-plan-caches *cache-clearers*)
 
-;;;; Execution context & algebraic effect handlers
+;;;; Execution context & fail-closed algebraic effect handlers
 
 (defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx ()) (:copier nil))
   "Thread-safe execution context collecting staged patches for `:stage-patch' handlers."
@@ -161,8 +196,16 @@ Returns (values VALUE HIT-P)."
     (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
       (push patch (plan-exec-ctx-staged-patches ctx)))))
 
+(defun merge-exec-ctx (parent child)
+  "Commit all staged patches from CHILD into PARENT preserving order."
+  (when (and parent child)
+    (let ((patches (sb-thread:with-mutex ((plan-exec-ctx-lock child))
+                     (reverse (plan-exec-ctx-staged-patches child)))))
+      (dolist (p patches)
+        (record-staged-patch parent p)))))
+
 (defun overlay-lookup (config path root)
-  "Look up PATH in an `:overlay' handler CONFIG alist of `(KEY . TEXT)' or `(KEY TEXT)'."
+  "Look up PATH in an `:overlay' handler CONFIG list of `(KEY . TEXT)' or `(KEY TEXT)'."
   (let ((norm-target (and (stringp path) (normalize-plan-path root path))))
     (dolist (entry config (values nil nil))
       (when (consp entry)
@@ -173,9 +216,10 @@ Returns (values VALUE HIT-P)."
             (return (values v t))))))))
 
 (defun try-apply-effect-handler (call spec ctx root)
-  "Attempt to handle CALL via its lexical handler stack.
+  "Attempt to handle CALL via its lexical handler stack (fail-closed when discharged).
 Returns (values VALUE HANDLED-P)."
-  (let ((eff (op-spec-effect spec)))
+  (let ((eff (op-spec-effect spec))
+        (op (plan-call-op call)))
     (dolist (frame (plan-call-handlers call) (values nil nil))
       (destructuring-bind (h-eff strategy config) frame
         (when (eq h-eff eff)
@@ -184,59 +228,120 @@ Returns (values VALUE HANDLED-P)."
              (return (values config t)))
             (:stage-patch
              (let ((patch (list :id (plan-call-id call)
-                                :op (plan-call-op call)
+                                :op op
                                 :path (plan-call-resource call)
                                 :args (plan-call-args call))))
                (record-staged-patch ctx patch)
-               (return (values (list :staged t :path (plan-call-resource call)) t))))
+               ;; Preserve declared `:boolean' out-type of `:write-file' / `:edit-file'.
+               (return (values t t))))
             (:overlay
-             (multiple-value-bind (val found-p)
-                 (overlay-lookup config (getf (plan-call-args call) :path) root)
-               (when found-p
-                 (return (values val t)))))))))))
+             (let ((path (getf (plan-call-args call) :path)))
+               (multiple-value-bind (val found-p)
+                   (overlay-lookup config path root)
+                 (case op
+                   (:read-file
+                    (if (and found-p (stringp val))
+                        (return (values val t))
+                        ;; Fail closed: never escape to real filesystem when :read-fs is discharged.
+                        (error 'plan-effect-error
+                               :reason (format nil "Overlay miss for ~A (isolated from disk)" path))))
+                   (:stat-file
+                    (if (and found-p (stringp val))
+                        (return (values (list :exists t :kind :regular
+                                              :size (length val) :mtime 0 :ctime 0 :inode 0)
+                                        t))
+                        (return (values (list :exists nil) t))))
+                   (otherwise
+                    (error 'plan-effect-error
+                           :reason (format nil ":overlay handler does not support ~S" op)))))))))))))
 
-;;;; Built-in kernel executors & parallel wave execution
+;;;; Built-in kernel executors (forward blank-preserving reader + exact read stamp)
+
+(defun read-forward-lines (stream offset limit max-bytes)
+  "Read lines from STREAM starting at 1-based OFFSET, preserving empty lines."
+  (let ((buf (make-array 8192 :element-type '(unsigned-byte 8)))
+        (pending (make-array 0 :element-type '(unsigned-byte 8)))
+        (line-no 0)
+        (kept '())
+        (kept-bytes 0)
+        (stop-early nil))
+    (flet ((consume-line (raw)
+             (incf line-no)
+             (let* ((len (length raw))
+                    (trim-len (if (and (plusp len) (= (aref raw (1- len)) 13))
+                                  (1- len)
+                                  len)))
+               (cond
+                 ((< line-no offset) nil)
+                 ((< (length kept) limit)
+                  (if (>= kept-bytes max-bytes)
+                      (setf stop-early t)
+                      (let ((take (min trim-len (- max-bytes kept-bytes))))
+                        (push (octets-text raw 0 take) kept)
+                        (incf kept-bytes (1+ take)))))
+                 (t (setf stop-early t))))))
+      (loop until stop-early
+            for count = (read-sequence buf stream)
+            while (plusp count)
+            do (checkpoint)
+               (let* ((combined (if (plusp (length pending))
+                                    (concatenate '(vector (unsigned-byte 8))
+                                                 pending (subseq buf 0 count))
+                                    (subseq buf 0 count)))
+                      (end (length combined))
+                      (pos 0))
+                 (loop for nl = (position 10 combined :start pos :end end)
+                       while (and nl (not stop-early))
+                       do (consume-line (subseq combined pos nl))
+                          (setf pos (1+ nl)))
+                 (setf pending (if stop-early #() (subseq combined pos end)))))
+      (when (and (not stop-early) (plusp (length pending)))
+        (consume-line pending))
+      (format nil "~{~A~^~%~}" (nreverse kept)))))
 
 (defun exec-read-file-op (args)
-  "Read bounded text lines from `:path' using `lispm-kernel/files'."
+  "Read bounded lines forward from `:path' preserving blank lines; return (values TEXT STAMP)."
   (let* ((path (getf args :path))
          (offset (max 1 (or (getf args :offset) 1)))
          (limit (min 2000 (max 1 (or (getf args :limit) 2000))))
-         (octets (read-file-octets path (* 2 1024 1024))))
-    (unless octets
+         (handled nil)
+         (text "")
+         (read-stamp nil))
+    (with-regular-file (stream stamp path)
+      (when (stamp-p stamp)
+        (setf handled t
+              read-stamp stamp
+              text (read-forward-lines stream offset limit (* 2 1024 1024)))))
+    (unless handled
       (error 'plan-effect-error :reason (format nil "Cannot read file: ~A" path)))
-    (let* ((all-lines (octet-lines octets))
-           (total (length all-lines))
-           (start (min total (1- offset)))
-           (end (min total (+ start limit)))
-           (slice (subseq all-lines start end)))
-      (format nil "~{~A~^~%~}" slice))))
+    (values text read-stamp)))
 
 (defun exec-stat-file-op (args)
-  "Return a plist describing the nanosecond file stamp of `:path'."
+  "Return (values PLIST STAMP) describing the nanosecond file stamp of `:path'."
   (let* ((path (getf args :path))
          (st (file-stamp path :follow t)))
     (if st
-        (list :exists t
-              :kind (stamp-kind st)
-              :size (stamp-size st)
-              :mtime (stamp-mtime st)
-              :ctime (stamp-ctime st)
-              :inode (stamp-inode st))
-        (list :exists nil))))
+        (values (list :exists t
+                      :kind (stamp-kind st)
+                      :size (stamp-size st)
+                      :mtime (stamp-mtime st)
+                      :ctime (stamp-ctime st)
+                      :inode (stamp-inode st))
+                st)
+        (values (list :exists nil) nil))))
 
 (defun exec-list-dir-op (args)
-  "Return sorted entry names in directory `:path'."
+  "Return sorted entry names in directory `:path' (empty list for empty dir, error if absent)."
   (let* ((path (getf args :path))
-         (names (directory-names path)))
-    (unless names
+         (st (file-stamp path :follow t)))
+    (unless (and st (eq (stamp-kind st) :directory))
       (error 'plan-effect-error :reason (format nil "Cannot list directory: ~A" path)))
-    (sort (copy-list names) #'string<)))
+    (values (sort (copy-list (directory-names path)) #'string<) nil)))
 
 (defun run-builtin-op (op args)
-  "Execute built-in kernel OP on ARGS."
+  "Execute built-in kernel OP on ARGS; return (values VALUE OBSERVED-STAMP)."
   (case op
-    (:echo (getf args :value))
+    (:echo (values (getf args :value) nil))
     (:read-file (exec-read-file-op args))
     (:stat-file (exec-stat-file-op args))
     (:list-dir (exec-list-dir-op args))
@@ -244,8 +349,10 @@ Returns (values VALUE HANDLED-P)."
      (error 'plan-effect-error
             :reason (format nil "No kernel executor registered for operator ~S" op)))))
 
+;;;; Dataflow resolution, branch-isolated recovery, and wave execution
+
 (defun resolve-plan-call (call by-id root registry)
-  "Resolve any `plan-arg-ref' values in CALL from BY-ID, validate types, and re-canonicalize."
+  "Resolve `plan-arg-ref' values in CALL from BY-ID, validate types, and normalize new paths."
   (let* ((args (plan-call-args call))
          (has-ref (loop for (_k v) on args by #'cddr thereis (plan-arg-ref-p v))))
     (if (not has-ref)
@@ -262,16 +369,22 @@ Returns (values VALUE HANDLED-P)."
                                               (error 'plan-type-error
                                                      :op (plan-call-op call) :field k
                                                      :reason (format nil "Unresolved dataflow target ~S" tid)))
-                                            (if fld
-                                                (if (valid-plist-p val)
-                                                    (getf val fld)
-                                                    (error 'plan-type-error
-                                                           :op (plan-call-op call) :field k
-                                                           :reason (format nil "Expected plist from ~S for :field ~S, got ~S"
-                                                                           tid fld val)))
-                                                val)))
+                                            (let ((extracted
+                                                    (if fld
+                                                        (if (valid-plist-p val)
+                                                            (getf val fld)
+                                                            (error 'plan-type-error
+                                                                   :op (plan-call-op call) :field k
+                                                                   :reason (format nil "Expected plist from ~S for :field ~S, got ~S"
+                                                                                   tid fld val)))
+                                                        val)))
+                                              ;; Normalize newly substituted :path values once against root.
+                                              (if (and (eq k :path) (stringp extracted))
+                                                  (normalize-plan-path root extracted)
+                                                  extracted))))
                                         v))))
-               (canon-args (canonicalize-call-args resolved-raw root))
+               ;; Already-literal paths were normalized during canonicalization; do not re-prepend root.
+               (canon-args (canonicalize-call-args resolved-raw root :normalize-paths nil))
                (res-fn (and spec (op-spec-resource-fn spec)))
                (resource (if res-fn (funcall res-fn canon-args root) :all))
                (handlers (plan-call-handlers call))
@@ -284,32 +397,88 @@ Returns (values VALUE HANDLED-P)."
           (check-call-schema resolved spec)
           resolved))))
 
+(defun copy-result-table (src)
+  "Return a shallow copy of hash-table SRC."
+  (let ((dst (make-hash-table :test #'equal)))
+    (when src
+      (maphash (lambda (k v) (setf (gethash k dst) v)) src))
+    dst))
+
 (defun execute-single-call (call registry cache executors use-cache &optional by-id (root ".") ctx)
   "Execute CALL through handlers, cache, or executor; return (values ID VALUE CACHED-P)."
   (let* ((effective (if by-id (resolve-plan-call call by-id root registry) call))
          (spec (find-op-spec (plan-call-op effective) registry))
-         (custom (and executors (gethash (plan-call-op effective) executors))))
-    ;; 1) Check lexical algebraic effect handlers first.
+         (custom (and executors (gethash (plan-call-op effective) executors)))
+         ;; Isolate custom executors from the shared cache.
+         (cache-active (and use-cache cache (null custom))))
     (multiple-value-bind (hval handled-p)
         (try-apply-effect-handler effective spec ctx root)
       (when handled-p
         (return-from execute-single-call (values (plan-call-id effective) hval nil))))
-    ;; 2) Check stamp/epoch cache for unhandled cacheable ops.
-    (when (and use-cache cache)
+    (when cache-active
       (multiple-value-bind (cached hit-p) (plan-cache-lookup cache effective spec)
         (when hit-p
           (return-from execute-single-call (values (plan-call-id effective) cached t)))))
-    ;; 3) Execute real op.
-    (let ((value (if custom
-                     (funcall custom (plan-call-args effective))
-                     (run-builtin-op (plan-call-op effective) (plan-call-args effective)))))
-      (when (and use-cache cache)
+    (multiple-value-bind (value observed-stamp)
+        (if custom
+            (values (funcall custom (plan-call-args effective)) nil)
+            (run-builtin-op (plan-call-op effective) (plan-call-args effective)))
+      (when cache-active
         (if (effect-write-p (op-spec-effect spec))
             (if (stringp (plan-call-resource effective))
                 (plan-cache-invalidate-path cache (plan-call-resource effective))
                 (plan-cache-bump-epoch cache))
-            (plan-cache-store cache effective spec value)))
+            (plan-cache-store cache effective spec value observed-stamp)))
       (values (plan-call-id effective) value nil))))
+
+(defun execute-scheduled-waves (compiled registry cache executors use-cache threads by-id ctx)
+  "Execute all waves of COMPILED into BY-ID and CTX; return list of (ID VALUE CACHED-P)."
+  (let ((triples '())
+        (plan-root (compiled-plan-root compiled))
+        (refs (compiled-plan-refs compiled)))
+    (dolist (wave (compiled-plan-waves compiled))
+      (checkpoint)
+      (let* ((items (plan-wave-items wave))
+             (multi (> (length items) 1))
+             ;; Avoid nested parallel-map oversubscription when outer wave is already parallel.
+             (inner-threads (if multi 1 threads))
+             (item-results
+               (if multi
+                   (parallel-map
+                    (lambda (item)
+                      (execute-wave-item item registry cache executors
+                                         use-cache inner-threads by-id plan-root ctx))
+                    items
+                    :threads threads)
+                   (mapcar (lambda (item)
+                             (execute-wave-item item registry cache executors
+                                                use-cache threads by-id plan-root ctx))
+                           items))))
+        (dolist (group item-results)
+          (dolist (triple group)
+            (destructuring-bind (id val cached-p) triple
+              (setf (gethash id by-id) val)
+              (push (list id val cached-p) triples)
+              ;; Publish any deduplicated alias IDs immediately as their producer settles.
+              (dolist (ref refs)
+                (when (string= (plan-ref-target-id ref) id)
+                  (setf (gethash (plan-ref-id ref) by-id) val))))))))
+    (nreverse triples)))
+
+(defun execute-subplan (node registry cache executors use-cache threads parent-by-id root parent-ctx)
+  "Compile and execute canonical recovery body NODE with isolated local results and staged patches."
+  (let* ((sub-compiled (compile-canonical-node node root registry nil '()))
+         (local-by-id (copy-result-table parent-by-id))
+         (local-ctx (make-plan-exec-ctx))
+         (triples (execute-scheduled-waves sub-compiled registry cache executors
+                                           use-cache threads local-by-id local-ctx)))
+    ;; Commit staged patches and results only after the subplan succeeds.
+    (merge-exec-ctx parent-ctx local-ctx)
+    (dolist (ref (compiled-plan-refs sub-compiled))
+      (let ((id (plan-ref-id ref))
+            (target (plan-ref-target-id ref)))
+        (push (list id (gethash target local-by-id) t) triples)))
+    triples))
 
 (defun execute-wave-item (item registry cache executors use-cache threads by-id root ctx)
   "Execute one wave ITEM; return list of (ID VALUE CACHED-P) triples."
@@ -326,46 +495,42 @@ Returns (values VALUE HANDLED-P)."
             (batch-fn (and executors (gethash batch-key executors))))
        (if batch-fn
            (let ((vals (funcall batch-fn (mapcar #'plan-call-args members))))
-             (mapcar (lambda (call val)
-                       (when (and use-cache cache)
-                         (plan-cache-store cache call (find-op-spec op registry) val))
-                       (list (plan-call-id call) val nil))
-                     members vals))
-           (parallel-map
-            (lambda (call)
-              (multiple-value-bind (id val cached-p)
-                  (execute-single-call call registry cache executors use-cache nil root ctx)
-                (list id val cached-p)))
-            members
-            :threads threads))))
+             (mapcar (lambda (call val) (list (plan-call-id call) val nil)) members vals))
+           (if (> threads 1)
+               (parallel-map
+                (lambda (call)
+                  (multiple-value-bind (id val cached-p)
+                      (execute-single-call call registry cache executors use-cache nil root ctx)
+                    (list id val cached-p)))
+                members
+                :threads threads)
+               (mapcar (lambda (call)
+                         (multiple-value-bind (id val cached-p)
+                             (execute-single-call call registry cache executors use-cache nil root ctx)
+                           (list id val cached-p)))
+                       members)))))
     (plan-retry
      (let ((max-n (plan-retry-max-attempts item))
            (body (plan-retry-body item)))
        (loop for attempt from 1 to max-n
-             do (handler-case
-                    (return (execute-wave-item body registry cache executors
-                                               use-cache threads by-id root ctx))
+             do (checkpoint)
+                (handler-case
+                    (return (execute-subplan body registry cache executors
+                                             use-cache threads by-id root ctx))
                   (error (e)
                     (when (= attempt max-n)
                       (error e)))))))
     (plan-fallback
+     (checkpoint)
      (handler-case
-         (execute-wave-item (plan-fallback-primary item) registry cache executors
-                            use-cache threads by-id root ctx)
+         (execute-subplan (plan-fallback-primary item) registry cache executors
+                          use-cache threads by-id root ctx)
        (error ()
-         (execute-wave-item (plan-fallback-backup item) registry cache executors
-                            use-cache threads by-id root ctx))))
-    (plan-par
-     (apply #'append
-            (parallel-map
-             (lambda (c)
-               (execute-wave-item c registry cache executors use-cache threads by-id root ctx))
-             (plan-par-children item)
-             :threads threads)))
-    (plan-seq
-     (loop for child in (plan-seq-children item)
-           append (execute-wave-item child registry cache executors
-                                     use-cache threads by-id root ctx)))))
+         (checkpoint)
+         (execute-subplan (plan-fallback-backup item) registry cache executors
+                          use-cache threads by-id root ctx))))
+    ((or plan-par plan-seq)
+     (execute-subplan item registry cache executors use-cache threads by-id root ctx))))
 
 (defun execute-plan (plan-or-sexp &key (root ".") (registry *default-op-registry*)
                                        (cache *kernel-plan-cache*) (use-cache t)
@@ -378,31 +543,16 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                                      :strict-par strict-par)))
          (ctx (make-plan-exec-ctx))
          (by-id (make-hash-table :test #'equal))
+         (triples (execute-scheduled-waves compiled registry cache executors
+                                           use-cache threads by-id ctx))
          (ordered-ids '())
          (executed 0)
          (cache-hits 0))
-    (dolist (wave (compiled-plan-waves compiled))
-      (checkpoint)
-      (let* ((items (plan-wave-items wave))
-             (plan-root (compiled-plan-root compiled))
-             (item-results
-               (if (> (length items) 1)
-                   (parallel-map
-                    (lambda (item)
-                      (execute-wave-item item registry cache executors use-cache threads by-id plan-root ctx))
-                    items
-                    :threads threads)
-                   (mapcar (lambda (item)
-                             (execute-wave-item item registry cache executors use-cache threads by-id plan-root ctx))
-                           items))))
-        (dolist (group item-results)
-          (dolist (triple group)
-            (destructuring-bind (id val cached-p) triple
-              (setf (gethash id by-id) val)
-              (push id ordered-ids)
-              (if cached-p
-                  (incf cache-hits)
-                  (incf executed)))))))
+    (dolist (triple triples)
+      (destructuring-bind (id _val cached-p) triple
+        (declare (ignore _val))
+        (push id ordered-ids)
+        (if cached-p (incf cache-hits) (incf executed))))
     (dolist (ref (compiled-plan-refs compiled))
       (let ((id (plan-ref-id ref))
             (target (plan-ref-target-id ref)))

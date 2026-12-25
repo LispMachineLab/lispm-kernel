@@ -825,6 +825,10 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
                       (items (getf (fifth eff) :items)))
                  (is (eq :editor-read-batch kind))
                  (is (= 2 (length items)))
+                 ;; Reconnect snapshot retains :items for pending batch effects.
+                 (let* ((snap (lispm-kernel:kernel-agent-snapshot kernel "s-batch"))
+                        (peff (first (getf snap :pending-effects))))
+                   (is (= 2 (length (getf peff :items)))))
                  (send kernel (message-string
                                `(agent-effect-reply
                                  "s-batch" ,(third eff) :ok

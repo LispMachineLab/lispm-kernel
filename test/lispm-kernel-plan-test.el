@@ -121,7 +121,22 @@
               (should (lispm-kernel-plan-test--wait rt (lambda () done)))
               (should (eq status 'success))
               (should (equal "hello-from-a" (lispm-plan-result-get payload "r")))
-              (should (= 1 (length (plist-get payload :staged-patches)))))))
+              (should (= 1 (length (plist-get payload :staged-patches)))))
+            ;; Dotted-pair overlay alist encodes cleanly across the Emacs wire.
+            (let ((ov (lispm-plan-pure
+                       (lispm-plan-handle
+                        :read-fs :overlay
+                        (lispm-plan-perform :read-file :id "ov1" :path "a.txt")
+                        '(("a.txt" . "overlay-from-emacs"))))))
+              (setq done nil status nil payload nil)
+              (lispm-kernel-plan-run
+               rt ov :root dir
+               :on-result (lambda (kind val)
+                            (unless (eq kind 'chunk)
+                              (setq status kind payload val done t))))
+              (should (lispm-kernel-plan-test--wait rt (lambda () done)))
+              (should (eq status 'success))
+              (should (equal "overlay-from-emacs" (lispm-plan-result-get payload "ov1"))))))
       (lispm-kernel-stop rt)
       (delete-directory dir t))))
 

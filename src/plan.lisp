@@ -173,13 +173,29 @@
   "Return true when EFFECT is an opaque global barrier."
   (eq effect :world))
 
+(defun path-prefix-p (dir path)
+  "Return true when PATH equals DIR or is a strict descendant of DIR."
+  (and (stringp dir) (stringp path)
+       (or (string= dir "/")
+           (string= dir path)
+           (let ((dlen (length dir)))
+             (and (> (length path) dlen)
+                  (string= dir path :end2 dlen)
+                  (char= (char path dlen) #\/))))))
+
 (defun resources-overlap-p (res-a res-b)
-  "Return true when resource keys RES-A and RES-B may alias."
-  (or (null res-a)
-      (null res-b)
-      (eq res-a :all)
-      (eq res-b :all)
-      (equal res-a res-b)))
+  "Return true when resource keys RES-A and RES-B may alias (including directory prefixes)."
+  (cond
+    ((or (null res-a) (null res-b) (eq res-a :all) (eq res-b :all)) t)
+    ((and (consp res-a) (eq (car res-a) :prefix)
+          (consp res-b) (eq (car res-b) :prefix))
+     (or (path-prefix-p (cadr res-a) (cadr res-b))
+         (path-prefix-p (cadr res-b) (cadr res-a))))
+    ((and (consp res-a) (eq (car res-a) :prefix))
+     (path-prefix-p (cadr res-a) res-b))
+    ((and (consp res-b) (eq (car res-b) :prefix))
+     (path-prefix-p (cadr res-b) res-a))
+    (t (equal res-a res-b))))
 
 (defun canonical-effect-row (effects)
   "Return a fresh sorted deduplicated Effect Row excluding `:pure'."
@@ -379,10 +395,18 @@
         (normalize-plan-path root raw)
         :all)))
 
+(defun dir-resource (args root)
+  "Extract directory prefix resource `(:prefix DIR)' from ARGS relative to ROOT."
+  (let ((raw (getf args :path)))
+    (if (stringp raw)
+        (list :prefix (normalize-plan-path root raw))
+        :all)))
+
 (defun buffer-resource (args root)
-  "Extract `:buffer' resource key from ARGS."
+  "Extract literal string `:buffer' resource key from ARGS, or `:all' if dynamic."
   (declare (ignore root))
-  (or (getf args :buffer) :all))
+  (let ((buf (getf args :buffer)))
+    (if (stringp buf) buf :all)))
 
 (defun constant-merge-key (key)
   "Return a merge-key closure always returning KEY."
@@ -429,7 +453,7 @@
                :host :kernel
                :effect :read-fs
                :algebra '(:idempotent :commutative :cacheable)
-               :resource-fn #'path-resource)
+               :resource-fn #'dir-resource)
               (make-op-spec
                :name :search-files
                :in-schema (list (make-arg-spec :path :string nil)
@@ -440,7 +464,7 @@
                :host :kernel
                :effect :read-fs
                :algebra '(:idempotent :commutative :cacheable)
-               :resource-fn #'path-resource)
+               :resource-fn #'dir-resource)
               (make-op-spec
                :name :read-buffer
                :in-schema (list (make-arg-spec :buffer :string t))
@@ -659,7 +683,30 @@
 
 (declaim (ftype (function (t) plan-node) parse-plan))
 
+(defun collect-explicit-ids (sexp table)
+  "Record all explicit `:id' strings present in surface SEXP into TABLE."
+  (when (consp sexp)
+    (let ((head (first sexp))
+          (tail (rest sexp)))
+      (cond
+        ((or (form-tag-p head "CALL") (form-tag-p head "PERFORM"))
+         (when (and (consp tail) (valid-plist-p (rest tail)))
+           (loop for (k v) on (rest tail) by #'cddr
+                 when (and (form-tag-p k "ID") (stringp v))
+                   do (setf (gethash v table) t))))
+        (t
+         (dolist (sub tail)
+           (collect-explicit-ids sub table)))))))
+
 (defun parse-plan (sexp)
   "Parse surface S-expression SEXP into a typed `plan-node' AST."
-  (let ((counter 0))
-    (parse-plan-node sexp (lambda () (format nil "n~D" (incf counter))))))
+  (let ((reserved (make-hash-table :test #'equal))
+        (counter 0))
+    (collect-explicit-ids sexp reserved)
+    (parse-plan-node
+     sexp
+     (lambda ()
+       (loop for cand = (format nil "n~D" (incf counter))
+             unless (gethash cand reserved)
+               do (setf (gethash cand reserved) t)
+                  (return cand))))))

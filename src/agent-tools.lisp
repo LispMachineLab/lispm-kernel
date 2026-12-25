@@ -598,7 +598,8 @@ editor and unknown tools route to `:editor' with `:ask'."
   "Byte credit limit on internal reactor chunks queued toward `P_agents'.")
 
 (defstruct (agent-effect (:constructor make-agent-effect
-                          (id call-id kind tool input-json deadline &optional batch-call-ids))
+                          (id call-id kind tool input-json deadline
+                              &optional batch-call-ids batch-items))
                          (:copier nil))
   "One outstanding Kernel -> Emacs `editor-effect-request' (single or batched)."
   (id 0 :type integer :read-only t)
@@ -607,7 +608,8 @@ editor and unknown tools route to `:editor' with `:ask'."
   (tool "" :type string :read-only t)
   (input-json "{}" :type string :read-only t)
   (deadline 0 :type integer :read-only t)
-  (batch-call-ids '() :type list :read-only t))
+  (batch-call-ids '() :type list :read-only t)
+  (batch-items '() :type list :read-only t))
 
 (defstruct (agent-call (:constructor make-agent-call
                         (id wire-id name input-json host approval))
@@ -878,9 +880,38 @@ editor and unknown tools route to `:editor' with `:ask'."
          (lispm-kernel/plan:op-batchable-p spec)
          (eq (lispm-kernel/plan:op-spec-effect spec) :read-editor))))
 
-(defun agent-call-algebra-proxy (call root)
+(defun agent-valid-plist-p (datum)
+  "Return true when DATUM is a proper even-length plist with symbol keys."
+  (and (listp datum)
+       (loop for tail on datum by #'cddr
+             always (and (consp (cdr tail))
+                         (symbolp (car tail))))))
+
+(defun agent-canonical-json-value (val)
+  "Convert parsed JSON datum VAL into a structural `equal'-comparable representation."
+  (cond
+    ((lispm-kernel/json:json-number-p val)
+     (list :json-number (lispm-kernel/json:json-number-text val)))
+    ((lispm-kernel/json:json-object-p val)
+     (cons :json-object
+           (loop for (k . v) in (sort (copy-list (lispm-kernel/json:json-object-pairs val))
+                                      #'string< :key #'car)
+                 collect (cons k (agent-canonical-json-value v)))))
+    ((and (vectorp val) (not (stringp val)))
+     (cons :json-array
+           (loop for item across val
+                 collect (agent-canonical-json-value item))))
+    (t val)))
+
+(defun agent-call-algebra-proxy (call root &optional unsaved-files)
   "Build (values PLAN-CALL OP-SPEC) for algebraic conflict and dedup analysis."
-  (let* ((spec (agent-tool-plan-spec (agent-call-name call)))
+  (let* ((name (agent-call-name call))
+         (spec (agent-tool-plan-spec name))
+         (eff-host (if (and (eq (agent-call-host call) :kernel)
+                            (agent-call-needs-editor-p
+                             root unsaved-files name (agent-call-input-json call)))
+                       :editor
+                       (agent-call-host call)))
          (obj (agent-parse-json-object (agent-call-input-json call)))
          (pairs (sort (copy-list (lispm-kernel/json:json-object-pairs obj))
                       #'string< :key #'car))
@@ -888,19 +919,24 @@ editor and unknown tools route to `:editor' with `:ask'."
                            collect (cons k (if (and (string= k "path") (stringp v))
                                                (agent-canonicalize-with-ancestor
                                                 (agent-resolve-path root v))
-                                               v))))
+                                               (agent-canonical-json-value v)))))
          (path-pair (assoc "path" norm-pairs :test #'string=))
          (buf-pair (assoc "buffer" norm-pairs :test #'string=))
-         (resource (cond ((and path-pair (stringp (cdr path-pair))) (cdr path-pair))
-                         ((and buf-pair (stringp (cdr buf-pair))) (cdr buf-pair))
+         (resource (cond ((and (string= name "search_files")
+                               path-pair (stringp (cdr path-pair)))
+                          (list :prefix (cdr path-pair)))
+                         ((and path-pair (stringp (cdr path-pair)))
+                          (cdr path-pair))
+                         ((and buf-pair (stringp (cdr buf-pair)))
+                          (cdr buf-pair))
                          (t :all)))
-         (ckey (list (agent-call-host call) (agent-call-name call) norm-pairs)))
+         (ckey (list eff-host name norm-pairs)))
     (values (lispm-kernel/plan:make-plan-call
              (agent-call-id call) (lispm-kernel/plan:op-spec-name spec) '()
              :canonical-key ckey :resource resource)
             spec)))
 
-(defun agent-plan-tool-waves (calls invalid root)
+(defun agent-plan-tool-waves (calls invalid root &optional unsaved-files)
   "Partition CALLS into conflict-free waves and attach idempotent dedup dependents.
 Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entries."
   (let ((waves '())
@@ -911,7 +947,7 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
             (if waves
                 (setf (first waves) (append (first waves) (list (list call nil nil inv-p))))
                 (setf waves (list (list (list call nil nil inv-p)))))
-            (multiple-value-bind (proxy spec) (agent-call-algebra-proxy call root)
+            (multiple-value-bind (proxy spec) (agent-call-algebra-proxy call root unsaved-files)
               (let* ((ckey (lispm-kernel/plan:plan-call-canonical-key proxy))
                      (idemp-p (lispm-kernel/plan:op-idempotent-p spec))
                      (prior (and idemp-p (gethash ckey seen))))

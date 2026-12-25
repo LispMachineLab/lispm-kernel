@@ -169,7 +169,7 @@
         (is (eq t (getf res :ok)))
         (is (null (getf res :effect-row)))
         (is (string= "in-memory-overlay" (plan-test-result-by-id res "r1")))
-        (is (eq t (getf (plan-test-result-by-id res "w1") :staged)))
+        (is (eq t (plan-test-result-by-id res "w1")))
         (is (= 1 (length (getf res :staged-patches))))
         ;; Disk file was NOT mutated!
         (is (string= "on-disk-text"
@@ -347,3 +347,92 @@
             (is (= 0 (getf st2 :executed)))
             (is (= 4 (getf st2 :cache-hits)))
             (is (string= "dag-line-1" (plan-test-result-by-id res2 "r")))))))))
+
+(deftest plan-codex-review-regressions ()
+  (with-directory (dir)
+    (let ((target (path dir "blanks.txt"))
+          (empty-dir (path dir "empty-sub"))
+          (late-file (path dir "created-later.txt")))
+      (make-directory empty-dir)
+      (with-open-file (s target :direction :output :if-exists :supersede)
+        (write-string (format nil "line1~%~%line3~%line4") s))
+      ;; P1 #1: :overlay miss fails closed and does not read real disk.
+      (signals lispm-kernel/plan:plan-effect-error
+        (lispm-kernel/plan:execute-plan
+         '(:pure (:handle (:read-fs :overlay nil)
+                  (:perform :read-file :id "r" :path "blanks.txt")))
+         :root dir))
+      ;; P1 #2: Consumer referencing deduplicated alias ID resolves cleanly.
+      (let ((res (lispm-kernel/plan:execute-plan
+                  '(:par
+                    (:call :echo :id "a" :value "blanks.txt")
+                    (:call :echo :id "b" :value "blanks.txt")
+                    (:perform :read-file :id "r" :path (:ref "b") :offset 3 :limit 1))
+                  :root dir)))
+        ;; P1 #8: Blank line 2 preserved so :offset 3 is "line3".
+        (is (string= "line3" (plan-test-result-by-id res "r"))))
+      ;; P1 #3: Nested (par (seq A B) C) preserves seq barrier (2 waves).
+      (let* ((compiled (lispm-kernel/plan:compile-plan
+                        '(:par
+                          (:seq (:call :echo :id "a" :value 1)
+                                (:call :echo :id "b" :value 2))
+                          (:call :echo :id "c" :value 3))))
+             (stats (lispm-kernel/plan:compiled-plan-stats compiled)))
+        (is (= 2 (getf stats :waves))))
+      ;; P1 #4 & #5: retry wrapping seq with internal ref + outer consumer.
+      (let ((res (lispm-kernel/plan:execute-plan
+                  '(:par
+                    (:retry (:max 2)
+                     (:seq
+                      (:call :echo :id "p" :value "blanks.txt")
+                      (:perform :read-file :id "r" :path (:ref "p") :offset 1 :limit 1)))
+                    (:call :echo :id "out" :value (:ref "r")))
+                  :root dir)))
+        (is (string= "line1" (plan-test-result-by-id res "out"))))
+      ;; P1 #6: Failed fallback primary discards its staged patches!
+      (let ((res (lispm-kernel/plan:execute-plan
+                  '(:handle (:write-fs :stage-patch)
+                    (:fallback
+                     (:seq
+                      (:perform :write-file :id "w-bad" :path "blanks.txt" :content "abandoned")
+                      (:perform :read-file :id "boom" :path "no-such-file.txt"))
+                     (:call :echo :id "ok" :value "recovered")))
+                  :root dir)))
+        (is (string= "recovered" (plan-test-result-by-id res "ok")))
+        (is (null (getf res :staged-patches))))
+      ;; P1 #7: Directory search conflicts with descendant file write.
+      (signals lispm-kernel/plan:plan-effect-error
+        (lispm-kernel/plan:compile-plan
+         '(:par
+           (:perform :search-files :id "s" :path "src" :pattern "foo")
+           (:perform :edit-file :id "e" :path "src/a.lisp" :old "x" :new "y"))
+         :root dir :strict-par t))
+      ;; P2: Backward reference in seq rejected statically.
+      (signals lispm-kernel/plan:plan-type-error
+        (lispm-kernel/plan:compile-plan
+         '(:seq
+           (:call :echo :id "first" :value (:ref "second"))
+           (:call :echo :id "second" :value 42))))
+      ;; P2: Empty directory returns nil without error.
+      (let ((res (lispm-kernel/plan:execute-plan
+                  '(:perform :list-dir :id "d" :path "empty-sub")
+                  :root dir)))
+        (is (null (plan-test-result-by-id res "d"))))
+      ;; P2: Negative stat-file is not cached across file creation.
+      (let ((cache (lispm-kernel/plan:make-plan-cache)))
+        (let ((r1 (lispm-kernel/plan:execute-plan
+                   '(:perform :stat-file :id "st" :path "created-later.txt")
+                   :root dir :cache cache)))
+          (is (null (getf (plan-test-result-by-id r1 "st") :exists))))
+        (write-file late-file "now-exists")
+        (let ((r2 (lispm-kernel/plan:execute-plan
+                   '(:perform :stat-file :id "st" :path "created-later.txt")
+                   :root dir :cache cache)))
+          (is (eq t (getf (plan-test-result-by-id r2 "st") :exists)))))
+      ;; P3: Explicit :id "n1" does not collide with anonymous call.
+      (let ((res (lispm-kernel/plan:execute-plan
+                  '(:par
+                    (:call :echo :id "n1" :value 10)
+                    (:call :echo :value 20))
+                  :root dir)))
+        (is (eql 10 (plan-test-result-by-id res "n1")))))))

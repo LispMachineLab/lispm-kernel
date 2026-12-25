@@ -302,7 +302,8 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                  "editor_read_batch"
                                  "{}"
                                  (agent-deadline-sec timeout)
-                                 call-ids)))
+                                 call-ids
+                                 items)))
     (incf (agent-manager-next-effect-id mgr))
     (dolist (c calls)
       (setf (agent-call-status c) :awaiting-effect
@@ -563,7 +564,8 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
     (setf calls (nreverse calls)
           (agent-turn-calls turn) calls
           (agent-turn-pending-waves turn)
-          (agent-plan-tool-waves calls invalid (agent-actor-root actor)))
+          (agent-plan-tool-waves calls invalid (agent-actor-root actor)
+                                 (agent-turn-unsaved-files turn)))
     (agent-launch-next-wave mgr actor)))
 
 ;;;; Snapshot, resync, cancellation & command handlers
@@ -579,11 +581,14 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
     (when turn
       (maphash (lambda (_id eff)
                  (declare (ignore _id))
-                 (push (list :effect-id (agent-effect-id eff)
-                             :call-id (agent-effect-call-id eff)
-                             :kind (agent-effect-kind eff)
-                             :tool (agent-effect-tool eff)
-                             :input-json (agent-effect-input-json eff))
+                 (push (append
+                        (list :effect-id (agent-effect-id eff)
+                              :call-id (agent-effect-call-id eff)
+                              :kind (agent-effect-kind eff)
+                              :tool (agent-effect-tool eff)
+                              :input-json (agent-effect-input-json eff))
+                        (when (agent-effect-batch-items eff)
+                          (list :items (agent-effect-batch-items eff))))
                        pending-effects))
                (agent-turn-effects-by-id turn))
       (dolist (call (agent-turn-calls turn))
@@ -693,6 +698,19 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
         ((null result) "")
         (t (princ-to-string result))))
 
+(defun agent-find-batch-reply-item (items cid wire-id unique-wire-p)
+  "Find validated reply plist in ITEMS for call CID (preferring exact `:key')."
+  (or (find-if (lambda (e)
+                 (and (agent-valid-plist-p e)
+                      (equal (getf e :key) cid)))
+               items)
+      (when unique-wire-p
+        (find-if (lambda (e)
+                   (and (agent-valid-plist-p e)
+                        (not (agent-plist-member-p e :key))
+                        (equal (getf e :call-id) wire-id)))
+                 items))))
+
 (defun agent-handle-effect-reply-cmd (mgr actor effect-id status result)
   "Apply `:agent-effect-reply' for ACTOR/EFFECT-ID (single or batched)."
   (let ((turn (agent-actor-turn actor)))
@@ -702,19 +720,21 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
           (remhash effect-id (agent-turn-effects-by-id turn))
           (let ((batch-ids (agent-effect-batch-call-ids eff)))
             (if batch-ids
-                (let ((items (and (eq status :ok) (listp result) result)))
+                (let* ((items (and (eq status :ok) (listp result) result))
+                       (batch-calls (loop for cid in batch-ids
+                                          for c = (gethash cid (agent-turn-calls-by-id turn))
+                                          when c collect c)))
                   (setf (agent-turn-dispatching turn) t)
                   (unwind-protect
                        (dolist (cid batch-ids)
                          (let ((call (gethash cid (agent-turn-calls-by-id turn))))
                            (when (and call (eq (agent-call-status call) :awaiting-effect))
-                             (let ((item (and items
-                                              (find-if (lambda (e)
-                                                         (and (listp e)
-                                                              (or (equal (getf e :key) cid)
-                                                                  (equal (getf e :call-id)
-                                                                         (agent-call-wire-id call)))))
-                                                       items))))
+                             (let* ((wid (agent-call-wire-id call))
+                                    (unique-wire-p
+                                      (= 1 (count wid batch-calls
+                                                  :key #'agent-call-wire-id :test #'equal)))
+                                    (item (and items
+                                               (agent-find-batch-reply-item items cid wid unique-wire-p))))
                                (if item
                                    (agent-settle-call
                                     mgr actor call
@@ -723,7 +743,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                    (agent-settle-call
                                     mgr actor call
                                     (if (eq status :ok)
-                                        "Missing item in :editor-read-batch reply."
+                                        "Malformed or missing item in :editor-read-batch reply."
                                         (agent-coerce-effect-text result))
                                     t))))))
                     (when (eq (agent-actor-turn actor) turn)

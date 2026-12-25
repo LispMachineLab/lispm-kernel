@@ -18,9 +18,9 @@
 
 ;;; Pure compiler passes for `lispm-kernel/plan':
 ;;;   1. Effect-row inference & isolation checks (`pure', `allow', `handle', `call' vs `perform')
-;;;   2. Static schema, cross-node assignability, cycle detection, and idempotent `retry' check
+;;;   2. Static schema, cross-node assignability, ref availability, cycle detection, idempotent `retry'
 ;;;   3. Canonicalization (handler propagation, associativity flattening, sorted args)
-;;;   4. Conflict/dependency wave scheduling, CSE deduplication, and semigroup batch fusion
+;;;   4. Barrier-preserving DAG wave scheduling, CSE alias rewriting, and semigroup batch fusion
 
 (in-package #:lispm-kernel/plan)
 
@@ -52,15 +52,12 @@
              (mapcar (lambda (c) (infer-effect-row c :registry registry))
                      (plan-seq-children node))
              :initial-value '()))
-    (plan-pure
-     (infer-effect-row (plan-pure-body node) :registry registry))
-    (plan-allow
-     (infer-effect-row (plan-allow-body node) :registry registry))
+    (plan-pure (infer-effect-row (plan-pure-body node) :registry registry))
+    (plan-allow (infer-effect-row (plan-allow-body node) :registry registry))
     (plan-handle
      (effect-row-remove (infer-effect-row (plan-handle-body node) :registry registry)
                         (plan-handle-effect node)))
-    (plan-retry
-     (infer-effect-row (plan-retry-body node) :registry registry))
+    (plan-retry (infer-effect-row (plan-retry-body node) :registry registry))
     (plan-fallback
      (effect-row-union (infer-effect-row (plan-fallback-primary node) :registry registry)
                        (infer-effect-row (plan-fallback-backup node) :registry registry)))
@@ -88,8 +85,8 @@
     (plan-batch (every (lambda (m) (all-calls-idempotent-p m registry)) (plan-batch-members node)))
     (plan-ref t)))
 
-(defun check-effect-isolation (node registry)
-  "Enforce `call' vs `perform', `pure', `allow', `retry', and `fallback' laws."
+(defun check-effect-isolation (node registry &optional handled-effects)
+  "Enforce `call' vs `perform', `pure', `allow', `handle', `retry', and `fallback' laws."
   (etypecase node
     (plan-call
      (let ((spec (find-op-spec (plan-call-op node) registry)))
@@ -105,19 +102,17 @@
                    :left node
                    :reason (format nil "Pure operator ~S must use `call', not `perform'"
                                    (plan-call-op node))))))))
-    (plan-par
-     (dolist (c (plan-par-children node)) (check-effect-isolation c registry)))
-    (plan-seq
-     (dolist (c (plan-seq-children node)) (check-effect-isolation c registry)))
+    (plan-par (dolist (c (plan-par-children node)) (check-effect-isolation c registry handled-effects)))
+    (plan-seq (dolist (c (plan-seq-children node)) (check-effect-isolation c registry handled-effects)))
     (plan-pure
-     (check-effect-isolation (plan-pure-body node) registry)
+     (check-effect-isolation (plan-pure-body node) registry handled-effects)
      (let ((row (infer-effect-row (plan-pure-body node) :registry registry)))
        (unless (effect-row-empty-p row)
          (error 'plan-effect-error
                 :left node
                 :reason (format nil "PURE boundary violated by unhandled effects ~S" row)))))
     (plan-allow
-     (check-effect-isolation (plan-allow-body node) registry)
+     (check-effect-isolation (plan-allow-body node) registry handled-effects)
      (let ((row (infer-effect-row (plan-allow-body node) :registry registry))
            (allowed (plan-allow-effects node)))
        (unless (effect-row-subset-p row allowed)
@@ -125,27 +120,37 @@
                 :left node
                 :reason (format nil "ALLOW ~S violated by effects ~S" allowed row)))))
     (plan-handle
-     (check-effect-isolation (plan-handle-body node) registry))
+     (let ((eff (plan-handle-effect node))
+           (strat (plan-handle-strategy node)))
+       (when (and (eq strat :stage-patch) (not (eq eff :write-fs)))
+         (error 'plan-effect-error
+                :left node
+                :reason (format nil ":stage-patch handler only supports :write-fs, not ~S" eff)))
+       (when (and (eq strat :overlay) (not (eq eff :read-fs)))
+         (error 'plan-effect-error
+                :left node
+                :reason (format nil ":overlay handler only supports :read-fs, not ~S" eff)))
+       (check-effect-isolation (plan-handle-body node) registry (cons eff handled-effects))))
     (plan-retry
-     (check-effect-isolation (plan-retry-body node) registry)
+     (check-effect-isolation (plan-retry-body node) registry handled-effects)
      (unless (all-calls-idempotent-p (plan-retry-body node) registry)
        (error 'plan-effect-error
               :left node
               :reason "RETRY requires all contained operations to be :idempotent")))
     (plan-fallback
-     (check-effect-isolation (plan-fallback-primary node) registry)
-     (check-effect-isolation (plan-fallback-backup node) registry)
-     (let ((primary-row (infer-effect-row (plan-fallback-primary node) :registry registry)))
+     (check-effect-isolation (plan-fallback-primary node) registry handled-effects)
+     (check-effect-isolation (plan-fallback-backup node) registry handled-effects)
+     (let* ((raw-row (infer-effect-row (plan-fallback-primary node) :registry registry))
+            (primary-row (remove-if (lambda (e) (member e handled-effects :test #'eq)) raw-row)))
        (when (some #'effect-write-p primary-row)
          (error 'plan-effect-error
                 :left node
                 :reason (format nil "FALLBACK primary has unhandled write effects ~S (wrap in `handle' first)"
                                 primary-row)))))
-    (plan-batch
-     (dolist (m (plan-batch-members node)) (check-effect-isolation m registry)))
+    (plan-batch (dolist (m (plan-batch-members node)) (check-effect-isolation m registry handled-effects)))
     (plan-ref nil)))
 
-;;;; Static type & dataflow checking
+;;;; Static type, dataflow, and availability checking
 
 (defun value-matches-type-p (value type-tag)
   "Return true when VALUE satisfies static schema TYPE-TAG."
@@ -165,32 +170,49 @@
       (eq source-type :any)
       (and (eq source-type :pos-int) (eq target-type :integer))))
 
+(defun item-leaf-calls (node)
+  "Return all leaf `plan-call' structs nested inside NODE."
+  (etypecase node
+    (plan-call (list node))
+    (plan-par (mapcan #'item-leaf-calls (plan-par-children node)))
+    (plan-seq (mapcan #'item-leaf-calls (plan-seq-children node)))
+    (plan-pure (item-leaf-calls (plan-pure-body node)))
+    (plan-allow (item-leaf-calls (plan-allow-body node)))
+    (plan-handle (item-leaf-calls (plan-handle-body node)))
+    (plan-retry (item-leaf-calls (plan-retry-body node)))
+    (plan-fallback (append (item-leaf-calls (plan-fallback-primary node))
+                           (item-leaf-calls (plan-fallback-backup node))))
+    (plan-batch (copy-list (plan-batch-members node)))
+    (plan-ref '())))
+
+(defun item-produced-ids (node)
+  "Return all call IDs produced by NODE."
+  (mapcar #'plan-call-id (item-leaf-calls node)))
+
+(defun item-external-dep-ids (node)
+  "Return unique dataflow target IDs referenced by NODE that are produced outside NODE."
+  (let ((local (item-produced-ids node))
+        (deps '()))
+    (dolist (c (item-leaf-calls node))
+      (dolist (d (plan-call-dep-ids c))
+        (unless (member d local :test #'string=)
+          (pushnew d deps :test #'string=))))
+    (nreverse deps)))
+
 (defun collect-call-specs (node registry table)
   "Populate TABLE mapping call ID -> (CALL . SPEC), rejecting unknown ops and duplicate IDs."
-  (etypecase node
-    (plan-call
-     (let ((spec (find-op-spec (plan-call-op node) registry))
-           (id (plan-call-id node)))
-       (unless spec
-         (error 'plan-type-error
-                :op (plan-call-op node)
-                :reason (format nil "Unknown operator ~S" (plan-call-op node))))
-       (when (gethash id table)
-         (error 'plan-type-error
-                :op (plan-call-op node)
-                :reason (format nil "Duplicate call id ~S" id)))
-       (setf (gethash id table) (cons node spec))))
-    (plan-par (dolist (c (plan-par-children node)) (collect-call-specs c registry table)))
-    (plan-seq (dolist (c (plan-seq-children node)) (collect-call-specs c registry table)))
-    (plan-pure (collect-call-specs (plan-pure-body node) registry table))
-    (plan-allow (collect-call-specs (plan-allow-body node) registry table))
-    (plan-handle (collect-call-specs (plan-handle-body node) registry table))
-    (plan-retry (collect-call-specs (plan-retry-body node) registry table))
-    (plan-fallback
-     (collect-call-specs (plan-fallback-primary node) registry table)
-     (collect-call-specs (plan-fallback-backup node) registry table))
-    (plan-batch (dolist (m (plan-batch-members node)) (collect-call-specs m registry table)))
-    (plan-ref nil)))
+  (dolist (call (item-leaf-calls node))
+    (let ((spec (find-op-spec (plan-call-op call) registry))
+          (id (plan-call-id call)))
+      (unless spec
+        (error 'plan-type-error
+               :op (plan-call-op call)
+               :reason (format nil "Unknown operator ~S" (plan-call-op call))))
+      (when (gethash id table)
+        (error 'plan-type-error
+               :op (plan-call-op call)
+               :reason (format nil "Duplicate call id ~S" id)))
+      (setf (gethash id table) (cons call spec)))))
 
 (defun check-dataflow-cycles (table)
   "Verify the dataflow reference graph in TABLE is acyclic."
@@ -212,6 +234,44 @@
                  (declare (ignore _entry))
                  (visit id))
                table))))
+
+(defun check-ref-availability (node &optional forbidden-ids)
+  "Reject impossible references: backward refs in `seq' and external refs to `fallback' branches."
+  (etypecase node
+    (plan-call
+     (dolist (dep (plan-call-dep-ids node))
+       (when (member dep forbidden-ids :test #'string=)
+         (error 'plan-type-error
+                :op (plan-call-op node)
+                :reason (format nil "Reference ~S is not guaranteed available at ~S"
+                                dep (plan-call-id node))))))
+    (plan-seq
+     (let ((children (plan-seq-children node)))
+       (loop for tail on children
+             for child = (first tail)
+             for later-ids = (mapcan #'item-produced-ids (rest tail))
+             do (check-ref-availability child (append later-ids forbidden-ids)))))
+    (plan-par
+     (let* ((children (plan-par-children node))
+            (branch-only (mapcan (lambda (c)
+                                   (when (plan-fallback-p c) (item-produced-ids c)))
+                                 children)))
+       (dolist (c children)
+         (check-ref-availability
+          c (if (plan-fallback-p c)
+                forbidden-ids
+                (append branch-only forbidden-ids))))))
+    (plan-pure (check-ref-availability (plan-pure-body node) forbidden-ids))
+    (plan-allow (check-ref-availability (plan-allow-body node) forbidden-ids))
+    (plan-handle (check-ref-availability (plan-handle-body node) forbidden-ids))
+    (plan-retry (check-ref-availability (plan-retry-body node) forbidden-ids))
+    (plan-fallback
+     (let ((p-ids (item-produced-ids (plan-fallback-primary node)))
+           (b-ids (item-produced-ids (plan-fallback-backup node))))
+       (check-ref-availability (plan-fallback-primary node) (append b-ids forbidden-ids))
+       (check-ref-availability (plan-fallback-backup node) (append p-ids forbidden-ids))))
+    (plan-batch (dolist (m (plan-batch-members node)) (check-ref-availability m forbidden-ids)))
+    (plan-ref nil)))
 
 (defun check-call-schema (call spec &optional env)
   "Validate CALL's keyword arguments and dataflow refs against SPEC's input schema."
@@ -261,11 +321,12 @@
 (declaim (ftype (function (plan-node &key (:registry hash-table)) plan-node) type-check-plan))
 
 (defun type-check-plan (node &key (registry *default-op-registry*))
-  "Verify every call, effect isolation boundary, dataflow ref, and DAG acyclicity in NODE."
+  "Verify every call, effect isolation boundary, dataflow availability, and DAG acyclicity."
   (let ((env (make-hash-table :test #'equal)))
     (collect-call-specs node registry env)
     (check-effect-isolation node registry)
     (check-dataflow-cycles env)
+    (check-ref-availability node)
     (maphash (lambda (_id entry)
                (declare (ignore _id))
                (check-call-schema (car entry) (cdr entry) env))
@@ -274,10 +335,10 @@
 
 ;;;; Canonicalization (handler propagation, associativity, sorted args)
 
-(defun canonicalize-call-args (args root)
-  "Return a deterministically sorted plist for ARGS with normalized `:path' when present."
+(defun canonicalize-call-args (args root &key (normalize-paths t))
+  "Return a deterministically sorted plist for ARGS, normalizing `:path' when NORMALIZE-PATHS."
   (let ((pairs (loop for (k v) on args by #'cddr
-                     collect (cons k (if (and (eq k :path) (stringp v))
+                     collect (cons k (if (and normalize-paths (eq k :path) (stringp v))
                                          (normalize-plan-path root v)
                                          v)))))
     (loop for (k . v) in (sort (copy-list pairs) #'string< :key (lambda (p) (symbol-name (car p))))
@@ -331,10 +392,8 @@
                             (plan-seq-children node)))
             (flat (flatten-seq-children mapped)))
        (if (= (length flat) 1) (first flat) (make-plan-seq flat))))
-    (plan-pure
-     (canonicalize-with-handlers (plan-pure-body node) root registry handlers))
-    (plan-allow
-     (canonicalize-with-handlers (plan-allow-body node) root registry handlers))
+    (plan-pure (canonicalize-with-handlers (plan-pure-body node) root registry handlers))
+    (plan-allow (canonicalize-with-handlers (plan-allow-body node) root registry handlers))
     (plan-handle
      (let ((frame (list (plan-handle-effect node)
                         (plan-handle-strategy node)
@@ -356,7 +415,7 @@
   "Normalize NODE by propagating handlers, flattening combinators, and computing keys."
   (canonicalize-with-handlers node root registry '()))
 
-;;;; Wave scheduling, CSE deduplication, and semigroup batch fusion
+;;;; Barrier-preserving wave scheduling, CSE alias rewriting, and batch fusion
 
 (defun invalidate-seen-for-call (seen call spec)
   "Remove entries from SEEN table invalidated by mutating CALL."
@@ -380,96 +439,153 @@
                           (remhash k seen))))
                     seen)))))))
 
-(defun call-conflicts-with-wave-p (call spec wave-calls registry)
-  "Return true when CALL conflicts with any call already placed in WAVE-CALLS."
-  (some (lambda (other)
-          (and (plan-call-p other)
-               (calls-conflict-p call spec other (find-op-spec (plan-call-op other) registry))))
-        wave-calls))
+(defun items-conflict-p (item-a item-b registry)
+  "Return true when any leaf call in ITEM-A conflicts with any leaf call in ITEM-B."
+  (let ((calls-a (item-leaf-calls item-a))
+        (calls-b (item-leaf-calls item-b)))
+    (some (lambda (ca)
+            (let ((sa (find-op-spec (plan-call-op ca) registry)))
+              (some (lambda (cb)
+                      (calls-conflict-p ca sa cb (find-op-spec (plan-call-op cb) registry)))
+                    calls-b)))
+          calls-a)))
 
-(defun topo-sort-calls (calls)
-  "Topologically sort CALLS so every dataflow producer precedes its consumers."
-  (let ((by-id (make-hash-table :test #'equal))
-        (visited (make-hash-table :test #'equal))
+(defun item-conflicts-with-wave-p (item wave-items registry)
+  "Return true when ITEM conflicts with any item already placed in WAVE-ITEMS."
+  (some (lambda (other) (items-conflict-p item other registry)) wave-items))
+
+(defun collect-seq-items-and-edges (node edges-table)
+  "Flatten NODE into top-level executable items while recording `seq' barrier EDGES-TABLE.
+EDGES-TABLE maps each item object to the list of item objects that must precede it."
+  (etypecase node
+    ((or plan-call plan-retry plan-fallback) (list node))
+    (plan-batch (copy-list (plan-batch-members node)))
+    (plan-ref '())
+    (plan-par
+     (mapcan (lambda (c) (collect-seq-items-and-edges c edges-table))
+             (plan-par-children node)))
+    (plan-seq
+     (let ((prev-group '())
+           (all '()))
+       (dolist (child (plan-seq-children node))
+         (let ((cur-group (collect-seq-items-and-edges child edges-table)))
+           (when prev-group
+             (dolist (cur cur-group)
+               (setf (gethash cur edges-table)
+                     (union (gethash cur edges-table) prev-group :test #'eq))))
+           (setf prev-group cur-group
+                 all (append all cur-group))))
+       all))))
+
+(defun topo-sort-items (items seq-edges)
+  "Topologically sort ITEMS by both dataflow references and `seq' barrier edges."
+  (let ((id->item (make-hash-table :test #'equal))
+        (visited (make-hash-table :test #'eq))
         (ordered '()))
-    (dolist (c calls)
-      (when (plan-call-p c)
-        (setf (gethash (plan-call-id c) by-id) c)))
-    (labels ((emit (c)
-               (if (not (plan-call-p c))
-                   (push c ordered)
-                   (let ((id (plan-call-id c)))
-                     (unless (gethash id visited)
-                       (setf (gethash id visited) t)
-                       (dolist (dep-id (plan-call-dep-ids c))
-                         (let ((dep (gethash dep-id by-id)))
-                           (when dep (emit dep))))
-                       (push c ordered))))))
-      (dolist (c calls) (emit c)))
+    (dolist (it items)
+      (dolist (id (item-produced-ids it))
+        (setf (gethash id id->item) it)))
+    (labels ((emit (it)
+               (unless (gethash it visited)
+                 (setf (gethash it visited) t)
+                 (dolist (pred (gethash it seq-edges))
+                   (emit pred))
+                 (dolist (dep-id (item-external-dep-ids it))
+                   (let ((pred (gethash dep-id id->item)))
+                     (when (and pred (not (eq pred it)))
+                       (emit pred))))
+                 (push it ordered))))
+      (dolist (it items) (emit it)))
     (nreverse ordered)))
 
-(defun schedule-par-calls (calls registry strict-par)
-  "Partition parallel CALLS into ordered conflict-free and dependency-respecting waves."
-  (let ((sorted (topo-sort-calls calls))
+(defun schedule-items (items seq-edges registry strict-par)
+  "Partition ITEMS into ordered waves honoring `seq' barriers, dataflow deps, and conflicts."
+  (let ((sorted (topo-sort-items items seq-edges))
         (waves '())
+        (wave-of-item (make-hash-table :test #'eq))
         (wave-of-id (make-hash-table :test #'equal)))
-    (dolist (call sorted)
-      (if (not (plan-call-p call))
-          (setf waves (append waves (list (list call))))
-          (let* ((spec (find-op-spec (plan-call-op call) registry))
-                 (deps (plan-call-dep-ids call))
-                 (min-wave (loop for dep in deps
-                                 for dw = (gethash dep wave-of-id)
-                                 maximize (if dw (1+ dw) 0)))
-                 (placed nil))
-            (when strict-par
-              (dolist (w waves)
-                (dolist (other w)
-                  (when (and (plan-call-p other)
-                             (not (member (plan-call-id other) deps :test #'string=))
-                             (calls-conflict-p call spec other (find-op-spec (plan-call-op other) registry)))
-                    (error 'plan-effect-error
-                           :left call :right other
-                           :reason (format nil "Conflicting operations ~S and ~S inside strict par"
-                                           (plan-call-op other) (plan-call-op call)))))))
-            (loop for tail on waves
-                  for idx from 0
-                  for wave-calls = (first tail)
-                  for later-conflict = (some (lambda (later-w)
-                                               (call-conflicts-with-wave-p call spec later-w registry))
-                                             (rest tail))
-                  when (and (>= idx min-wave)
-                            (not later-conflict)
-                            (not (call-conflicts-with-wave-p call spec wave-calls registry)))
-                    do (setf (first tail) (append wave-calls (list call))
-                             (gethash (plan-call-id call) wave-of-id) idx
-                             placed t)
-                       (return))
-            (unless placed
-              (let ((new-idx (length waves)))
-                (setf waves (append waves (list (list call)))
-                      (gethash (plan-call-id call) wave-of-id) new-idx))))))
+    (dolist (item sorted)
+      (let* ((deps (item-external-dep-ids item))
+             (seq-preds (gethash item seq-edges))
+             (min-from-data (loop for d in deps
+                                  for dw = (gethash d wave-of-id)
+                                  maximize (if dw (1+ dw) 0)))
+             (min-from-seq (loop for p in seq-preds
+                                 for pw = (gethash p wave-of-item)
+                                 maximize (if pw (1+ pw) 0)))
+             (min-wave (max min-from-data min-from-seq))
+             (placed nil))
+        (when strict-par
+          (dolist (w waves)
+            (dolist (other w)
+              (when (and (not (member other seq-preds :test #'eq))
+                         (not (intersection (item-produced-ids other) deps :test #'string=))
+                         (items-conflict-p item other registry))
+                (error 'plan-effect-error
+                       :left item :right other
+                       :reason "Conflicting operations inside strict par")))))
+        (loop for tail on waves
+              for idx from 0
+              for wave-items = (first tail)
+              for later-conflict = (some (lambda (lw)
+                                           (item-conflicts-with-wave-p item lw registry))
+                                         (rest tail))
+              when (and (>= idx min-wave)
+                        (not later-conflict)
+                        (not (item-conflicts-with-wave-p item wave-items registry)))
+                do (setf (first tail) (append wave-items (list item))
+                         (gethash item wave-of-item) idx
+                         placed t)
+                   (dolist (id (item-produced-ids item))
+                     (setf (gethash id wave-of-id) idx))
+                   (return))
+        (unless placed
+          (let ((new-idx (length waves)))
+            (setf waves (append waves (list (list item)))
+                  (gethash item wave-of-item) new-idx)
+            (dolist (id (item-produced-ids item))
+              (setf (gethash id wave-of-id) new-idx))))))
     waves))
 
-(defun linearize-to-raw-waves (node registry strict-par)
-  "Lower canonical NODE into a list of conflict-free executable item lists."
-  (etypecase node
-    (plan-call (list (list node)))
-    (plan-retry (list (list node)))
-    (plan-fallback (list (list node)))
-    (plan-seq
-     (mapcan (lambda (child) (linearize-to-raw-waves child registry strict-par))
-             (plan-seq-children node)))
-    (plan-par
-     (let ((children (plan-par-children node)))
-       (if (every #'plan-call-p children)
-           (schedule-par-calls children registry strict-par)
-           (let ((all-items (mapcan (lambda (c)
-                                      (apply #'append (linearize-to-raw-waves c registry strict-par)))
-                                    children)))
-             (schedule-par-calls all-items registry strict-par)))))
-    (plan-batch (list (copy-list (plan-batch-members node))))
-    (plan-ref '())))
+(defun rewrite-item-aliases (item alias-map)
+  "Rewrite any `plan-arg-ref' inside ITEM whose target was deduplicated via ALIAS-MAP."
+  (if (zerop (hash-table-count alias-map))
+      item
+      (etypecase item
+        (plan-call
+         (let* ((args (plan-call-args item))
+                (changed nil)
+                (new-args
+                  (loop for (k v) on args by #'cddr
+                        append (if (plan-arg-ref-p v)
+                                   (let ((mapped (gethash (plan-arg-ref-target-id v) alias-map)))
+                                     (if mapped
+                                         (progn
+                                           (setf changed t)
+                                           (list k (make-plan-arg-ref mapped (plan-arg-ref-field v))))
+                                         (list k v)))
+                                   (list k v)))))
+           (if (not changed)
+               item
+               (let ((handlers (plan-call-handlers item)))
+                 (make-plan-call (plan-call-id item) (plan-call-op item) new-args
+                                 :canonical-key (list* (plan-call-op item) (canonical-key-args new-args)
+                                                       (when handlers (list :handlers handlers)))
+                                 :resource (plan-call-resource item)
+                                 :effectful (plan-call-effectful item)
+                                 :handlers handlers)))))
+        (plan-retry
+         (make-plan-retry (plan-retry-max-attempts item)
+                          (rewrite-item-aliases (plan-retry-body item) alias-map)))
+        (plan-fallback
+         (make-plan-fallback (rewrite-item-aliases (plan-fallback-primary item) alias-map)
+                             (rewrite-item-aliases (plan-fallback-backup item) alias-map)))
+        (plan-par (make-plan-par (mapcar (lambda (c) (rewrite-item-aliases c alias-map))
+                                         (plan-par-children item))))
+        (plan-seq (make-plan-seq (mapcar (lambda (c) (rewrite-item-aliases c alias-map))
+                                         (plan-seq-children item))))
+        (plan-batch item)
+        (plan-ref item))))
 
 (defun coalesce-wave-calls (items registry)
   "Fuse `:batchable' calls in ITEMS sharing a merge-group into `plan-batch' nodes."
@@ -503,18 +619,13 @@
                                        (first members)))))))
       (values out merged))))
 
-(declaim (ftype (function (t &key (:root string) (:registry hash-table) (:strict-par boolean))
-                          compiled-plan)
-                compile-plan))
-
-(defun compile-plan (sexp &key (root ".") (registry *default-op-registry*) (strict-par nil))
-  "Compile surface SEXP into a typed, effect-checked, deduplicated, wave-scheduled `compiled-plan'."
-  (let* ((ast (parse-plan sexp))
-         (checked (type-check-plan ast :registry registry))
-         (effect-row (infer-effect-row checked :registry registry))
-         (canon (canonicalize-plan checked :root root :registry registry))
-         (raw-waves (linearize-to-raw-waves canon registry strict-par))
+(defun compile-canonical-node (canon root registry strict-par effect-row)
+  "Schedule canonicalized CANON into waves, apply CSE alias rewriting and batch fusion."
+  (let* ((seq-edges (make-hash-table :test #'eq))
+         (flat-items (collect-seq-items-and-edges canon seq-edges))
+         (raw-waves (schedule-items flat-items seq-edges registry strict-par))
          (seen (make-hash-table :test #'equal))
+         (alias-map (make-hash-table :test #'equal))
          (refs '())
          (final-waves '())
          (original-calls 0)
@@ -523,28 +634,33 @@
          (wave-idx 0))
     (dolist (wave-items raw-waves)
       (let ((kept '()))
-        (dolist (item wave-items)
-          (if (not (plan-call-p item))
-              (progn
-                (incf original-calls)
-                (push item kept))
-              (progn
-                (incf original-calls)
-                (let* ((spec (find-op-spec (plan-call-op item) registry))
-                       (ckey (plan-call-canonical-key item))
-                       (prior (and (op-idempotent-p spec) (gethash ckey seen))))
-                  (if prior
-                      (progn
-                        (incf deduped)
-                        (push (make-plan-ref (plan-call-id item)
-                                             (plan-call-id (car prior))
-                                             ckey)
-                              refs))
-                      (progn
-                        (invalidate-seen-for-call seen item spec)
-                        (when (op-idempotent-p spec)
-                          (setf (gethash ckey seen) (cons item spec)))
-                        (push item kept)))))))
+        (dolist (raw-item wave-items)
+          (let ((item (rewrite-item-aliases raw-item alias-map)))
+            (if (not (plan-call-p item))
+                (progn
+                  (incf original-calls)
+                  ;; Conservatively invalidate CSE bindings for any mutating leaf inside wrapper.
+                  (dolist (leaf (item-leaf-calls item))
+                    (invalidate-seen-for-call seen leaf (find-op-spec (plan-call-op leaf) registry)))
+                  (push item kept))
+                (progn
+                  (incf original-calls)
+                  (let* ((spec (find-op-spec (plan-call-op item) registry))
+                         (ckey (plan-call-canonical-key item))
+                         (prior (and (op-idempotent-p spec) (gethash ckey seen))))
+                    (if prior
+                        (progn
+                          (incf deduped)
+                          (setf (gethash (plan-call-id item) alias-map) (plan-call-id (car prior)))
+                          (push (make-plan-ref (plan-call-id item)
+                                               (plan-call-id (car prior))
+                                               ckey)
+                                refs))
+                        (progn
+                          (invalidate-seen-for-call seen item spec)
+                          (when (op-idempotent-p spec)
+                            (setf (gethash ckey seen) (cons item spec)))
+                          (push item kept))))))))
         (setf kept (nreverse kept))
         (when kept
           (multiple-value-bind (items wave-merged)
@@ -563,6 +679,18 @@
              :waves (length waves))
        root
        effect-row))))
+
+(declaim (ftype (function (t &key (:root string) (:registry hash-table) (:strict-par boolean))
+                          compiled-plan)
+                compile-plan))
+
+(defun compile-plan (sexp &key (root ".") (registry *default-op-registry*) (strict-par nil))
+  "Compile surface SEXP into a typed, effect-checked, deduplicated, wave-scheduled `compiled-plan'."
+  (let* ((ast (parse-plan sexp))
+         (checked (type-check-plan ast :registry registry))
+         (effect-row (infer-effect-row checked :registry registry))
+         (canon (canonicalize-plan checked :root root :registry registry)))
+    (compile-canonical-node canon root registry strict-par effect-row)))
 
 ;;;; S-expression serialization (wire-safe for Emacs)
 

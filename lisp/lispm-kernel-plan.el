@@ -77,17 +77,37 @@ ARGS must be a proper keyword-value plist."
             (list (format "Plan allow effects must be a list of keywords: %S" effects))))
   (list 'allow (copy-sequence effects) body))
 
+(defun lispm-plan--encode-overlay-config (config)
+  "Encode overlay alist CONFIG into wire-safe two-element proper lists."
+  (mapcar (lambda (entry)
+            (cond
+             ((and (consp entry) (consp (cdr entry)))
+              (list (car entry) (cadr entry)))
+             ((consp entry)
+              (list (car entry) (cdr entry)))
+             (t
+              (signal 'lispm-kernel-plan-error
+                      (list (format "Invalid overlay entry: %S" entry))))))
+          config))
+
 (defun lispm-plan-handle (effect strategy body &optional config)
   "Wrap BODY in an algebraic effect handler for EFFECT using STRATEGY.
 STRATEGY is one of `:stage-patch', `:overlay', or `:mock'.  Optional
-CONFIG supplies strategy data such as an overlay alist or mock value."
+CONFIG supplies strategy data such as an overlay alist or mock value.
+Dotted-pair overlay alists are encoded as proper two-element lists for
+the kernel wire."
   (unless (and (keywordp effect) (keywordp strategy))
     (signal 'lispm-kernel-plan-error
             (list (format "Plan handle requires keyword effect and strategy: %S %S"
                           effect strategy))))
-  (list 'handle
-        (if config (list effect strategy config) (list effect strategy))
-        body))
+  (let ((wire-cfg (if (and (eq strategy :overlay) (listp config))
+                      (lispm-plan--encode-overlay-config config)
+                    config)))
+    (list 'handle
+          (if (or wire-cfg (eq strategy :overlay))
+              (list effect strategy wire-cfg)
+            (list effect strategy))
+          body)))
 
 (defun lispm-plan-retry (max-attempts body)
   "Wrap idempotent BODY in a retry combinator up to MAX-ATTEMPTS."
