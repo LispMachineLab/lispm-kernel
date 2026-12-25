@@ -186,11 +186,16 @@ Traverses proper list tails iteratively at the same nesting depth."
   "Minimum age in seconds for both mtime and ctime before trusting a file stamp for reuse.")
 
 (defun volatile-pseudo-path-p (path)
-  "Return true when PATH lies under a volatile pseudo-filesystem (`/proc', `/sys', `/dev')."
-  (and (stringp path)
-       (or (path-prefix-p "/proc" path)
-           (path-prefix-p "/sys" path)
-           (path-prefix-p "/dev" path))))
+  "Return true when PATH or its resolved target lies under `/proc', `/sys', or `/dev'."
+  (labels ((pseudo-p (p)
+             (and (stringp p)
+                  (or (path-prefix-p "/proc" p)
+                      (path-prefix-p "/sys" p)
+                      (path-prefix-p "/dev" p)))))
+    (and (stringp path)
+         (or (pseudo-p path)
+             (let ((resolved (resolve-disk-path-with-ancestor path)))
+               (and (stringp resolved) (pseudo-p resolved)))))))
 
 (defun stamp-safe-for-reuse-p (st &optional path value)
   "Return true when ST is safe to trust for stamp-validated caching."
@@ -218,24 +223,8 @@ Traverses proper list tails iteratively at the same nesting depth."
         (cache-stamp-path (plan-call-resource call)))))
 
 (defun clone-cache-value (datum)
-  "Return a deep copy of mutable list, string, and vector structure in DATUM.
-Traverses list tails iteratively so flat lists do not consume stack proportional to length."
-  (cond
-    ((stringp datum) (copy-seq datum))
-    ((vectorp datum) (map 'vector #'clone-cache-value datum))
-    ((consp datum)
-     (let* ((head (cons (clone-cache-value (car datum)) nil))
-            (tail head)
-            (cur (cdr datum)))
-       (loop while (consp cur)
-             do (let ((cell (cons (clone-cache-value (car cur)) nil)))
-                  (setf (cdr tail) cell
-                        tail cell
-                        cur (cdr cur))))
-       (when cur
-         (setf (cdr tail) (clone-cache-value cur)))
-       head))
-    (t datum)))
+  "Return a deep copy of mutable list, string, and vector structure in DATUM."
+  (clone-plan-value datum))
 
 (defun plan-cache-lookup (cache call spec)
   "Look up CALL in CACHE without holding the mutex across `stat' syscalls.
@@ -356,14 +345,14 @@ Returns (values VALUE HIT-P)."
   (acc-bytes 0 :type (integer 0)))
 
 (defun record-exec-bytes (ctx datum)
-  "Account for DATUM's encoded wire size in CTX; signal `plan-effect-error' once over budget."
+  "Account for DATUM's encoded wire size in CTX; signal `plan-budget-error' once over budget."
   (when (and ctx (plan-exec-ctx-max-bytes ctx))
     (let* ((cap (plan-exec-ctx-max-bytes ctx))
            (sz (estimate-datum-bytes datum cap)))
       (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
         (incf (plan-exec-ctx-acc-bytes ctx) sz)
         (when (> (plan-exec-ctx-acc-bytes ctx) cap)
-          (error 'plan-effect-error
+          (error 'plan-budget-error
                  :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))))))
 
 (defun record-staged-patch (ctx patch)
@@ -381,7 +370,7 @@ Returns (values VALUE HIT-P)."
         (let ((cap (plan-exec-ctx-max-bytes parent)))
           (sb-thread:with-mutex ((plan-exec-ctx-lock parent))
             (when (> (+ (plan-exec-ctx-acc-bytes parent) child-bytes) cap)
-              (error 'plan-effect-error
+              (error 'plan-budget-error
                      :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))
             (incf (plan-exec-ctx-acc-bytes parent) child-bytes)))))
     (let ((patches (sb-thread:with-mutex ((plan-exec-ctx-lock child))
@@ -627,7 +616,7 @@ Returns (values VALUE HANDLED-P)."
                    (when (and name (string/= name ".") (string/= name ".."))
                      (incf est-bytes (+ 2 (estimate-string-wire-bytes name cap)))
                      (when (> est-bytes cap)
-                       (error 'plan-effect-error
+                       (error 'plan-budget-error
                               :reason (format nil "Directory listing exceeds ~D-byte wire budget" cap)))
                      (push name names)))))
              (values (sort names #'string<) st))
@@ -636,7 +625,7 @@ Returns (values VALUE HANDLED-P)."
 (defun run-builtin-op (op args &optional ctx)
   "Execute built-in kernel OP on ARGS; return (values VALUE OBSERVED-STAMP)."
   (case op
-    (:echo (values (getf args :value) nil))
+    (:echo (values (clone-plan-value (getf args :value)) nil))
     (:read-file (exec-read-file-op args))
     (:stat-file (exec-stat-file-op args))
     (:list-dir (exec-list-dir-op args ctx))
@@ -839,7 +828,15 @@ Returns (values VALUE HANDLED-P)."
                             :op op
                             :reason (format nil "Batch executor result ~S does not match output type ~S of ~S"
                                             val (op-spec-out-type spec) op))))
-                 (record-exec-bytes ctx val)))
+                 (record-exec-bytes ctx val))
+               (when (and cache spec (effect-write-p (op-spec-effect spec)))
+                 (if (eq (op-spec-effect spec) :write-fs)
+                     (dolist (member members)
+                       (let ((res (plan-call-resource member)))
+                         (if (stringp res)
+                             (plan-cache-invalidate-path cache res)
+                             (plan-cache-bump-epoch cache))))
+                     (plan-cache-bump-epoch cache))))
              (mapcar (lambda (call val) (list (plan-call-id call) val nil)) members vals))
            (if (> threads 1)
                (parallel-map
@@ -862,6 +859,8 @@ Returns (values VALUE HANDLED-P)."
                 (handler-case
                     (return (execute-subplan body registry cache executors
                                              use-cache threads by-id root ctx strict-par saw-world))
+                  (plan-budget-error (e)
+                    (error e))
                   (error (e)
                     (when (= attempt max-n)
                       (error e)))))))
@@ -870,6 +869,8 @@ Returns (values VALUE HANDLED-P)."
      (handler-case
          (execute-subplan (plan-fallback-primary item) registry cache executors
                           use-cache threads by-id root ctx strict-par saw-world)
+       (plan-budget-error (e)
+         (error e))
        (error ()
          (checkpoint)
          (execute-subplan (plan-fallback-backup item) registry cache executors

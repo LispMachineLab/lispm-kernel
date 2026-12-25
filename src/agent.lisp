@@ -331,8 +331,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
   "Dispatch approved CALL to either `:kernel' (unless editor fallback) or `:editor'."
   (let* ((turn (agent-actor-turn actor))
          (stale-fs-read-p
-           (and *experimental-plan*
-                (agent-actor-experimental-plan actor)
+           (and (agent-turn-experimental-plan turn)
                 (agent-turn-editor-mutated-p turn)
                 (eq (lispm-kernel/plan:op-spec-effect
                      (agent-tool-plan-spec (agent-call-name call)))
@@ -521,16 +520,29 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
   (let* ((turn (agent-actor-turn actor))
          (wave-entries (pop (agent-turn-pending-waves turn))))
     (when (and turn wave-entries)
-      ;; Re-check current session tool policy for queued waves in case agent-start updated policies.
-      (dolist (entry wave-entries)
-        (let ((call (car entry)))
-          (multiple-value-bind (host approval reasons)
-              (agent-classify-tool (agent-actor-tool-policies actor) (agent-call-name call))
-            (setf (agent-call-host call) host
-                  (agent-call-approval call) approval
-                  (agent-call-reasons call) reasons))))
-      (let* ((batch-enabled (and *experimental-plan*
-                                 (agent-actor-experimental-plan actor)
+      ;; Re-check current session tool policy for queued waves in case agent-start updated policies;
+      ;; detach deduplicated dependents if the updated policy no longer allows automatic execution.
+      (let ((expanded '()))
+        (dolist (entry wave-entries)
+          (let ((call (car entry)))
+            (multiple-value-bind (host approval reasons)
+                (agent-classify-tool (agent-actor-tool-policies actor) (agent-call-name call))
+              (setf (agent-call-host call) host
+                    (agent-call-approval call) approval
+                    (agent-call-reasons call) reasons)
+              (push entry expanded)
+              (when (and (agent-call-dependents call)
+                         (not (eq approval :auto)))
+                (let ((deps (agent-call-dependents call)))
+                  (setf (agent-call-dependents call) '())
+                  (dolist (dep deps)
+                    (setf (agent-call-dedup-of dep) nil
+                          (agent-call-host dep) host
+                          (agent-call-approval dep) approval
+                          (agent-call-reasons dep) reasons)
+                    (push (cons dep nil) expanded)))))))
+        (setf wave-entries (nreverse expanded)))
+      (let* ((batch-enabled (and (agent-turn-experimental-plan turn)
                                  (agent-actor-batch-editor-reads actor)))
              (batch-calls
                (when batch-enabled
@@ -594,7 +606,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
     (setf calls (nreverse calls)
           (agent-turn-calls turn) calls
           (agent-turn-pending-waves turn)
-          (if (and *experimental-plan* (agent-actor-experimental-plan actor))
+          (if (agent-turn-experimental-plan turn)
               (agent-plan-tool-waves calls invalid (agent-turn-root turn)
                                      (agent-turn-unsaved-files turn)
                                      (agent-turn-editor-mutated-p turn))
@@ -698,7 +710,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
          (unsaved (loop for f in (agent-coerce-list (getf input :unsaved-files))
                         when (stringp f) collect f))
          (turn (make-agent-turn turn-id url headers max-steps auto-continue body unsaved
-                                (agent-actor-root actor) (copy-list (agent-actor-env actor)))))
+                                (agent-actor-root actor) (copy-list (agent-actor-env actor))
+                                (and *experimental-plan*
+                                     (agent-actor-experimental-plan actor) t))))
     (setf (agent-actor-turn actor) turn)
     (agent-emit-turn-event mgr actor (list :turn-id turn-id :step 1 :type :turn-started))
     (agent-start-http-step mgr actor)))

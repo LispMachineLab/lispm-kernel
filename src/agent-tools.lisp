@@ -654,7 +654,7 @@ editor and unknown tools route to `:editor' with `:ask'."
 
 (defstruct (agent-turn (:constructor make-agent-turn
                         (id url headers max-steps auto-continue body-json unsaved-files
-                         &optional (root ".") (env '())))
+                         &optional (root ".") (env '()) (experimental-plan nil)))
                        (:copier nil))
   "Transient active turn state, released cleanly upon returning to `:idle'."
   (id "" :type string :read-only t)
@@ -667,6 +667,7 @@ editor and unknown tools route to `:editor' with `:ask'."
   (unsaved-files '() :type list)
   (root "." :type string :read-only t)
   (env '() :type list :read-only t)
+  (experimental-plan nil :type boolean :read-only t)
   (stream-job-id nil :type (or null integer))
   (decoder nil)
   (text-chunks '() :type list)
@@ -954,25 +955,25 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
          (pairs (sort (copy-list (lispm-kernel/json:json-object-pairs obj))
                       #'string< :key #'car))
          (is-search (string= name "search_files"))
-         (norm-pairs (loop for (k . v) in pairs
-                           collect (cons k (cond
-                                             ((and (string= k "path") (stringp v))
-                                              (if (and is-search (zerop (length v)))
-                                                  ""
-                                                  (let ((res (agent-resolve-path root v)))
-                                                    (if (and resolve-symlinks (not is-search))
-                                                        (agent-canonicalize-with-ancestor res)
-                                                        res))))
-                                             (t (agent-canonical-json-value v))))))
          (raw-path (cdr (assoc "path" pairs :test #'string=)))
          (raw-buf (cdr (assoc "buffer" pairs :test #'string=)))
          (has-bracket-ref (or (and (stringp raw-path) (search "[[" raw-path))
                               (and (stringp raw-buf) (search "[[" raw-buf))))
-         (resolved-path (when (and (stringp raw-path) (not has-bracket-ref))
+         ;; Canonicalize non-search filesystem path once and reuse for both key and resource.
+         (resolved-path (when (and (not is-search) (stringp raw-path) (not has-bracket-ref))
                           (let ((res (agent-resolve-path root raw-path)))
                             (if resolve-symlinks
                                 (agent-canonicalize-with-ancestor res)
                                 res))))
+         (norm-pairs (loop for (k . v) in pairs
+                           collect (cons k (cond
+                                             ((and (string= k "path") (stringp v))
+                                              (cond
+                                                ((and is-search (zerop (length v))) "")
+                                                (is-search (agent-resolve-path root v))
+                                                (resolved-path resolved-path)
+                                                (t (agent-resolve-path root v))))
+                                             (t (agent-canonical-json-value v))))))
          (buf-pair (and (not has-bracket-ref) (assoc "buffer" norm-pairs :test #'string=)))
          (raw-files (cdr (assoc "files" pairs :test #'string=)))
          (nonempty-files (and (vectorp raw-files) (not (stringp raw-files)) (plusp (length raw-files))))
@@ -1004,6 +1005,9 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
              :canonical-key ckey :resource resource)
             spec))))
 
+(defparameter *agent-max-dedup-dependents* 8
+  "Maximum deduplicated dependents attached to a single primary agent call.")
+
 (defun agent-plan-tool-waves (calls invalid root &optional unsaved-files editor-mutated-p)
   "Partition CALLS into conflict-free waves and attach idempotent dedup dependents.
 Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entries."
@@ -1034,8 +1038,11 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
                                    (not has-bracket)
                                    (lispm-kernel/plan:op-idempotent-p spec)
                                    (not (and saw-barrier (eq eff :read-fs)))))
-                     (prior (and idemp-p (gethash ckey seen))))
-                (if prior
+                     (prior (and idemp-p (gethash ckey seen)))
+                     (can-attach (and prior
+                                      (< (length (agent-call-dependents (car prior)))
+                                         *agent-max-dedup-dependents*))))
+                (if can-attach
                     (progn
                       (setf (agent-call-dedup-of call) (agent-call-id (car prior)))
                       (setf (agent-call-dependents (car prior))

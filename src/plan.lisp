@@ -57,6 +57,12 @@
              (format stream "Plan effect error: ~A" (plan-error-reason c))))
   (:documentation "Signaled when an algebraic or effect-isolation constraint is violated."))
 
+(define-condition plan-budget-error (plan-effect-error)
+  ()
+  (:report (lambda (c stream)
+             (format stream "Plan budget error: ~A" (plan-error-reason c))))
+  (:documentation "Signaled when a plan exceeds its wire-byte budget (not caught by recovery)."))
+
 (define-condition plan-validation-error (plan-error)
   ()
   (:report (lambda (c stream)
@@ -516,6 +522,26 @@ treats case-equivalent filesystem paths as potentially aliasing (e.g. APFS/casef
   (not (calls-conflict-p call-a spec-a call-b spec-b)))
 
 ;;;; Path canonicalization & default operator registry
+
+(defun clone-plan-value (datum)
+  "Return a deep copy of mutable list, string, and vector structure in DATUM.
+Traverses list tails iteratively so flat lists do not consume stack proportional to length."
+  (cond
+    ((stringp datum) (copy-seq datum))
+    ((vectorp datum) (map 'vector #'clone-plan-value datum))
+    ((consp datum)
+     (let* ((head (cons (clone-plan-value (car datum)) nil))
+            (tail head)
+            (cur (cdr datum)))
+       (loop while (consp cur)
+             do (let ((cell (cons (clone-plan-value (car cur)) nil)))
+                  (setf (cdr tail) cell
+                        tail cell
+                        cur (cdr cur))))
+       (when cur
+         (setf (cdr tail) (clone-plan-value cur)))
+       head))
+    (t datum)))
 
 (defun utf8-byte-length (str &optional limit)
   "Return UTF-8 encoded byte length of STR, stopping early once exceeding LIMIT."

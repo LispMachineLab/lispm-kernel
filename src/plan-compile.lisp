@@ -366,11 +366,11 @@
 ;;;; Canonicalization (handler propagation, associativity, sorted args)
 
 (defun canonicalize-call-args (args root &key (normalize-paths t))
-  "Return a deterministically sorted plist for ARGS, normalizing `:path' when NORMALIZE-PATHS."
+  "Return a deterministically sorted plist for ARGS with mutable values snapshotted."
   (let ((pairs (loop for (k v) on args by #'cddr
                      collect (cons k (if (and normalize-paths (eq k :path) (stringp v))
                                          (normalize-plan-path root v)
-                                         v)))))
+                                         (clone-plan-value v))))))
     (loop for (k . v) in (sort (copy-list pairs) #'string< :key (lambda (p) (symbol-name (car p))))
           append (list k v))))
 
