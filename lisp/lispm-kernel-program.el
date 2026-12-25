@@ -189,7 +189,9 @@ CONFIGURATION defaults to `system-configuration'."
   (let ((configuration (or configuration system-configuration)))
     (cond ((string-match-p "\\`\\(?:aarch64\\|arm64\\)-apple-darwin" configuration) "aarch64-apple-darwin")
           ((string-match-p "\\`x86_64-apple-darwin" configuration) "x86_64-apple-darwin")
-          ((string-match-p "\\`x86_64-[^-]+-linux-gnu\\'" configuration) "x86_64-unknown-linux-gnu"))))
+          ((string-match-p "\\`x86_64-[^-]+-linux-gnu\\'" configuration) "x86_64-unknown-linux-gnu")
+          ((string-match-p "\\`\\(?:x86_64\\|amd64\\)-[^-]+-freebsd" configuration) "x86_64-unknown-freebsd")
+          ((string-match-p "\\`\\(?:aarch64\\|arm64\\)-[^-]+-freebsd" configuration) "aarch64-unknown-freebsd"))))
 
 (defun lispm-kernel-program--asset (target)
   "Return the name the program for TARGET is published under, compressed."
@@ -226,9 +228,24 @@ TARGET defaults to `lispm-kernel-program--target'."
   "Return non-nil when the program is to be built, not downloaded."
   (eq lispm-kernel-program-source 'build))
 
+(defun lispm-kernel-program--freebsd-fallback-p ()
+  "Return non-nil on FreeBSD when no prebuilt program is pinned for these sources.
+In that case, fall back cleanly to building locally with SBCL."
+  (and (not (lispm-kernel-program--building-p))
+       (let ((target (lispm-kernel-program--target)))
+         (and target (string-suffix-p "-freebsd" target)))
+       (not (lispm-kernel-program--pinned-sha256))))
+
+(defun lispm-kernel-program--effective-building-p ()
+  "Return non-nil when the program is built locally.
+This is true when `lispm-kernel-program-source' is `build' or on FreeBSD
+without a pinned prebuilt binary."
+  (or (lispm-kernel-program--building-p)
+      (lispm-kernel-program--freebsd-fallback-p)))
+
 (defun lispm-kernel-program--current-file ()
   "Return the up-to-date kernel executable for the current sources, or nil."
-  (if (lispm-kernel-program--building-p)
+  (if (lispm-kernel-program--effective-building-p)
       (and (lispm-kernel-program--built-p) (not (lispm-kernel-program--stale-p))
            (lispm-kernel-program--built-file))
     (let ((prebuilt (lispm-kernel-program--prebuilt-file)))
@@ -239,12 +256,12 @@ TARGET defaults to `lispm-kernel-program--target'."
 When building, falls back to an older built binary until a rebuild completes."
   (unless (lispm-kernel-program-busy-p)
     (or (lispm-kernel-program--current-file)
-        (and (lispm-kernel-program--building-p) (lispm-kernel-program--built-p)
+        (and (lispm-kernel-program--effective-building-p) (lispm-kernel-program--built-p)
              (lispm-kernel-program--built-file)))))
 
 (defun lispm-kernel-program--plan ()
   "Return `build', `download', or nil for how to obtain a current binary."
-  (if (lispm-kernel-program--building-p)
+  (if (lispm-kernel-program--effective-building-p)
       (and (executable-find "sbcl")
            (lispm-kernel-program--source-files)
            (or (not (lispm-kernel-program--built-p)) (lispm-kernel-program--stale-p))
@@ -259,9 +276,13 @@ When building, falls back to an older built binary until a rebuild completes."
 (defun lispm-kernel-program--why-not ()
   "Return why no program can be had, a sentence."
   (let ((version (lispm-kernel-program-source-version)))
-    (cond ((lispm-kernel-program--building-p)
+    (cond ((lispm-kernel-program--effective-building-p)
            (cond ((not version) "the kernel's sources, to build it from, are not there")
-                 ((not (executable-find "sbcl")) "building it needs SBCL")
+                 ((not (executable-find "sbcl"))
+                  (if (lispm-kernel-program--freebsd-fallback-p)
+                      (format "no prebuilt kernel is published for %s; install SBCL (pkg install sbcl) to build it locally"
+                              (lispm-kernel-program--target))
+                    "building it needs SBCL"))
                  (t "SBCL built no program: see *lispm-kernel build*")))
           ((not (lispm-kernel-program--target))
            (format "none is published for %s" system-configuration))
@@ -633,7 +654,11 @@ the next release."
           ((and (string= sys "Linux") (member arch '("x86_64" "amd64")))
            "x86_64-unknown-linux-gnu")
           ((and (string= sys "Linux") (member arch '("aarch64" "arm64")))
-           "aarch64-unknown-linux-gnu"))))
+           "aarch64-unknown-linux-gnu")
+          ((and (string= sys "FreeBSD") (member arch '("x86_64" "amd64")))
+           "x86_64-unknown-freebsd")
+          ((and (string= sys "FreeBSD") (member arch '("aarch64" "arm64")))
+           "aarch64-unknown-freebsd"))))
 
 (defun lispm-kernel-program-ssh-args (host)
   "Return the non-interactive `ssh' command prefix for HOST, a TRAMP prefix."
