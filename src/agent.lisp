@@ -878,7 +878,6 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                            (is-err (not (eq status :ok)))
                            (timed-out-p
                              (or (eq status :timeout)
-                                 (and is-err (>= (agent-now) (agent-effect-deadline eff)))
                                  (and (eq status :error)
                                       (eql 0 (search "Editor effect " raw-text))
                                       (search " timed out" raw-text))))

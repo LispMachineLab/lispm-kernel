@@ -584,29 +584,47 @@
   "Return true when ITEM conflicts with any item already placed in WAVE-ITEMS."
   (some (lambda (other) (items-conflict-p item other registry)) wave-items))
 
-(defun collect-seq-items-and-edges (node edges-table)
+(defparameter *plan-max-items* 2048
+  "Maximum number of top-level scheduled items admitted by `compile-plan'.")
+
+(defun collect-seq-items-and-edges (node edges-table &optional (count-box (list 0)))
   "Flatten NODE into top-level executable items while recording `seq' barrier EDGES-TABLE.
 EDGES-TABLE maps each item object to the list of item objects that must precede it."
   (etypecase node
-    ((or plan-call plan-retry plan-fallback) (list node))
-    (plan-batch (copy-list (plan-batch-members node)))
+    ((or plan-call plan-retry plan-fallback)
+     (when (> (incf (car count-box)) *plan-max-items*)
+       (error 'plan-effect-error
+              :reason (format nil "Plan exceeds maximum of ~D scheduled items"
+                              *plan-max-items*)))
+     (list node))
+    (plan-batch
+     (let ((members (plan-batch-members node)))
+       (when (> (incf (car count-box) (length members)) *plan-max-items*)
+         (error 'plan-effect-error
+                :reason (format nil "Plan exceeds maximum of ~D scheduled items"
+                                *plan-max-items*)))
+       (copy-list members)))
     (plan-ref '())
     (plan-par
-     (mapcan (lambda (c) (collect-seq-items-and-edges c edges-table))
-             (plan-par-children node)))
+     (let ((all-rev '()))
+       (dolist (c (plan-par-children node))
+         (dolist (it (collect-seq-items-and-edges c edges-table count-box))
+           (push it all-rev)))
+       (nreverse all-rev)))
     (plan-seq
      (let ((prev-group '())
-           (all '()))
+           (all-rev '()))
        (dolist (child (plan-seq-children node))
-         (let ((cur-group (collect-seq-items-and-edges child edges-table)))
+         (let ((cur-group (collect-seq-items-and-edges child edges-table count-box)))
            (when (and prev-group cur-group)
              (dolist (cur cur-group)
                (setf (gethash cur edges-table)
                      (union (gethash cur edges-table) prev-group :test #'eq))))
            (when cur-group
-             (setf prev-group cur-group
-                   all (append all cur-group)))))
-       all))))
+             (setf prev-group cur-group)
+             (dolist (it cur-group)
+               (push it all-rev)))))
+       (nreverse all-rev)))))
 
 (defun topo-sort-items (items seq-edges)
   "Topologically sort ITEMS by both dataflow references and `seq' barrier edges.
@@ -636,9 +654,6 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                   (push it ordered)))))
       (dolist (it items) (emit it)))
     (nreverse ordered)))
-
-(defparameter *plan-max-items* 2048
-  "Maximum number of top-level scheduled items admitted by `compile-plan'.")
 
 (defun item-has-unhandled-world-p (item registry)
   "Return true when ITEM contains an unhandled `:world' barrier leaf call."

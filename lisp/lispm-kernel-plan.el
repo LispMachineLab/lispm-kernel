@@ -179,6 +179,9 @@ When FIELD is non-nil, it must be a keyword projecting a field from a
 
 (defun lispm-kernel-plan--normalize-plist (runtime plist)
   "Normalize TRAMP-qualified `:path' and `:files' values in PLIST for RUNTIME."
+  (unless (proper-list-p plist)
+    (signal 'lispm-kernel-wire-error
+            (list "Plan call arguments must be a proper list")))
   (let ((out '())
         (tail plist))
     (while (consp tail)
@@ -191,6 +194,9 @@ When FIELD is non-nil, it must be a keyword projecting a field from a
                    ((and (eq k :path) (stringp v))
                     (lispm-kernel-plan--local-path runtime v))
                    ((and (eq k :files) (listp v))
+                    (unless (proper-list-p v)
+                      (signal 'lispm-kernel-wire-error
+                              (list "Plan :files argument must be a proper list")))
                     (mapcar (lambda (p) (lispm-kernel-plan--local-path runtime p)) v))
                    (t v))
                   out))
@@ -339,7 +345,7 @@ Rejects `read_buffer' selector options (`offset', `limit', `tail', `query')
 when no custom dispatcher is provided, and bounds plain buffer reads."
   (cond
    ((equal tool "list_buffers")
-    (cons :ok (mapconcat #'buffer-name (buffer-list) "\n")))
+    (cons :error "list_buffers requires a custom dispatch-fn to preserve buffer visibility and metadata"))
    ((equal tool "read_buffer")
     (let* ((obj (json-parse-string input-json :object-type 'alist))
            (name (cdr (assoc 'buffer obj)))
@@ -351,7 +357,9 @@ when no custom dispatcher is provided, and bounds plain buffer reads."
         (cons :error "read_buffer selectors require a custom dispatch-fn"))
        (buf
         (with-current-buffer buf
-          (if (buffer-file-name buf)
+          (if (or (buffer-file-name buf)
+                  (let ((base (buffer-base-buffer buf)))
+                    (and base (buffer-file-name base))))
               (cons :error
                     (format "File-visiting buffer %S requires a custom dispatch-fn to preserve revision tracking"
                             name))
