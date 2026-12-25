@@ -374,10 +374,31 @@
     (loop for (k . v) in (sort (copy-list pairs) #'string< :key (lambda (p) (symbol-name (car p))))
           append (list k v))))
 
+(defun canonical-key-value (val)
+  "Convert VAL into a structural `equal'-comparable key representation (including vectors)."
+  (cond
+    ((plan-arg-ref-p val) (plan-arg-ref-sexp val))
+    ((stringp val) val)
+    ((vectorp val)
+     (cons :%vec (loop for el across val collect (canonical-key-value el))))
+    ((consp val)
+     (let* ((head (cons (canonical-key-value (car val)) nil))
+            (tail head)
+            (cur (cdr val)))
+       (loop while (consp cur)
+             do (let ((cell (cons (canonical-key-value (car cur)) nil)))
+                  (setf (cdr tail) cell
+                        tail cell
+                        cur (cdr cur))))
+       (when cur
+         (setf (cdr tail) (canonical-key-value cur)))
+       head))
+    (t val)))
+
 (defun canonical-key-args (args)
-  "Convert ARGS into a structural key plist with `plan-arg-ref' rendered as lists."
+  "Convert ARGS into a structural key plist with refs and vectors rendered structurally."
   (loop for (k v) on args by #'cddr
-        append (list k (if (plan-arg-ref-p v) (plan-arg-ref-sexp v) v))))
+        append (list k (canonical-key-value v))))
 
 (defun flatten-par-children (children)
   "Apply associativity law: (par (par a b) c) -> (par a b c)."

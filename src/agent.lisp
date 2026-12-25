@@ -242,7 +242,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
          (agent-call-name call) (agent-call-input-json call)
          (agent-actor-root actor) (agent-actor-env actor))
       (if (null job-name)
-          (agent-dispatch-editor-effect mgr actor call)
+          (progn
+            (setf (agent-call-host call) :editor)
+            (agent-dispatch-editor-effect mgr actor call))
           (progn
             (setf (agent-call-status call) :running
                   (agent-call-job-id call)
@@ -341,7 +343,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                    (agent-call-name call)
                    (agent-call-input-json call))))
         (agent-dispatch-kernel-tool mgr actor call)
-        (agent-dispatch-editor-effect mgr actor call))))
+        (progn
+          (setf (agent-call-host call) :editor)
+          (agent-dispatch-editor-effect mgr actor call)))))
 
 (defun agent-refresh-acting-state (actor)
   "Update ACTOR's high-level FSM state from its remaining pending calls."

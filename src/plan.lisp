@@ -291,9 +291,58 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink."
           (ib (cached-file-dev-inode path-b)))
       (and (consp ia) (consp ib) (equal ia ib)))))
 
+(defun flip-one-ascii-letter-in-basename (path)
+  "Return a copy of PATH with one ASCII letter in its last segment case-flipped, or nil."
+  (let* ((trimmed (string-right-trim "/" path))
+         (slash (position #\/ trimmed :from-end t))
+         (start (if slash (1+ slash) 0)))
+    (loop for i from start below (length trimmed)
+          for ch = (char trimmed i)
+          when (and (alpha-char-p ch) (< (char-code ch) 128))
+            do (let ((copy (copy-seq trimmed)))
+                 (setf (char copy i)
+                       (if (upper-case-p ch) (char-downcase ch) (char-upcase ch)))
+                 (return copy)))))
+
+(defun path-volume-case-insensitive-p (path)
+  "Return true when PATH resides on a case-insensitive filesystem volume."
+  (when (stringp path)
+    (let ((cur (string-right-trim "/" path)))
+      (loop
+        (when (or (string= cur "") (string= cur "/"))
+          (return #+darwin t #-darwin nil))
+        (let ((id (cached-file-dev-inode cur)))
+          (when (consp id)
+            (let* ((cache-key (cons :ci cur))
+                   (cached (and *plan-fs-id-cache* (gethash cache-key *plan-fs-id-cache*))))
+              (when cached
+                (return (eq cached :yes)))
+              (let* ((flipped (flip-one-ascii-letter-in-basename cur))
+                     (ci (if flipped
+                             (same-existing-file-p cur flipped)
+                             #+darwin t #-darwin nil)))
+                (when *plan-fs-id-cache*
+                  (setf (gethash cache-key *plan-fs-id-cache*) (if ci :yes :no)))
+                (return ci)))))
+        (let ((slash (position #\/ cur :from-end t)))
+          (unless slash
+            (return #+darwin t #-darwin nil))
+          (setf cur (if (zerop slash) "/" (subseq cur 0 slash))))))))
+
+(defun path-prefix-ci-p (prefix path)
+  "Case-insensitive counterpart of `path-prefix-p'."
+  (and (stringp prefix) (stringp path)
+       (let ((p (string-right-trim "/" prefix))
+             (q (string-right-trim "/" path)))
+         (or (string-equal p q)
+             (and (plusp (length p))
+                  (> (length q) (length p))
+                  (string-equal p q :end2 (length p))
+                  (char= (char q (length p)) #\/))))))
+
 (defun resources-overlap-p (res-a res-b &key check-disk)
   "Return true when resource keys RES-A and RES-B may alias.
-Only performs filesystem device/inode hard-link checks when CHECK-DISK is non-nil."
+Only performs filesystem device/inode and volume case-insensitivity checks when CHECK-DISK."
   (let ((pa (resource-path-string res-a))
         (pb (resource-path-string res-b)))
     (cond
@@ -304,15 +353,29 @@ Only performs filesystem device/inode hard-link checks when CHECK-DISK is non-ni
             (consp res-b) (eq (car res-b) :prefix))
        (or (path-prefix-p (cadr res-a) (cadr res-b))
            (path-prefix-p (cadr res-b) (cadr res-a))
-           (and check-disk (same-existing-file-p (cadr res-a) (cadr res-b)))))
+           (and check-disk
+                (or (same-existing-file-p (cadr res-a) (cadr res-b))
+                    (and (or (path-prefix-ci-p (cadr res-a) (cadr res-b))
+                             (path-prefix-ci-p (cadr res-b) (cadr res-a)))
+                         (path-volume-case-insensitive-p (cadr res-a)))))))
       ((and (consp res-a) (eq (car res-a) :prefix))
        (or (path-prefix-p (cadr res-a) res-b)
-           (and check-disk (same-existing-file-p (cadr res-a) res-b))))
+           (and check-disk
+                (or (same-existing-file-p (cadr res-a) res-b)
+                    (and (path-prefix-ci-p (cadr res-a) res-b)
+                         (path-volume-case-insensitive-p (cadr res-a)))))))
       ((and (consp res-b) (eq (car res-b) :prefix))
        (or (path-prefix-p (cadr res-b) res-a)
-           (and check-disk (same-existing-file-p (cadr res-b) res-a))))
+           (and check-disk
+                (or (same-existing-file-p (cadr res-b) res-a)
+                    (and (path-prefix-ci-p (cadr res-b) res-a)
+                         (path-volume-case-insensitive-p (cadr res-b)))))))
       (t (or (equal res-a res-b)
-             (and check-disk (same-existing-file-p res-a res-b)))))))
+             (and check-disk
+                  (or (same-existing-file-p res-a res-b)
+                      (and (stringp res-a) (stringp res-b)
+                           (string-equal res-a res-b)
+                           (path-volume-case-insensitive-p res-a)))))))))
 
 (defun canonical-effect-row (effects)
   "Return a fresh sorted deduplicated Effect Row excluding `:pure'."

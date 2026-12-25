@@ -57,6 +57,10 @@
 
 (ert-deftest lispm-kernel-plan-disabled-by-default ()
   (let* ((lispm-kernel-experimental-plan nil)
+         (process-environment
+          (cl-remove-if (lambda (entry)
+                          (string-prefix-p "LISPM_KERNEL_EXPERIMENTAL_PLAN=" entry))
+                        (copy-sequence process-environment)))
          (rt (lispm-kernel-start lispm-kernel-plan-test-program)))
     (unwind-protect
         (let ((done nil)

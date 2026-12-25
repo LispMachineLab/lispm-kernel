@@ -157,6 +157,75 @@ When FIELD is non-nil, it must be a keyword projecting a field from a
               (list (format "Plan root %S does not match kernel host" expanded))))
     (lispm-kernel-local-path expanded)))
 
+(defun lispm-kernel-plan--local-path (runtime path)
+  "Validate PATH against RUNTIME's host when remote and return host-local path."
+  (if (and (stringp path) (file-remote-p path))
+      (progn
+        (unless (lispm-kernel-same-host-p runtime path)
+          (signal 'lispm-kernel-state-error
+                  (list (format "Plan path %S does not match kernel host" path))))
+        (lispm-kernel-local-path path))
+    path))
+
+(defun lispm-kernel-plan--normalize-plist (runtime plist)
+  "Normalize TRAMP-qualified `:path' and `:files' values in PLIST for RUNTIME."
+  (let ((out '())
+        (tail plist))
+    (while (consp tail)
+      (let ((k (car tail))
+            (rest (cdr tail)))
+        (push k out)
+        (when (consp rest)
+          (let ((v (car rest)))
+            (push (cond
+                   ((and (eq k :path) (stringp v))
+                    (lispm-kernel-plan--local-path runtime v))
+                   ((and (eq k :files) (listp v))
+                    (mapcar (lambda (p) (lispm-kernel-plan--local-path runtime p)) v))
+                   (t v))
+                  out))
+          (setq tail (cdr rest)))
+        (unless (consp rest)
+          (setq tail nil))))
+    (nreverse out)))
+
+(defun lispm-kernel-plan--normalize-form (runtime form)
+  "Return a copy of plan FORM with TRAMP-qualified paths validated and stripped."
+  (if (not (consp form))
+      form
+    (let ((head (car form)))
+      (cond
+       ((memq head '(call :call perform :perform))
+        (if (consp (cdr form))
+            (cons head (cons (cadr form)
+                             (lispm-kernel-plan--normalize-plist runtime (cddr form))))
+          form))
+       ((memq head '(handle :handle))
+        (let* ((spec (cadr form))
+               (body (caddr form))
+               (norm-spec
+                (if (and (consp spec) (eq (cadr spec) :overlay) (listp (caddr spec)))
+                    (list (car spec) :overlay
+                          (mapcar (lambda (entry)
+                                    (if (and (consp entry) (stringp (car entry)))
+                                        (cons (lispm-kernel-plan--local-path runtime (car entry))
+                                              (cdr entry))
+                                      entry))
+                                  (caddr spec)))
+                  spec)))
+          (list head norm-spec (lispm-kernel-plan--normalize-form runtime body))))
+       ((memq head '(par :par seq :seq))
+        (cons head (mapcar (lambda (c) (lispm-kernel-plan--normalize-form runtime c)) (cdr form))))
+       ((memq head '(pure :pure))
+        (list head (lispm-kernel-plan--normalize-form runtime (cadr form))))
+       ((memq head '(allow :allow retry :retry))
+        (list head (cadr form) (lispm-kernel-plan--normalize-form runtime (caddr form))))
+       ((memq head '(fallback :fallback))
+        (list head
+              (lispm-kernel-plan--normalize-form runtime (cadr form))
+              (lispm-kernel-plan--normalize-form runtime (caddr form))))
+       (t form)))))
+
 (cl-defun lispm-kernel-plan-compile (runtime plan &key (root default-directory)
                                              strict-par on-result
                                              (owner 0) (generation 0) (priority 0)
@@ -167,7 +236,7 @@ When STRICT-PAR is non-nil, conflicting calls inside a `par' combinator
 fail compilation instead of being partitioned into sequential waves.
 ON-RESULT, OWNER, GENERATION, PRIORITY, and TIMEOUT behave as in
 `lispm-kernel-submit'."
-  (let ((input (list :plan plan
+  (let ((input (list :plan (lispm-kernel-plan--normalize-form runtime plan)
                      :root (lispm-kernel-plan--local-root runtime root)
                      :strict-par (and strict-par t))))
     (lispm-kernel-submit runtime 'plan-compile input
@@ -188,7 +257,7 @@ caching is enabled for pure and `:read-fs' operators.  THREADS bounds
 the kernel subworker parallelism per wave.  ON-RESULT, OWNER,
 GENERATION, PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
   (cl-check-type threads (integer 1 32))
-  (let ((input (list :plan plan
+  (let ((input (list :plan (lispm-kernel-plan--normalize-form runtime plan)
                      :root (lispm-kernel-plan--local-root runtime root)
                      :use-cache (and use-cache t)
                      :strict-par (and strict-par t)

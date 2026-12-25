@@ -150,21 +150,22 @@ Traverses proper list tails iteratively at the same nesting depth."
   t)
 
 (defun plan-cache-store-entry (cache key entry)
-  "Insert ENTRY under KEY into CACHE while enforcing count and byte budgets."
+  "Insert ENTRY under an independent snapshot of KEY into CACHE with count/byte budgets."
   (let ((ebytes (cache-entry-bytes entry)))
     (unless (> ebytes *plan-cache-max-item-bytes*)
-      (sb-thread:with-mutex ((plan-cache-lock cache))
-        (let* ((tbl (plan-cache-entries cache))
-               (old (gethash key tbl)))
-          (when old
-            (setf (plan-cache-bytes cache)
-                  (max 0 (- (plan-cache-bytes cache) (cache-entry-bytes old)))))
-          (when (or (and (>= (hash-table-count tbl) *plan-cache-max-entries*) (null old))
-                    (> (+ (plan-cache-bytes cache) ebytes) *plan-cache-max-bytes*))
-            (clrhash tbl)
-            (setf (plan-cache-bytes cache) 0))
-          (setf (gethash key tbl) entry)
-          (incf (plan-cache-bytes cache) ebytes))))))
+      (let ((stored-key (clone-cache-value key)))
+        (sb-thread:with-mutex ((plan-cache-lock cache))
+          (let* ((tbl (plan-cache-entries cache))
+                 (old (gethash stored-key tbl)))
+            (when old
+              (setf (plan-cache-bytes cache)
+                    (max 0 (- (plan-cache-bytes cache) (cache-entry-bytes old)))))
+            (when (or (and (>= (hash-table-count tbl) *plan-cache-max-entries*) (null old))
+                      (> (+ (plan-cache-bytes cache) ebytes) *plan-cache-max-bytes*))
+              (clrhash tbl)
+              (setf (plan-cache-bytes cache) 0))
+            (setf (gethash stored-key tbl) entry)
+            (incf (plan-cache-bytes cache) ebytes)))))))
 
 (defun plan-cache-evict-if-same (cache key entry)
   "Remove KEY from CACHE only if it still maps to ENTRY."
@@ -203,13 +204,23 @@ Traverses proper list tails iteratively at the same nesting depth."
         (cache-stamp-path (plan-call-resource call)))))
 
 (defun clone-cache-value (datum)
-  "Return a deep copy of mutable list, string, and vector structure in DATUM."
+  "Return a deep copy of mutable list, string, and vector structure in DATUM.
+Traverses list tails iteratively so flat lists do not consume stack proportional to length."
   (cond
     ((stringp datum) (copy-seq datum))
     ((vectorp datum) (map 'vector #'clone-cache-value datum))
     ((consp datum)
-     (cons (clone-cache-value (car datum))
-           (clone-cache-value (cdr datum))))
+     (let* ((head (cons (clone-cache-value (car datum)) nil))
+            (tail head)
+            (cur (cdr datum)))
+       (loop while (consp cur)
+             do (let ((cell (cons (clone-cache-value (car cur)) nil)))
+                  (setf (cdr tail) cell
+                        tail cell
+                        cur (cdr cur))))
+       (when cur
+         (setf (cdr tail) (clone-cache-value cur)))
+       head))
     (t datum)))
 
 (defun plan-cache-lookup (cache call spec)
@@ -260,15 +271,15 @@ Returns (values VALUE HIT-P)."
                    (when (and (eq eff :read-fs) spath)
                      (file-stamp spath :follow t)))))
       (unless (and (eq eff :read-fs) (not (stamp-safe-for-reuse-p st)))
-        (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
-                    (plan-cache-epoch cache)))
-              (stored (clone-cache-value value)))
-          (plan-cache-store-entry
-           cache ckey
-           (make-cache-entry
-            stored st ep
-            (+ (estimate-datum-bytes ckey *plan-cache-max-item-bytes*)
-               (estimate-datum-bytes stored *plan-cache-max-item-bytes*))))))))
+        (let ((ebytes (+ (estimate-datum-bytes ckey *plan-cache-max-item-bytes*)
+                         (estimate-datum-bytes value *plan-cache-max-item-bytes*))))
+          (unless (> ebytes *plan-cache-max-item-bytes*)
+            (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
+                        (plan-cache-epoch cache)))
+                  (stored (clone-cache-value value)))
+              (plan-cache-store-entry
+               cache ckey
+               (make-cache-entry stored st ep ebytes))))))))
   value)
 
 (defvar *kernel-plan-cache* (make-plan-cache)
@@ -297,14 +308,15 @@ Returns (values VALUE HIT-P)."
   "Store VALUE for KEY in CACHE validated by file STAMP of PATH."
   (declare (ignore path))
   (when (stamp-safe-for-reuse-p stamp)
-    (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
-                (plan-cache-epoch cache))))
-      (plan-cache-store-entry
-       cache key
-       (make-cache-entry
-        value stamp ep
-        (+ (estimate-datum-bytes key *plan-cache-max-item-bytes*)
-           (estimate-datum-bytes value *plan-cache-max-item-bytes*))))))
+    (let ((ebytes (+ (estimate-datum-bytes key *plan-cache-max-item-bytes*)
+                     (estimate-datum-bytes value *plan-cache-max-item-bytes*))))
+      (unless (> ebytes *plan-cache-max-item-bytes*)
+        (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
+                    (plan-cache-epoch cache)))
+              (stored (clone-cache-value value)))
+          (plan-cache-store-entry
+           cache key
+           (make-cache-entry stored stamp ep ebytes))))))
   value)
 
 (defun plan-cache-invalidate-kernel-path (path)
@@ -772,12 +784,15 @@ Returns (values VALUE HANDLED-P)."
          (local-ctx (make-plan-exec-ctx :max-bytes (and parent-ctx (plan-exec-ctx-max-bytes parent-ctx))))
          (triples (execute-scheduled-waves sub-compiled registry cache executors
                                            use-cache threads local-by-id local-ctx strict-par saw-world)))
+    ;; Charge serialized bytes of deduplicated alias outputs before committing recovery.
+    (dolist (ref (compiled-plan-refs sub-compiled))
+      (let* ((id (plan-ref-id ref))
+             (target (plan-ref-target-id ref))
+             (val (gethash target local-by-id)))
+        (record-exec-bytes local-ctx val)
+        (push (list id val :deduped) triples)))
     ;; Commit staged patches and results only after the subplan succeeds.
     (merge-exec-ctx parent-ctx local-ctx)
-    (dolist (ref (compiled-plan-refs sub-compiled))
-      (let ((id (plan-ref-id ref))
-            (target (plan-ref-target-id ref)))
-        (push (list id (gethash target local-by-id) :deduped) triples)))
     triples))
 
 (defun execute-wave-item (item registry cache executors use-cache threads by-id root ctx
@@ -906,9 +921,11 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
               (status (incf cache-hits))
               (t (incf executed)))))
     (dolist (ref (compiled-plan-refs compiled))
-      (let ((id (plan-ref-id ref))
-            (target (plan-ref-target-id ref)))
-        (setf (gethash id by-id) (gethash target by-id))
+      (let* ((id (plan-ref-id ref))
+             (target (plan-ref-target-id ref))
+             (val (gethash target by-id)))
+        (record-exec-bytes ctx val)
+        (setf (gethash id by-id) val)
         (push id ordered-ids)))
     (let ((results (loop for id in (nreverse ordered-ids)
                          collect (list :id id :value (gethash id by-id))))

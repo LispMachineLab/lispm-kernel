@@ -1012,7 +1012,16 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
                 (setf (aref waves 0) (append (aref waves 0) (list (list call nil nil inv-p))))
                 (vector-push-extend (list (list call nil nil inv-p)) waves))
             (multiple-value-bind (proxy spec)
-                (agent-call-algebra-proxy call root unsaved-files (not saw-barrier) editor-mutated-p)
+                (if (eq (agent-call-approval call) :ask)
+                    ;; Defer filesystem inspection until user approves the call.
+                    (values (lispm-kernel/plan:make-plan-call
+                             (agent-call-id call)
+                             (lispm-kernel/plan:op-spec-name *agent-opaque-op-spec*)
+                             '()
+                             :canonical-key (list :ask (agent-call-id call))
+                             :resource :all)
+                            *agent-opaque-op-spec*)
+                    (agent-call-algebra-proxy call root unsaved-files (not saw-barrier) editor-mutated-p))
               (let* ((eff (lispm-kernel/plan:op-spec-effect spec))
                      (ckey (lispm-kernel/plan:plan-call-canonical-key proxy))
                      (has-bracket (search "[[" (agent-call-input-json call)))
