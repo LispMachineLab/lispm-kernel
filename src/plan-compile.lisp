@@ -100,8 +100,8 @@
     (plan-batch (loop for m in (plan-batch-members node) sum (count-plan-calls m)))
     (plan-ref 0)))
 
-(defun check-effect-isolation (node registry &optional handled-effects)
-  "Enforce `call' vs `perform', `pure', `allow', `handle', `retry', and `fallback' laws."
+(defun check-effect-isolation (node registry &optional handled-frames)
+  "Enforce `call' vs `perform', `pure', `allow', `handle' compatibility, `retry', and `fallback' laws."
   (etypecase node
     (plan-call
      (let ((spec (find-op-spec (plan-call-op node) registry)))
@@ -116,18 +116,43 @@
             (error 'plan-effect-error
                    :left node
                    :reason (format nil "Pure operator ~S must use `call', not `perform'"
-                                   (plan-call-op node))))))))
-    (plan-par (dolist (c (plan-par-children node)) (check-effect-isolation c registry handled-effects)))
-    (plan-seq (dolist (c (plan-seq-children node)) (check-effect-isolation c registry handled-effects)))
+                                   (plan-call-op node)))))
+         (let* ((eff (op-spec-effect spec))
+                (frame (or (find eff (plan-call-handlers node) :key #'first :test #'eq)
+                           (find eff handled-frames :key #'first :test #'eq))))
+           (when frame
+             (destructuring-bind (_h-eff strategy config) frame
+               (declare (ignore _h-eff))
+               (ecase strategy
+                 (:mock
+                  (unless (value-matches-type-p config (op-spec-out-type spec))
+                    (error 'plan-type-error
+                           :op (plan-call-op node)
+                           :reason (format nil ":mock value ~S does not match output type ~S of ~S"
+                                           config (op-spec-out-type spec) (plan-call-op node)))))
+                 (:stage-patch
+                  (unless (value-matches-type-p t (op-spec-out-type spec))
+                    (error 'plan-type-error
+                           :op (plan-call-op node)
+                           :reason (format nil ":stage-patch returns boolean, incompatible with ~S of ~S"
+                                           (op-spec-out-type spec) (plan-call-op node)))))
+                 (:overlay
+                  (unless (member (plan-call-op node) '(:read-file :stat-file) :test #'eq)
+                    (error 'plan-effect-error
+                           :left node
+                           :reason (format nil ":overlay handler does not support ~S"
+                                           (plan-call-op node))))))))))))
+    (plan-par (dolist (c (plan-par-children node)) (check-effect-isolation c registry handled-frames)))
+    (plan-seq (dolist (c (plan-seq-children node)) (check-effect-isolation c registry handled-frames)))
     (plan-pure
-     (check-effect-isolation (plan-pure-body node) registry handled-effects)
+     (check-effect-isolation (plan-pure-body node) registry handled-frames)
      (let ((row (infer-effect-row (plan-pure-body node) :registry registry)))
        (unless (effect-row-empty-p row)
          (error 'plan-effect-error
                 :left node
                 :reason (format nil "PURE boundary violated by unhandled effects ~S" row)))))
     (plan-allow
-     (check-effect-isolation (plan-allow-body node) registry handled-effects)
+     (check-effect-isolation (plan-allow-body node) registry handled-frames)
      (let ((row (infer-effect-row (plan-allow-body node) :registry registry))
            (allowed (plan-allow-effects node)))
        (unless (effect-row-subset-p row allowed)
@@ -136,7 +161,8 @@
                 :reason (format nil "ALLOW ~S violated by effects ~S" allowed row)))))
     (plan-handle
      (let ((eff (plan-handle-effect node))
-           (strat (plan-handle-strategy node)))
+           (strat (plan-handle-strategy node))
+           (cfg (plan-handle-config node)))
        (when (and (eq strat :stage-patch) (not (eq eff :write-fs)))
          (error 'plan-effect-error
                 :left node
@@ -145,16 +171,17 @@
          (error 'plan-effect-error
                 :left node
                 :reason (format nil ":overlay handler only supports :read-fs, not ~S" eff)))
-       (check-effect-isolation (plan-handle-body node) registry (cons eff handled-effects))))
+       (check-effect-isolation (plan-handle-body node) registry
+                               (cons (list eff strat cfg) handled-frames))))
     (plan-retry
-     (check-effect-isolation (plan-retry-body node) registry handled-effects)
+     (check-effect-isolation (plan-retry-body node) registry handled-frames)
      (unless (all-calls-idempotent-p (plan-retry-body node) registry)
        (error 'plan-effect-error
               :left node
               :reason "RETRY requires all contained operations to be :idempotent"))
      (let* ((body (plan-retry-body node))
             (raw-row (infer-effect-row body :registry registry))
-            (body-row (remove-if (lambda (e) (member e handled-effects :test #'eq)) raw-row)))
+            (body-row (remove-if (lambda (e) (find e handled-frames :key #'first :test #'eq)) raw-row)))
        (when (and (some #'effect-write-p body-row)
                   (> (count-plan-calls body) 1))
          (error 'plan-effect-error
@@ -162,16 +189,16 @@
                 :reason (format nil "RETRY body composes multiple calls with unhandled write effects ~S (wrap in `handle' first)"
                                 body-row)))))
     (plan-fallback
-     (check-effect-isolation (plan-fallback-primary node) registry handled-effects)
-     (check-effect-isolation (plan-fallback-backup node) registry handled-effects)
+     (check-effect-isolation (plan-fallback-primary node) registry handled-frames)
+     (check-effect-isolation (plan-fallback-backup node) registry handled-frames)
      (let* ((raw-row (infer-effect-row (plan-fallback-primary node) :registry registry))
-            (primary-row (remove-if (lambda (e) (member e handled-effects :test #'eq)) raw-row)))
+            (primary-row (remove-if (lambda (e) (find e handled-frames :key #'first :test #'eq)) raw-row)))
        (when (some #'effect-write-p primary-row)
          (error 'plan-effect-error
                 :left node
                 :reason (format nil "FALLBACK primary has unhandled write effects ~S (wrap in `handle' first)"
                                 primary-row)))))
-    (plan-batch (dolist (m (plan-batch-members node)) (check-effect-isolation m registry handled-effects)))
+    (plan-batch (dolist (m (plan-batch-members node)) (check-effect-isolation m registry handled-frames)))
     (plan-ref nil)))
 
 ;;;; Static type, dataflow, and availability checking
@@ -484,30 +511,43 @@
   (loop for (k v) on args by #'cddr
         append (list k (canonical-key-value v))))
 
-(defun wire-safe-value (val)
-  "Deep-copy VAL for serialization, rendering `plan-arg-ref' into its S-expression."
+(defun wire-safe-value (val &optional charge-fn)
+  "Deep-copy VAL for serialization, rendering `plan-arg-ref' and charging bytes incrementally."
   (cond
-    ((plan-arg-ref-p val) (clone-plan-value (plan-arg-ref-sexp val)))
-    ((stringp val) (copy-seq val))
-    ((vectorp val) (map 'vector #'wire-safe-value val))
+    ((plan-arg-ref-p val)
+     (wire-safe-value (plan-arg-ref-sexp val) charge-fn))
+    ((stringp val)
+     (when charge-fn (funcall charge-fn (+ 2 (length val))))
+     (copy-seq val))
+    ((vectorp val)
+     (when charge-fn (funcall charge-fn (+ 2 (length val))))
+     (map 'vector (lambda (x) (wire-safe-value x charge-fn)) val))
     ((consp val)
-     (let* ((head (cons (wire-safe-value (car val)) nil))
+     (when charge-fn (funcall charge-fn 2))
+     (let* ((head (cons (wire-safe-value (car val) charge-fn) nil))
             (tail head)
             (cur (cdr val)))
        (loop while (consp cur)
-             do (let ((cell (cons (wire-safe-value (car cur)) nil)))
+             do (when charge-fn (funcall charge-fn 1))
+                (let ((cell (cons (wire-safe-value (car cur) charge-fn) nil)))
                   (setf (cdr tail) cell
                         tail cell
                         cur (cdr cur))))
        (when cur
-         (setf (cdr tail) (wire-safe-value cur)))
+         (setf (cdr tail) (wire-safe-value cur charge-fn)))
        head))
-    (t val)))
+    ((symbolp val)
+     (when charge-fn (funcall charge-fn (+ 2 (length (symbol-name val)))))
+     val)
+    (t
+     (when charge-fn (funcall charge-fn 8))
+     val)))
 
-(defun wire-safe-args (args)
-  "Convert ARGS into a wire-printable plist, deep-copying mutable values and rendering `plan-arg-ref'."
+(defun wire-safe-args (args &optional charge-fn)
+  "Convert ARGS into a wire-printable plist, deep-copying mutable values and charging CHARGE-FN."
   (loop for (k v) on args by #'cddr
-        append (list k (wire-safe-value v))))
+        do (when charge-fn (funcall charge-fn (+ 4 (length (symbol-name k)))))
+        append (list k (wire-safe-value v charge-fn))))
 
 (defun flatten-par-children (children)
   "Apply associativity law: (par (par a b) c) -> (par a b c)."
@@ -1040,45 +1080,71 @@ Signals `plan-type-error' if the combined graph contains a cycle."
 
 ;;;; S-expression serialization (wire-safe for Emacs)
 
-(defun plan-item-to-sexp (item)
+(defun plan-item-to-sexp (item &optional charge-fn)
   "Serialize executable wave ITEM to a wire-safe plist with isolated copies of mutable data."
   (etypecase item
     (plan-call
-     (list :kind (if (plan-call-effectful item) :perform :call)
-           :id (copy-seq (plan-call-id item))
-           :op (plan-call-op item)
-           :args (wire-safe-args (plan-call-args item))
-           :resource (clone-plan-value (plan-call-resource item))))
+     (let ((id (plan-call-id item)))
+       (when charge-fn (funcall charge-fn (+ 40 (length id))))
+       (list :kind (if (plan-call-effectful item) :perform :call)
+             :id (copy-seq id)
+             :op (plan-call-op item)
+             :args (wire-safe-args (plan-call-args item) charge-fn)
+             :resource (wire-safe-value (plan-call-resource item) charge-fn))))
     (plan-batch
+     (when charge-fn (funcall charge-fn 32))
      (list :kind :batch
            :op (plan-batch-op item)
            :merge-group (plan-batch-merge-group item)
-           :members (mapcar #'plan-item-to-sexp (plan-batch-members item))))
+           :members (mapcar (lambda (m) (plan-item-to-sexp m charge-fn))
+                            (plan-batch-members item))))
     (plan-retry
+     (when charge-fn (funcall charge-fn 24))
      (list :kind :retry
            :max (plan-retry-max-attempts item)
-           :body (plan-item-to-sexp (plan-retry-body item))))
+           :body (plan-item-to-sexp (plan-retry-body item) charge-fn)))
     (plan-fallback
+     (when charge-fn (funcall charge-fn 24))
      (list :kind :fallback
-           :primary (plan-item-to-sexp (plan-fallback-primary item))
-           :backup (plan-item-to-sexp (plan-fallback-backup item))))
+           :primary (plan-item-to-sexp (plan-fallback-primary item) charge-fn)
+           :backup (plan-item-to-sexp (plan-fallback-backup item) charge-fn)))
     (plan-par
+     (when charge-fn (funcall charge-fn 16))
      (list :kind :par
-           :children (mapcar #'plan-item-to-sexp (plan-par-children item))))
+           :children (mapcar (lambda (c) (plan-item-to-sexp c charge-fn))
+                             (plan-par-children item))))
     (plan-seq
+     (when charge-fn (funcall charge-fn 16))
      (list :kind :seq
-           :children (mapcar #'plan-item-to-sexp (plan-seq-children item))))))
+           :children (mapcar (lambda (c) (plan-item-to-sexp c charge-fn))
+                             (plan-seq-children item))))))
 
-(defun compiled-plan-to-sexp (plan)
-  "Serialize COMPILED-PLAN to an isolated plain plist readable by Emacs."
-  (list :root (copy-seq (compiled-plan-root plan))
-        :effect-row (copy-list (compiled-plan-effect-row plan))
-        :stats (copy-list (compiled-plan-stats plan))
-        :refs (mapcar (lambda (r)
-                        (list :id (copy-seq (plan-ref-id r))
-                              :target-id (copy-seq (plan-ref-target-id r))))
-                      (compiled-plan-refs plan))
-        :waves (mapcar (lambda (w)
-                         (list :index (plan-wave-index w)
-                               :items (mapcar #'plan-item-to-sexp (plan-wave-items w))))
-                       (compiled-plan-waves plan))))
+(defun compiled-plan-to-sexp (plan &key max-bytes)
+  "Serialize COMPILED-PLAN to an isolated plain plist readable by Emacs, enforcing MAX-BYTES incrementally."
+  (let* ((acc 0)
+         (charge (when max-bytes
+                   (lambda (n)
+                     (incf acc n)
+                     (when (> acc max-bytes)
+                       (error 'plan-budget-error
+                              :reason (format nil "Compiled plan response exceeds ~D-byte wire budget"
+                                              max-bytes)))))))
+    (when charge
+      (funcall charge (+ 64 (length (compiled-plan-root plan)))))
+    (list :root (copy-seq (compiled-plan-root plan))
+          :effect-row (copy-list (compiled-plan-effect-row plan))
+          :stats (copy-list (compiled-plan-stats plan))
+          :refs (mapcar (lambda (r)
+                          (let ((id (plan-ref-id r))
+                                (tid (plan-ref-target-id r)))
+                            (when charge
+                              (funcall charge (+ 24 (length id) (length tid))))
+                            (list :id (copy-seq id)
+                                  :target-id (copy-seq tid))))
+                        (compiled-plan-refs plan))
+          :waves (mapcar (lambda (w)
+                           (when charge (funcall charge 24))
+                           (list :index (plan-wave-index w)
+                                 :items (mapcar (lambda (it) (plan-item-to-sexp it charge))
+                                                (plan-wave-items w))))
+                         (compiled-plan-waves plan)))))

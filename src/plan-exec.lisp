@@ -1070,12 +1070,13 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
         (setf (gethash id by-id) val)
         (push id ordered-ids)))
     (let* ((results (loop for id in (nreverse ordered-ids)
-                          collect (list :id id :value (gethash id by-id))))
+                          collect (list :id (copy-seq id) :value (gethash id by-id))))
            (cstats (compiled-plan-stats compiled))
            (response
              (list :ok t
-                   :effect-row (compiled-plan-effect-row compiled)
-                   :staged-patches (nreverse (copy-list (plan-exec-ctx-staged-patches ctx)))
+                   :effect-row (copy-list (compiled-plan-effect-row compiled))
+                   :staged-patches (mapcar #'clone-plan-value
+                                           (nreverse (copy-list (plan-exec-ctx-staged-patches ctx))))
                    :results results
                    :stats (list :original-calls (getf cstats :original-calls 0)
                                 :executed executed
@@ -1148,7 +1149,7 @@ Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMEN
                (compiled (compile-plan plan :root eff-root
                                        :strict-par (and strict-par t)))
                (_ (verify-wire-plan-executable compiled))
-               (payload (compiled-plan-to-sexp compiled)))
+               (payload (compiled-plan-to-sexp compiled :max-bytes *plan-max-wire-bytes*)))
           (declare (ignore _))
           (when (> (estimate-datum-bytes payload *plan-max-wire-bytes*) *plan-max-wire-bytes*)
             (error 'plan-budget-error

@@ -309,7 +309,12 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                    (setq hit t))
                   ((member arg '("-o" "+o" "-O" "+O" "--rcfile" "--init-file"))
                    (pop tail))
-                  ((string-prefix-p "-" arg) nil)
+                  ((and (or (string-prefix-p "-" arg) (string-prefix-p "+" arg))
+                        (not (string-prefix-p "--" arg))
+                        (> (length arg) 1)
+                        (memq (aref arg (1- (length arg))) '(?o ?O)))
+                   (pop tail))
+                  ((or (string-prefix-p "-" arg) (string-prefix-p "+" arg)) nil)
                   (t (setq tail nil)))))
              hit)))))
 
