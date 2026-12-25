@@ -783,6 +783,22 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
                  ;; Simulate Emacs performing the edit on disk, then replying :ok.
                  (write-file target "version-2")
                  (send kernel (message-string `(agent-effect-reply "s-wave" ,(third eff) :ok "edited"))))
+               ;; After an editor mutation, subsequent read_file routes to Emacs so unsaved
+               ;; buffer edits cannot be shadowed by stale disk contents.
+               (let* ((msgs2 (await collector
+                                    (lambda (ms)
+                                      (some (lambda (m)
+                                              (and (eq (first m) :editor-effect-request)
+                                                   (equal (second m) "s-wave")
+                                                   (equal (getf (fifth m) :call-id) "r2")))
+                                            ms))))
+                      (eff2 (find-if (lambda (m)
+                                       (and (eq (first m) :editor-effect-request)
+                                            (equal (second m) "s-wave")
+                                            (equal (getf (fifth m) :call-id) "r2")))
+                                     msgs2)))
+                 (is (not (null eff2)))
+                 (send kernel (message-string `(agent-effect-reply "s-wave" ,(third eff2) :ok "version-2"))))
                (let* ((done-msgs (await collector
                                         (lambda (ms) (some (lambda (m) (turn-event-p m "s-wave" :turn-done)) ms))))
                       (done-ev (find-if (lambda (m) (turn-event-p m "s-wave" :turn-done)) done-msgs))

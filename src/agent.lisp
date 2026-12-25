@@ -227,12 +227,20 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
 
 (defun agent-settle-call (mgr actor call result-str is-error)
   "Record outcome of CALL and its deduplicated dependents, then advance wave."
-  (when (agent-actor-turn actor)
-    (agent-invalidate-cache-for-call actor call)
-    (agent-record-call-settlement mgr actor call result-str is-error)
-    (dolist (dep (agent-call-dependents call))
-      (agent-record-call-settlement mgr actor dep result-str is-error))
-    (agent-maybe-finish-wave mgr actor)))
+  (let ((turn (agent-actor-turn actor)))
+    (when turn
+      (agent-invalidate-cache-for-call actor call)
+      (when (and (not is-error)
+                 (eq (agent-call-host call) :editor)
+                 (member (lispm-kernel/plan:op-spec-effect
+                          (agent-tool-plan-spec (agent-call-name call)))
+                         '(:write-fs :write-editor :world)
+                         :test #'eq))
+        (setf (agent-turn-editor-mutated-p turn) t))
+      (agent-record-call-settlement mgr actor call result-str is-error)
+      (dolist (dep (agent-call-dependents call))
+        (agent-record-call-settlement mgr actor dep result-str is-error))
+      (agent-maybe-finish-wave mgr actor))))
 
 (defun agent-dispatch-kernel-tool (mgr actor call)
   "Execute kernel-hosted CALL via `P_scheduler' without blocking Emacs."
@@ -320,8 +328,14 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
 
 (defun agent-dispatch-call (mgr actor call)
   "Dispatch approved CALL to either `:kernel' (unless editor fallback) or `:editor'."
-  (let ((turn (agent-actor-turn actor)))
+  (let* ((turn (agent-actor-turn actor))
+         (stale-fs-read-p
+           (and (agent-turn-editor-mutated-p turn)
+                (eq (lispm-kernel/plan:op-spec-effect
+                     (agent-tool-plan-spec (agent-call-name call)))
+                    :read-fs))))
     (if (and (eq (agent-call-host call) :kernel)
+             (not stale-fs-read-p)
              (not (agent-call-needs-editor-p
                    (agent-actor-root actor)
                    (agent-turn-unsaved-files turn)

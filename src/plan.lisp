@@ -108,6 +108,11 @@
     (check-type field arg-spec))
   (dolist (prop algebra)
     (check-type prop algebra-prop))
+  (when (and (member :pure algebra :test #'eq)
+             (not (eq effect :pure)))
+    (error 'plan-validation-error
+           :reason (format nil "Operator ~S declares :pure algebra with non-pure effect ~S"
+                           name effect)))
   (%make-op-spec :name name
                  :in-schema (copy-list in-schema)
                  :out-type out-type
@@ -194,14 +199,26 @@
         ((and (consp res) (eq (car res) :prefix) (stringp (cadr res))) (cadr res))
         (t nil)))
 
+(defvar *plan-fs-id-cache* nil
+  "Optional per-compile hash table mapping path strings to `(DEV . INODE)' or `:missing'.")
+
+(defparameter *plan-max-path-bytes* 4096
+  "Maximum permitted byte length of a single normalized plan path argument.")
+
 (defun resolve-disk-path-with-ancestor (path)
-  "Resolve existing symlink aliases in PATH using native namestrings, walking up ancestors."
+  "Resolve existing symlink aliases in PATH using native namestrings, walking up ancestors.
+Returns `:dangling' when PATH or an ancestor is a dangling symlink."
   (if (not (stringp path))
       path
       (let ((cur (string-right-trim "/" path))
             (suffix '()))
         (when (string= cur "") (setf cur "/"))
         (loop
+          (let ((lst (ignore-errors (sb-posix:lstat cur))))
+            (when (and lst
+                       (sb-posix:s-islnk (sb-posix:stat-mode lst))
+                       (null (ignore-errors (sb-posix:stat cur))))
+              (return :dangling)))
           (let* ((pn (ignore-errors (sb-ext:parse-native-namestring cur)))
                  (real (and pn (ignore-errors (probe-file pn)))))
             (when real
@@ -225,19 +242,32 @@
 
 (defun resolve-disk-resource (res)
   "Resolve existing filesystem symlink aliases in RES, including ancestors of new paths."
-  (cond ((stringp res) (resolve-disk-path-with-ancestor res))
+  (cond ((stringp res)
+         (let ((resolved (resolve-disk-path-with-ancestor res)))
+           (if (eq resolved :dangling) :all resolved)))
         ((and (consp res) (eq (car res) :prefix) (stringp (cadr res)))
-         (list :prefix (resolve-disk-path-with-ancestor (cadr res))))
+         (let ((resolved (resolve-disk-path-with-ancestor (cadr res))))
+           (if (eq resolved :dangling) :all (list :prefix resolved))))
         (t res)))
+
+(defun cached-file-dev-inode (path)
+  "Return `(DEV . INODE)' for existing PATH or `:missing', using `*plan-fs-id-cache*' when bound."
+  (if *plan-fs-id-cache*
+      (multiple-value-bind (val found-p) (gethash path *plan-fs-id-cache*)
+        (if found-p
+            val
+            (let* ((st (file-stamp path :follow t))
+                   (id (if st (cons (stamp-device st) (stamp-inode st)) :missing)))
+              (setf (gethash path *plan-fs-id-cache*) id))))
+      (let ((st (file-stamp path :follow t)))
+        (if st (cons (stamp-device st) (stamp-inode st)) :missing))))
 
 (defun same-existing-file-p (path-a path-b)
   "Return true when PATH-A and PATH-B both exist and share device and inode (hard links)."
   (when (and (stringp path-a) (stringp path-b))
-    (let ((sa (file-stamp path-a :follow t))
-          (sb (file-stamp path-b :follow t)))
-      (and sa sb
-           (= (stamp-inode sa) (stamp-inode sb))
-           (= (stamp-device sa) (stamp-device sb))))))
+    (let ((ia (cached-file-dev-inode path-a))
+          (ib (cached-file-dev-inode path-b)))
+      (and (consp ia) (consp ib) (equal ia ib)))))
 
 (defun resources-overlap-p (res-a res-b &key check-disk)
   "Return true when resource keys RES-A and RES-B may alias.
@@ -411,12 +441,22 @@ Only performs filesystem device/inode hard-link checks when CHECK-DISK is non-ni
 (declaim (ftype (function (plan-call op-spec plan-call op-spec) boolean)
                 calls-conflict-p calls-commute-p))
 
+(defun effective-call-effect (call spec)
+  "Return the effective effect of CALL after lexical `:mock' handler discharge."
+  (let* ((eff (op-spec-effect spec))
+         (handler (find eff (plan-call-handlers call) :key #'first :test #'eq)))
+    (if (and handler (eq (second handler) :mock))
+        :pure
+        eff)))
+
 (defun calls-conflict-p (call-a spec-a call-b spec-b)
   "Return true when CALL-A and CALL-B cannot safely execute in parallel."
-  (let ((eff-a (op-spec-effect spec-a))
-        (eff-b (op-spec-effect spec-b)))
+  (let ((eff-a (effective-call-effect call-a spec-a))
+        (eff-b (effective-call-effect call-b spec-b)))
     (cond
-      ((or (op-pure-p spec-a) (op-pure-p spec-b)) nil)
+      ((or (eq eff-a :pure) (eq eff-b :pure)
+           (op-pure-p spec-a) (op-pure-p spec-b))
+       nil)
       ((or (effect-barrier-p eff-a) (effect-barrier-p eff-b)) t)
       ((not (eq (effect-domain eff-a) (effect-domain eff-b))) nil)
       ((and (not (effect-write-p eff-a)) (not (effect-write-p eff-b))) nil)
@@ -435,6 +475,9 @@ Only performs filesystem device/inode hard-link checks when CHECK-DISK is non-ni
 
 (defun normalize-plan-path (root raw)
   "Resolve RAW path against ROOT lexically without filesystem side effects."
+  (when (and (stringp raw) (> (length raw) *plan-max-path-bytes*))
+    (error 'plan-validation-error
+           :reason (format nil "Path exceeds ~D-character limit" *plan-max-path-bytes*)))
   (let* ((base (if (and (stringp root) (plusp (length root))) root "."))
          (joined (if (and (plusp (length raw)) (char= (char raw 0) #\/))
                      raw
@@ -443,6 +486,10 @@ Only performs filesystem device/inode hard-link checks when CHECK-DISK is non-ni
                          (concatenate 'string (string-right-trim "/" base) "/" raw))))
          (abs-p (and (plusp (length joined)) (char= (char joined 0) #\/)))
          (stack '()))
+    (when (> (length joined) (* 2 *plan-max-path-bytes*))
+      (error 'plan-validation-error
+             :reason (format nil "Resolved path exceeds ~D-character limit"
+                             (* 2 *plan-max-path-bytes*))))
     (loop for start = 0 then (and sep (1+ sep))
           for sep = (and start (position #\/ joined :start start))
           while start

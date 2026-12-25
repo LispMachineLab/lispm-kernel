@@ -267,16 +267,17 @@
              (flet ((await-done (req-id)
                       (let ((deadline (+ (get-internal-real-time)
                                          (* 5 internal-time-units-per-second))))
-                        (sb-thread:with-mutex (lock)
-                          (loop for msg = (find-if (lambda (m)
-                                                     (and (consp m)
-                                                          (eq (first m) :done)
-                                                          (eql (second m) req-id)))
-                                                   out)
-                                when msg do (return msg)
-                                when (>= (get-internal-real-time) deadline)
-                                  do (return nil)
-                                do (sb-thread:condition-wait condvar lock :timeout 0.1))))))
+                        (loop
+                          (let ((msg (sb-thread:with-mutex (lock)
+                                       (find-if (lambda (m)
+                                                  (and (consp m)
+                                                       (eq (first m) :done)
+                                                       (eql (second m) req-id)))
+                                                out))))
+                            (when msg (return msg))
+                            (when (>= (get-internal-real-time) deadline)
+                              (return nil))
+                            (sleep 0.005))))))
                     (lispm-kernel:handle-message
                      kernel
                      `(:submit 0 :plan-compile

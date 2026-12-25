@@ -750,7 +750,8 @@ Signals `plan-type-error' if the combined graph contains a cycle."
 
 (defun compile-canonical-node (canon root registry strict-par effect-row &optional initial-world)
   "Schedule canonicalized CANON into waves, apply CSE alias rewriting and batch fusion."
-  (let* ((seq-edges (make-hash-table :test #'eq))
+  (let* ((*plan-fs-id-cache* (or *plan-fs-id-cache* (make-hash-table :test #'equal)))
+         (seq-edges (make-hash-table :test #'eq))
          (flat-items (collect-seq-items-and-edges canon seq-edges))
          (raw-waves (schedule-items flat-items seq-edges registry strict-par initial-world))
          (seen (make-hash-table :test #'equal))

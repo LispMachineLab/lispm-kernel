@@ -676,6 +676,7 @@ editor and unknown tools route to `:editor' with `:ask'."
   (pending-waves '() :type list)
   (calls-by-id (make-hash-table :test 'equal) :read-only t)
   (effects-by-id (make-hash-table :test 'eql) :read-only t)
+  (editor-mutated-p nil :type boolean)
   (dispatching nil :type boolean))
 
 (defstruct (agent-actor (:constructor %make-agent-actor (session owner-id))
@@ -869,9 +870,11 @@ editor and unknown tools route to `:editor' with `:ask'."
                   ((string= tool-name "search_files") :search-files)
                   ((string= tool-name "read_buffer") :read-buffer)
                   ((string= tool-name "list_buffers") :list-buffers)
-                  ;; edit_file/write_file also mutate visiting Emacs buffers, so treat as :world barriers.
-                  ((or (string= tool-name "edit_file") (string= tool-name "write_file")) nil)
-                  ((string= tool-name "edit_buffer") :edit-buffer)
+                  ;; edit_file/write_file/edit_buffer can mutate visiting buffers and disk, so treat as :world barriers.
+                  ((or (string= tool-name "edit_file")
+                       (string= tool-name "write_file")
+                       (string= tool-name "edit_buffer"))
+                   nil)
                   ((or (string= tool-name "run_shell") (string= tool-name "workspace_cmd"))
                    :run-shell)
                   ((string= tool-name "eval_elisp") :eval-elisp)

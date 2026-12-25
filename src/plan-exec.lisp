@@ -554,25 +554,54 @@ Returns (values VALUE HANDLED-P)."
                 st)
         (values (list :exists nil) nil))))
 
-(defun exec-list-dir-op (args)
-  "Return (values NAMES STAMP) for directory `:path', failing if unreadable."
+(defun exec-list-dir-op (args &optional ctx)
+  "Return (values NAMES STAMP) for directory `:path', respecting wire budget and checkpoints."
   (let* ((path (getf args :path))
          (st (file-stamp path :follow t)))
     (unless (and st (eq (stamp-kind st) :directory))
       (error 'plan-effect-error :reason (format nil "Cannot list directory: ~A" path)))
-    (multiple-value-bind (names _undecodable ok) (directory-names path)
-      (declare (ignore _undecodable))
-      (unless ok
+    (let* ((cap (if (and ctx (plan-exec-ctx-max-bytes ctx))
+                    (max 0 (- (plan-exec-ctx-max-bytes ctx)
+                              (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+                                (plan-exec-ctx-acc-bytes ctx))))
+                    *plan-max-wire-bytes*))
+           (directory (handler-case (sb-posix:opendir path)
+                        ((or sb-posix:syscall-error file-error sb-int:character-encoding-error)
+                         () nil))))
+      (when (or (null directory) (sb-alien:null-alien directory))
         (error 'plan-effect-error :reason (format nil "Cannot open directory: ~A" path)))
-      (values (sort (copy-list names) #'string<) st))))
+      (unwind-protect
+           (let ((names '())
+                 (count 0)
+                 (est-bytes 4))
+             (declare (type fixnum count))
+             (loop
+               (when (zerop (logand count 255))
+                 (checkpoint))
+               (let ((entry (handler-case (sb-posix:readdir directory)
+                              (sb-posix:syscall-error () nil))))
+                 (when (or (null entry) (sb-alien:null-alien entry))
+                   (return))
+                 (incf count)
+                 (let ((name (handler-case (sb-posix:dirent-name entry)
+                               ((or sb-int:character-decoding-error sb-posix:syscall-error)
+                                () nil))))
+                   (when (and name (string/= name ".") (string/= name ".."))
+                     (incf est-bytes (+ 2 (estimate-string-wire-bytes name cap)))
+                     (when (> est-bytes cap)
+                       (error 'plan-effect-error
+                              :reason (format nil "Directory listing exceeds ~D-byte wire budget" cap)))
+                     (push name names)))))
+             (values (sort names #'string<) st))
+        (sb-posix:closedir directory)))))
 
-(defun run-builtin-op (op args)
+(defun run-builtin-op (op args &optional ctx)
   "Execute built-in kernel OP on ARGS; return (values VALUE OBSERVED-STAMP)."
   (case op
     (:echo (values (getf args :value) nil))
     (:read-file (exec-read-file-op args))
     (:stat-file (exec-stat-file-op args))
-    (:list-dir (exec-list-dir-op args))
+    (:list-dir (exec-list-dir-op args ctx))
     (otherwise
      (error 'plan-effect-error
             :reason (format nil "No kernel executor registered for operator ~S" op)))))
@@ -647,6 +676,11 @@ Returns (values VALUE HANDLED-P)."
     (multiple-value-bind (hval handled-p)
         (try-apply-effect-handler effective spec ctx root)
       (when handled-p
+        (unless (value-matches-type-p hval (op-spec-out-type spec))
+          (error 'plan-type-error
+                 :op op
+                 :reason (format nil "Handler result ~S does not match output type ~S of ~S"
+                                 hval (op-spec-out-type spec) op)))
         (record-exec-bytes ctx hval)
         (return-from execute-single-call (values (plan-call-id effective) hval nil))))
     (unless custom
@@ -663,7 +697,7 @@ Returns (values VALUE HANDLED-P)."
     (multiple-value-bind (value observed-stamp)
         (if custom
             (values (funcall custom (plan-call-args effective)) nil)
-            (run-builtin-op op (plan-call-args effective)))
+            (run-builtin-op op (plan-call-args effective) ctx))
       (unless (value-matches-type-p value (op-spec-out-type spec))
         (error 'plan-type-error
                :op op
@@ -745,12 +779,13 @@ Returns (values VALUE HANDLED-P)."
        (list (list id val cached-p))))
     (plan-batch
      (let* ((op (plan-batch-op item))
-            (members (mapcar (lambda (c) (resolve-plan-call c by-id root registry))
-                             (plan-batch-members item)))
+            (raw-members (plan-batch-members item))
             (batch-key (cons :batch op))
             (batch-fn (and executors (gethash batch-key executors))))
        (if batch-fn
-           (let ((vals (funcall batch-fn (mapcar #'plan-call-args members))))
+           (let* ((members (mapcar (lambda (c) (resolve-plan-call c by-id root registry))
+                                   raw-members))
+                  (vals (funcall batch-fn (mapcar #'plan-call-args members))))
              (unless (and (listp vals) (= (length vals) (length members)))
                (error 'plan-effect-error
                       :reason (format nil "Batch executor for ~S returned ~D results for ~D members"
@@ -769,15 +804,15 @@ Returns (values VALUE HANDLED-P)."
                (parallel-map
                 (lambda (call)
                   (multiple-value-bind (id val cached-p)
-                      (execute-single-call call registry cache executors use-cache nil root ctx)
+                      (execute-single-call call registry cache executors use-cache by-id root ctx)
                     (list id val cached-p)))
-                members
+                raw-members
                 :threads threads)
                (mapcar (lambda (call)
                          (multiple-value-bind (id val cached-p)
-                             (execute-single-call call registry cache executors use-cache nil root ctx)
+                             (execute-single-call call registry cache executors use-cache by-id root ctx)
                            (list id val cached-p)))
-                       members)))))
+                       raw-members)))))
     (plan-retry
      (let ((max-n (plan-retry-max-attempts item))
            (body (plan-retry-body item)))
