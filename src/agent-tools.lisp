@@ -677,7 +677,8 @@ editor and unknown tools route to `:editor' with `:ask'."
 (defstruct (agent-turn (:constructor make-agent-turn
                         (id url headers max-steps auto-continue body-json unsaved-files
                          &optional (root ".") (env '()) (experimental-plan nil)
-                                   (tool-policies '()) (dialect :anthropic) (curl "curl")))
+                                   (tool-policies '()) (dialect :anthropic) (curl "curl")
+                                   (batch-editor-reads nil)))
                        (:copier nil))
   "Transient active turn state, released cleanly upon returning to `:idle'."
   (id "" :type string :read-only t)
@@ -694,6 +695,7 @@ editor and unknown tools route to `:editor' with `:ask'."
   (tool-policies '() :type list :read-only t)
   (dialect :anthropic :type (member :anthropic :openai) :read-only t)
   (curl "curl" :type string :read-only t)
+  (batch-editor-reads nil :type boolean :read-only t)
   (stream-job-id nil :type (or null integer))
   (decoder nil)
   (text-chunks '() :type list)

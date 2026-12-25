@@ -85,6 +85,21 @@
     (plan-batch (every (lambda (m) (all-calls-idempotent-p m registry)) (plan-batch-members node)))
     (plan-ref t)))
 
+(defun count-plan-calls (node)
+  "Return the number of `plan-call' leaves inside NODE."
+  (etypecase node
+    (plan-call 1)
+    (plan-par (loop for c in (plan-par-children node) sum (count-plan-calls c)))
+    (plan-seq (loop for c in (plan-seq-children node) sum (count-plan-calls c)))
+    (plan-pure (count-plan-calls (plan-pure-body node)))
+    (plan-allow (count-plan-calls (plan-allow-body node)))
+    (plan-handle (count-plan-calls (plan-handle-body node)))
+    (plan-retry (count-plan-calls (plan-retry-body node)))
+    (plan-fallback (+ (count-plan-calls (plan-fallback-primary node))
+                      (count-plan-calls (plan-fallback-backup node))))
+    (plan-batch (loop for m in (plan-batch-members node) sum (count-plan-calls m)))
+    (plan-ref 0)))
+
 (defun check-effect-isolation (node registry &optional handled-effects)
   "Enforce `call' vs `perform', `pure', `allow', `handle', `retry', and `fallback' laws."
   (etypecase node
@@ -136,7 +151,16 @@
      (unless (all-calls-idempotent-p (plan-retry-body node) registry)
        (error 'plan-effect-error
               :left node
-              :reason "RETRY requires all contained operations to be :idempotent")))
+              :reason "RETRY requires all contained operations to be :idempotent"))
+     (let* ((body (plan-retry-body node))
+            (raw-row (infer-effect-row body :registry registry))
+            (body-row (remove-if (lambda (e) (member e handled-effects :test #'eq)) raw-row)))
+       (when (and (some #'effect-write-p body-row)
+                  (> (count-plan-calls body) 1))
+         (error 'plan-effect-error
+                :left node
+                :reason (format nil "RETRY body composes multiple calls with unhandled write effects ~S (wrap in `handle' first)"
+                                body-row)))))
     (plan-fallback
      (check-effect-isolation (plan-fallback-primary node) registry handled-effects)
      (check-effect-isolation (plan-fallback-backup node) registry handled-effects)
@@ -364,11 +388,16 @@
                                :op op :field key
                                :reason (format nil "Output type ~S of ~S is not assignable to ~S (~S)"
                                                src-type tid key (arg-spec-type field)))))))
-              (unless (value-matches-type-p val (arg-spec-type field))
-                (error 'plan-type-error
-                       :op op :field key
-                       :reason (format nil "Expected ~S for ~S, got ~S"
-                                       (arg-spec-type field) key val)))))))
+              (progn
+                (unless (value-matches-type-p val (arg-spec-type field))
+                  (error 'plan-type-error
+                         :op op :field key
+                         :reason (format nil "Expected ~S for ~S, got ~S"
+                                         (arg-spec-type field) key val)))
+                (when (and (eq op :read-file) (eq key :limit) (> val 2000))
+                  (error 'plan-type-error
+                         :op op :field key
+                         :reason (format nil ":limit ~D exceeds maximum supported limit 2000" val))))))))
     (loop for (k nil) on args by #'cddr
           unless (find k schema :key #'arg-spec-key :test #'eq)
             do (error 'plan-type-error
@@ -855,7 +884,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                   (let* ((spec (find-op-spec (plan-call-op item) registry))
                          (eff (op-spec-effect spec))
                          (ckey (plan-call-canonical-key item))
-                         (fs-after-world (and saw-world (eq eff :read-fs)))
+                         (fs-after-world (and saw-world (eq (effect-domain eff) :fs)))
                          (volatile-read
                            (and (eq eff :read-fs)
                                 (not (find :read-fs (plan-call-handlers item) :key #'first :test #'eq))

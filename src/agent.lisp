@@ -564,7 +564,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                       (push (cons dep nil) expanded))))))))
                         (setf wave-entries (nreverse expanded)))
                       (let* ((batch-enabled (and (agent-turn-experimental-plan turn)
-                                                 (agent-actor-batch-editor-reads actor)))
+                                                 (agent-turn-batch-editor-reads turn)))
                              (batch-calls
                                (when batch-enabled
                                  (loop for (call . inv-p) in wave-entries
@@ -750,7 +750,8 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                      (agent-actor-experimental-plan actor) t)
                                 (copy-tree (agent-actor-tool-policies actor))
                                 (agent-actor-dialect actor)
-                                (copy-seq (agent-actor-curl actor)))))
+                                (copy-seq (agent-actor-curl actor))
+                                (and (agent-actor-batch-editor-reads actor) t))))
     (setf (agent-actor-turn actor) turn)
     (agent-emit-turn-event mgr actor (list :turn-id turn-id :step 1 :type :turn-started))
     (agent-start-http-step mgr actor)))
@@ -844,10 +845,12 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                   (agent-maybe-finish-wave mgr actor))
                 (let ((call (gethash (agent-effect-call-id eff) (agent-turn-calls-by-id turn))))
                   (when (and call (eq (agent-call-status call) :awaiting-effect))
-                    (when (eq status :cancelled)
+                    (when (member status '(:cancelled :timeout) :test #'eq)
                       (agent-abort-on-unconfirmed-mutation
                        mgr actor turn eff
-                       "ABORTED: prior editor mutation was cancelled without confirmed completion."))
+                       (if (eq status :timeout)
+                           "ABORTED: prior editor mutation timed out without confirmed completion."
+                           "ABORTED: prior editor mutation was cancelled without confirmed completion.")))
                     (agent-settle-call mgr actor call
                                        (agent-coerce-effect-text result)
                                        (not (eq status :ok))))))))))))
