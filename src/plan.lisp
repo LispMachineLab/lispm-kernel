@@ -324,11 +324,20 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
 
 (defun path-fold-key (s)
   "Return full Unicode case-folded and NFD-normalized key for filesystem path string S."
-  (if (every (lambda (ch) (< (char-code ch) 128)) s)
-      (string-downcase s)
-      (sb-unicode:normalize-string
-       (sb-unicode:casefold (sb-unicode:normalize-string s :nfd))
-       :nfd)))
+  (let ((cache-key (and *plan-fs-id-cache* (cons :fold s))))
+    (when cache-key
+      (multiple-value-bind (hit found-p) (gethash cache-key *plan-fs-id-cache*)
+        (when found-p
+          (return-from path-fold-key hit))))
+    (let ((folded
+            (if (every (lambda (ch) (< (char-code ch) 128)) s)
+                (string-downcase s)
+                (sb-unicode:normalize-string
+                 (sb-unicode:casefold (sb-unicode:normalize-string s :nfd))
+                 :nfd))))
+      (when cache-key
+        (setf (gethash cache-key *plan-fs-id-cache*) folded))
+      folded)))
 
 (defun path-prefix-ci-p (prefix path)
   "Case- and Unicode-normalization-insensitive counterpart of `path-prefix-p'."

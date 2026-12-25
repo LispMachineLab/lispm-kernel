@@ -167,7 +167,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
   "Launch the current step's `:http-stream' job for ACTOR cleanly."
   (let ((turn (agent-actor-turn actor)))
     (setf (agent-actor-state actor) :streaming
-          (agent-turn-decoder turn) (make-sse-decoder (agent-actor-dialect actor))
+          (agent-turn-decoder turn) (make-sse-decoder (agent-turn-dialect turn))
           (agent-turn-text-chunks turn) '()
           (agent-turn-thinking-chunks turn) '()
           (agent-turn-tools turn) '())
@@ -175,8 +175,8 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
     (let* ((input (list :url (agent-turn-url turn)
                         :headers (agent-turn-headers turn)
                         :body (agent-turn-body-json turn)
-                        :curl (agent-actor-curl actor)
-                        :env (agent-actor-env actor)))
+                        :curl (agent-turn-curl turn)
+                        :env (agent-turn-env turn)))
            (job-id nil))
       (setf job-id
             (agent-submit-job
@@ -437,7 +437,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
             (t
              (handler-case
                  (let ((next-body (agent-append-next-turn-body
-                                   (agent-actor-dialect actor)
+                                   (agent-turn-dialect turn)
                                    (agent-turn-body-json turn)
                                    blocks records)))
                    (incf (agent-turn-step turn))
@@ -748,7 +748,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                 (agent-actor-root actor) (copy-list (agent-actor-env actor))
                                 (and *experimental-plan*
                                      (agent-actor-experimental-plan actor) t)
-                                (copy-tree (agent-actor-tool-policies actor)))))
+                                (copy-tree (agent-actor-tool-policies actor))
+                                (agent-actor-dialect actor)
+                                (copy-seq (agent-actor-curl actor)))))
     (setf (agent-actor-turn actor) turn)
     (agent-emit-turn-event mgr actor (list :turn-id turn-id :step 1 :type :turn-started))
     (agent-start-http-step mgr actor)))
@@ -842,9 +844,32 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                   (agent-maybe-finish-wave mgr actor))
                 (let ((call (gethash (agent-effect-call-id eff) (agent-turn-calls-by-id turn))))
                   (when (and call (eq (agent-call-status call) :awaiting-effect))
+                    (when (eq status :cancelled)
+                      (agent-abort-on-unconfirmed-mutation
+                       mgr actor turn eff
+                       "ABORTED: prior editor mutation was cancelled without confirmed completion."))
                     (agent-settle-call mgr actor call
                                        (agent-coerce-effect-text result)
                                        (not (eq status :ok))))))))))))
+
+(defun agent-abort-on-unconfirmed-mutation (mgr actor turn eff reason-msg)
+  "Abort queued waves and block auto-continue when an experimental mutating effect is unconfirmed."
+  (when (and (agent-turn-experimental-plan turn)
+             (not (eq (agent-effect-kind eff) :editor-read-batch))
+             (member (lispm-kernel/plan:op-spec-effect
+                      (agent-tool-plan-spec (agent-effect-tool eff)))
+                     '(:write-fs :write-editor :world)
+                     :test #'eq))
+    (setf (agent-turn-mutation-timed-out-p turn) t)
+    (when (consp (agent-turn-pending-waves turn))
+      (let ((queued (agent-turn-pending-waves turn)))
+        (setf (agent-turn-pending-waves turn) '())
+        (dolist (wave queued)
+          (dolist (entry wave)
+            (let ((qcall (car entry)))
+              (agent-record-call-settlement mgr actor qcall reason-msg t)
+              (dolist (dep (agent-call-dependents qcall))
+                (agent-record-call-settlement mgr actor dep reason-msg t)))))))))
 
 (defun agent-handle-approval-decision-cmd (mgr actor call-id decision reason)
   "Apply `:agent-approval-decision' for ACTOR/CALL-ID."
@@ -992,26 +1017,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                        :effect-id eid
                                        :call-id wire-cid
                                        :tool (agent-effect-tool eff))))
-        ;; In experimental-plan turns, if a mutating editor effect times out (never
-        ;; read-only editor-read-batch), Emacs may still be executing it: abort
-        ;; queued waves and block auto-continue so the mutation barrier holds.
-        (when (and (agent-turn-experimental-plan turn)
-                   (not (eq (agent-effect-kind eff) :editor-read-batch))
-                   (member (lispm-kernel/plan:op-spec-effect
-                            (agent-tool-plan-spec (agent-effect-tool eff)))
-                           '(:write-fs :write-editor :world)
-                           :test #'eq))
-          (setf (agent-turn-mutation-timed-out-p turn) t)
-          (when (consp (agent-turn-pending-waves turn))
-            (let ((queued (agent-turn-pending-waves turn))
-                  (abort-msg "ABORTED: prior editor mutation timed out; barrier not confirmed."))
-              (setf (agent-turn-pending-waves turn) '())
-              (dolist (wave queued)
-                (dolist (entry wave)
-                  (let ((qcall (car entry)))
-                    (agent-record-call-settlement mgr actor qcall abort-msg t)
-                    (dolist (dep (agent-call-dependents qcall))
-                      (agent-record-call-settlement mgr actor dep abort-msg t))))))))
+        (agent-abort-on-unconfirmed-mutation
+         mgr actor turn eff
+         "ABORTED: prior editor mutation timed out; barrier not confirmed.")
         (dolist (cid target-ids)
           (let ((call (gethash cid (agent-turn-calls-by-id turn))))
             (when (and call (eq (agent-call-status call) :awaiting-effect))

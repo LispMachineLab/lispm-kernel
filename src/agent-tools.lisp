@@ -110,31 +110,46 @@
           (if (string= s "/") "/" (string-right-trim "/" s))))
     ((or file-error sb-posix:syscall-error sb-int:character-encoding-error) () nil)))
 
+(defvar *agent-canon-cache* nil
+  "Optional per-wave hash table memoizing `agent-canonicalize-with-ancestor' on P_agents.")
+
 (defun agent-canonicalize-with-ancestor (path &optional (max-hops 16))
   "Resolve existing prefix of PATH through symlinks while keeping non-existent suffix.
 Returns nil when PATH exceeds 4096 characters or requires more than MAX-HOPS ancestor probes."
   (when (and (stringp path) (<= (length path) 4096))
-    (let ((norm (agent-lexical-normalize-path path)))
-      (or (agent-native-truename norm)
-          (let ((cur norm)
-                (suffix '())
-                (hops 0))
-            (loop while (and (plusp (length cur)) (not (string= cur "/")) (not (string= cur ".")))
-                  for slash = (position #\/ cur :from-end t)
-                  for parent = (if slash (if (zerop slash) "/" (subseq cur 0 slash)) ".")
-                  for base = (if slash (subseq cur (1+ slash)) cur)
-                  do (incf hops)
-                     (when (> hops max-hops)
-                       (return-from agent-canonicalize-with-ancestor nil))
-                     (push base suffix)
-                     (let ((real-parent (agent-native-truename parent)))
-                       (when real-parent
-                         (return-from agent-canonicalize-with-ancestor
-                           (agent-resolve-path real-parent (format nil "~{~A~^/~}" suffix)))))
-                     (if (or (null slash) (zerop slash))
-                         (return)
-                         (setf cur parent)))
-            norm)))))
+    (when *agent-canon-cache*
+      (multiple-value-bind (hit found-p) (gethash path *agent-canon-cache*)
+        (when found-p
+          (return-from agent-canonicalize-with-ancestor hit))))
+    (let* ((norm (agent-lexical-normalize-path path))
+           (result
+             (or (agent-native-truename norm)
+                 (let ((cur norm)
+                       (suffix '())
+                       (hops 0))
+                   (loop while (and (plusp (length cur)) (not (string= cur "/")) (not (string= cur ".")))
+                         for slash = (position #\/ cur :from-end t)
+                         for parent = (if slash (if (zerop slash) "/" (subseq cur 0 slash)) ".")
+                         for base = (if slash (subseq cur (1+ slash)) cur)
+                         do (incf hops)
+                            (when (> hops max-hops)
+                              (return-from agent-canonicalize-with-ancestor
+                                (progn
+                                  (when *agent-canon-cache*
+                                    (setf (gethash path *agent-canon-cache*) nil))
+                                  nil)))
+                            (push base suffix)
+                            (let ((real-parent (agent-native-truename parent)))
+                              (when real-parent
+                                (return (agent-resolve-path real-parent
+                                                            (format nil "~{~A~^/~}" suffix)))))
+                            (if (or (null slash) (zerop slash))
+                                (return norm)
+                                (setf cur parent))
+                         finally (return norm))))))
+      (when *agent-canon-cache*
+        (setf (gethash path *agent-canon-cache*) result))
+      result)))
 
 (defun agent-path-within-root-p (root target)
   "Return true when resolved TARGET lies within resolved ROOT directory."
@@ -662,7 +677,7 @@ editor and unknown tools route to `:editor' with `:ask'."
 (defstruct (agent-turn (:constructor make-agent-turn
                         (id url headers max-steps auto-continue body-json unsaved-files
                          &optional (root ".") (env '()) (experimental-plan nil)
-                                   (tool-policies '())))
+                                   (tool-policies '()) (dialect :anthropic) (curl "curl")))
                        (:copier nil))
   "Transient active turn state, released cleanly upon returning to `:idle'."
   (id "" :type string :read-only t)
@@ -677,6 +692,8 @@ editor and unknown tools route to `:editor' with `:ask'."
   (env '() :type list :read-only t)
   (experimental-plan nil :type boolean :read-only t)
   (tool-policies '() :type list :read-only t)
+  (dialect :anthropic :type (member :anthropic :openai) :read-only t)
+  (curl "curl" :type string :read-only t)
   (stream-job-id nil :type (or null integer))
   (decoder nil)
   (text-chunks '() :type list)
@@ -1032,7 +1049,8 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
       (mapcar (lambda (c)
                 (list (cons c (and (member (agent-call-wire-id c) invalid :test #'string=) t))))
               calls)))
-  (let ((waves (make-array 0 :adjustable t :fill-pointer 0))
+  (let ((*agent-canon-cache* (make-hash-table :test #'equal))
+        (waves (make-array 0 :adjustable t :fill-pointer 0))
         (seen (make-hash-table :test #'equal))
         (saw-barrier nil))
     (dolist (call calls)

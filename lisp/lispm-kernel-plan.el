@@ -81,9 +81,10 @@ ARGS must be a proper keyword-value plist."
   "Encode overlay alist CONFIG into wire-safe two-element proper lists."
   (mapcar (lambda (entry)
             (cond
-             ((and (consp entry) (consp (cdr entry)))
+             ((and (consp entry) (stringp (car entry))
+                   (consp (cdr entry)) (null (cddr entry)) (stringp (cadr entry)))
               (list (car entry) (cadr entry)))
-             ((consp entry)
+             ((and (consp entry) (stringp (car entry)) (stringp (cdr entry)))
               (list (car entry) (cdr entry)))
              (t
               (signal 'lispm-kernel-plan-error
@@ -347,12 +348,14 @@ when no custom dispatcher is provided, and bounds plain buffer reads."
         (cons :error "read_buffer selectors require a custom dispatch-fn"))
        (buf
         (with-current-buffer buf
-          (let ((len (- (point-max) (point-min))))
-            (if (> len lispm-kernel-plan--default-read-max-chars)
-                (cons :error
-                      (format "Buffer %S (%d chars) exceeds default %d-char limit; supply a custom dispatch-fn"
-                              name len lispm-kernel-plan--default-read-max-chars))
-              (cons :ok (buffer-substring-no-properties (point-min) (point-max)))))))
+          (save-restriction
+            (widen)
+            (let ((len (- (point-max) (point-min))))
+              (if (> len lispm-kernel-plan--default-read-max-chars)
+                  (cons :error
+                        (format "Buffer %S (%d chars) exceeds default %d-char limit; supply a custom dispatch-fn"
+                                name len lispm-kernel-plan--default-read-max-chars))
+                (cons :ok (buffer-substring-no-properties (point-min) (point-max))))))))
        (t
         (cons :error (format "No live buffer named %S" name))))))
    (t
