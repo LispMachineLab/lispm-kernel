@@ -229,8 +229,17 @@
          (list :prefix (resolve-disk-path-with-ancestor (cadr res))))
         (t res)))
 
+(defun same-existing-file-p (path-a path-b)
+  "Return true when PATH-A and PATH-B both exist and share device and inode (hard links)."
+  (when (and (stringp path-a) (stringp path-b))
+    (let ((sa (file-stamp path-a :follow t))
+          (sb (file-stamp path-b :follow t)))
+      (and sa sb
+           (= (stamp-inode sa) (stamp-inode sb))
+           (= (stamp-device sa) (stamp-device sb))))))
+
 (defun resources-overlap-p (res-a res-b)
-  "Return true when resource keys RES-A and RES-B may alias (including directory prefixes)."
+  "Return true when resource keys RES-A and RES-B may alias (including prefixes and hard links)."
   (let ((pa (resource-path-string res-a))
         (pb (resource-path-string res-b)))
     (cond
@@ -240,12 +249,16 @@
       ((and (consp res-a) (eq (car res-a) :prefix)
             (consp res-b) (eq (car res-b) :prefix))
        (or (path-prefix-p (cadr res-a) (cadr res-b))
-           (path-prefix-p (cadr res-b) (cadr res-a))))
+           (path-prefix-p (cadr res-b) (cadr res-a))
+           (same-existing-file-p (cadr res-a) (cadr res-b))))
       ((and (consp res-a) (eq (car res-a) :prefix))
-       (path-prefix-p (cadr res-a) res-b))
+       (or (path-prefix-p (cadr res-a) res-b)
+           (same-existing-file-p (cadr res-a) res-b)))
       ((and (consp res-b) (eq (car res-b) :prefix))
-       (path-prefix-p (cadr res-b) res-a))
-      (t (equal res-a res-b)))))
+       (or (path-prefix-p (cadr res-b) res-a)
+           (same-existing-file-p (cadr res-b) res-a)))
+      (t (or (equal res-a res-b)
+             (same-existing-file-p res-a res-b))))))
 
 (defun canonical-effect-row (effects)
   "Return a fresh sorted deduplicated Effect Row excluding `:pure'."
@@ -365,7 +378,7 @@
   (items '() :type list :read-only t))
 
 (defstruct (compiled-plan (:constructor make-compiled-plan
-                              (waves refs stats root &optional effect-row registry strict-par))
+                              (waves refs stats root &optional effect-row registry strict-par fs-assumptions))
                           (:copier nil))
   "Result of compiling a surface plan into scheduled parallel waves."
   (waves '() :type list :read-only t)
@@ -374,7 +387,8 @@
   (root "." :type string :read-only t)
   (effect-row '() :type list :read-only t)
   (registry nil :type (or null hash-table) :read-only t)
-  (strict-par nil :type boolean :read-only t))
+  (strict-par nil :type boolean :read-only t)
+  (fs-assumptions '() :type list :read-only t))
 
 (defun plan-arg-ref-sexp (ref)
   "Serialize `plan-arg-ref' REF to a wire-safe list key."
@@ -701,8 +715,23 @@
              :reason "RETRY :max must be an integer in [1, 16]"))
     (make-plan-retry max-n (parse-plan-node (second tail) next-id-fn))))
 
+(defparameter *plan-max-nodes* 4096
+  "Maximum AST nodes admitted by `parse-plan' before running static validation passes.")
+
+(defvar *parse-remaining-nodes* nil
+  "Dynamic countdown of remaining AST nodes during `parse-plan'.")
+
+(defun check-parse-node-budget ()
+  "Decrement `*parse-remaining-nodes*' and signal `plan-effect-error' when exhausted."
+  (when *parse-remaining-nodes*
+    (when (<= *parse-remaining-nodes* 0)
+      (error 'plan-effect-error
+             :reason (format nil "Plan exceeds maximum of ~D AST nodes" *plan-max-nodes*)))
+    (decf *parse-remaining-nodes*)))
+
 (defun parse-plan-node (sexp next-id-fn)
   "Parse surface SEXP into a typed `plan-node' using NEXT-ID-FN for call IDs."
+  (check-parse-node-budget)
   (unless (consp sexp)
     (error 'plan-syntax-error :form sexp :reason "Plan node must be a non-empty list"))
   (let ((head (first sexp))
@@ -744,6 +773,7 @@
 
 (defun collect-explicit-ids (sexp table)
   "Record all explicit `:id' strings present in child-plan positions of SEXP."
+  (check-parse-node-budget)
   (when (consp sexp)
     (let ((head (first sexp))
           (tail (rest sexp)))
@@ -767,11 +797,13 @@
   "Parse surface S-expression SEXP into a typed `plan-node' AST."
   (let ((reserved (make-hash-table :test #'equal))
         (counter 0))
-    (collect-explicit-ids sexp reserved)
-    (parse-plan-node
-     sexp
-     (lambda ()
-       (loop for cand = (format nil "n~D" (incf counter))
-             unless (gethash cand reserved)
-               do (setf (gethash cand reserved) t)
-                  (return cand))))))
+    (let ((*parse-remaining-nodes* *plan-max-nodes*))
+      (collect-explicit-ids sexp reserved))
+    (let ((*parse-remaining-nodes* *plan-max-nodes*))
+      (parse-plan-node
+       sexp
+       (lambda ()
+         (loop for cand = (format nil "n~D" (incf counter))
+               unless (gethash cand reserved)
+                 do (setf (gethash cand reserved) t)
+                    (return cand)))))))

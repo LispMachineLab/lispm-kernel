@@ -995,7 +995,8 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
                 (agent-call-algebra-proxy call root unsaved-files (not saw-barrier))
               (let* ((eff (lispm-kernel/plan:op-spec-effect spec))
                      (ckey (lispm-kernel/plan:plan-call-canonical-key proxy))
-                     (idemp-p (and (lispm-kernel/plan:op-idempotent-p spec)
+                     (idemp-p (and (eq (agent-call-approval call) :auto)
+                                   (lispm-kernel/plan:op-idempotent-p spec)
                                    (not (and saw-barrier (eq eff :read-fs)))))
                      (prior (and idemp-p (gethash ckey seen))))
                 (if prior

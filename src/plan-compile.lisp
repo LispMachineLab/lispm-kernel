@@ -577,6 +577,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
          (item->idx (when strict-par (make-hash-table :test #'eq)))
          (anc-bits (when strict-par (make-array n)))
          (after-world (make-hash-table :test #'eq))
+         (world-wave nil)
          (waves '())
          (wave-of-item (make-hash-table :test #'eq))
          (wave-of-id (make-hash-table :test #'equal)))
@@ -630,21 +631,31 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                (loop for tail on waves
                      for widx from 0
                      for wave-items = (first tail)
+                     for eff-after-world =
+                       (if (and world-wave (> widx world-wave) (not (gethash item after-world)))
+                           (progn (setf (gethash item after-world) t) after-world)
+                           after-world)
                      when (and (>= widx min-wave)
                                (not (some (lambda (lw)
                                             (item-conflicts-with-wave-barrier-p
-                                             item lw registry after-world))
+                                             item lw registry eff-after-world))
                                           (rest tail)))
                                (not (item-conflicts-with-wave-barrier-p
-                                     item wave-items registry after-world)))
+                                     item wave-items registry eff-after-world)))
                        do (setf (first tail) (append wave-items (list item))
                                 (gethash item wave-of-item) widx
                                 placed t)
+                          (when (item-has-unhandled-world-p item registry)
+                            (setf world-wave (if world-wave (min world-wave widx) widx)))
                           (dolist (id (item-produced-ids item))
                             (setf (gethash id wave-of-id) widx))
                           (return))
                (unless placed
                  (let ((new-idx (length waves)))
+                   (when (and world-wave (> new-idx world-wave))
+                     (setf (gethash item after-world) t))
+                   (when (item-has-unhandled-world-p item registry)
+                     (setf world-wave (if world-wave (min world-wave new-idx) new-idx)))
                    (setf waves (append waves (list (list item)))
                          (gethash item wave-of-item) new-idx)
                    (dolist (id (item-produced-ids item))
@@ -797,7 +808,21 @@ Signals `plan-type-error' if the combined graph contains a cycle."
             (push (make-plan-wave wave-idx items) final-waves)
             (incf wave-idx)))))
     (let ((waves (nreverse final-waves))
-          (all-refs (nreverse refs)))
+          (all-refs (nreverse refs))
+          (fs-assumptions '()))
+      (dolist (it flat-items)
+        (dolist (leaf (item-leaf-calls it))
+          (let* ((spec (find-op-spec (plan-call-op leaf) registry))
+                 (eff (and spec (op-spec-effect spec)))
+                 (raw-path (getf (plan-call-args leaf) :path)))
+            (when (and eff
+                       (eq (effect-domain eff) :fs)
+                       (stringp raw-path)
+                       (not (find eff (plan-call-handlers leaf) :key #'first :test #'eq)))
+              (let ((res-fn (op-spec-resource-fn spec)))
+                (when res-fn
+                  (let ((raw-res (funcall res-fn (plan-call-args leaf) ".")))
+                    (push (cons raw-res (plan-call-resource leaf)) fs-assumptions))))))))
       (make-compiled-plan
        waves
        all-refs
@@ -808,7 +833,8 @@ Signals `plan-type-error' if the combined graph contains a cycle."
        root
        effect-row
        registry
-       (and strict-par t)))))
+       (and strict-par t)
+       (nreverse fs-assumptions)))))
 
 (declaim (ftype (function (t &key (:root string) (:registry hash-table) (:strict-par boolean))
                           compiled-plan)

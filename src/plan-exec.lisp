@@ -182,9 +182,10 @@ Traverses proper list tails iteratively at the same nesting depth."
         (t nil)))
 
 (defun stamp-safe-for-reuse-p (st)
-  "Return true when ST has sub-second precision on both mtime and ctime, or both are >2s old."
+  "Return true when ST is safe for stamp-based reuse without risking same-tick aliasing."
   (and (stamp-p st)
-       (or (and (not (zerop (mod (stamp-mtime st) 1000000000)))
+       (or (and (native-stat-p)
+                (not (zerop (mod (stamp-mtime st) 1000000000)))
                 (not (zerop (mod (stamp-ctime st) 1000000000))))
            (let ((now-unix (- (get-universal-time) 2208988800))
                  (mtime-sec (floor (stamp-mtime st) 1000000000))
@@ -334,8 +335,17 @@ Returns (values VALUE HIT-P)."
       (push patch (plan-exec-ctx-staged-patches ctx)))))
 
 (defun merge-exec-ctx (parent child)
-  "Commit all staged patches from CHILD into PARENT preserving order."
+  "Charge CHILD's accumulated wire bytes against PARENT and commit staged patches."
   (when (and parent child)
+    (let ((child-bytes (sb-thread:with-mutex ((plan-exec-ctx-lock child))
+                         (plan-exec-ctx-acc-bytes child))))
+      (when (and (plan-exec-ctx-max-bytes parent) (plusp child-bytes))
+        (let ((cap (plan-exec-ctx-max-bytes parent)))
+          (sb-thread:with-mutex ((plan-exec-ctx-lock parent))
+            (incf (plan-exec-ctx-acc-bytes parent) child-bytes)
+            (when (> (plan-exec-ctx-acc-bytes parent) cap)
+              (error 'plan-effect-error
+                     :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))))))
     (let ((patches (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                      (reverse (plan-exec-ctx-staged-patches child)))))
       (dolist (p patches)
@@ -353,10 +363,11 @@ Returns (values VALUE HIT-P)."
             (return (values v t))))))))
 
 (defun truncate-utf8-string (str max-bytes)
-  "Return the longest prefix of STR whose UTF-8 encoding fits in MAX-BYTES, and its byte length."
+  "Return (values PREFIX BYTES TRUNCATED-P) fitting within UTF-8 MAX-BYTES."
   (let ((bytes 0)
-        (end 0))
-    (loop for i below (length str)
+        (end 0)
+        (len (length str)))
+    (loop for i below len
           for code = (char-code (char str i))
           for ch-bytes = (cond ((< code #x80) 1)
                                ((< code #x800) 2)
@@ -365,7 +376,9 @@ Returns (values VALUE HIT-P)."
           while (<= (+ bytes ch-bytes) max-bytes)
           do (incf bytes ch-bytes)
              (setf end (1+ i)))
-    (values (if (= end (length str)) str (subseq str 0 end)) bytes)))
+    (if (= end len)
+        (values str bytes nil)
+        (values (subseq str 0 end) bytes t))))
 
 (defun slice-string-lines (text offset limit max-bytes)
   "Slice TEXT by 1-based OFFSET, LIMIT, and UTF-8 MAX-BYTES matching `read-forward-lines'."
@@ -383,10 +396,12 @@ Returns (values VALUE HIT-P)."
           do (incf line-no)
              (when (>= line-no offset)
                (let ((seg (subseq text pos trim-end)))
-                 (multiple-value-bind (chunk chunk-bytes)
+                 (multiple-value-bind (chunk chunk-bytes truncated-p)
                      (truncate-utf8-string seg (- max-bytes kept-bytes))
                    (push chunk kept)
-                   (incf kept-bytes (1+ chunk-bytes)))))
+                   (incf kept-bytes (1+ chunk-bytes))
+                   (when truncated-p
+                     (return)))))
              (if nl
                  (setf pos (1+ nl))
                  (return)))
@@ -643,6 +658,11 @@ Returns (values VALUE HANDLED-P)."
         (if custom
             (values (funcall custom (plan-call-args effective)) nil)
             (run-builtin-op op (plan-call-args effective)))
+      (unless (value-matches-type-p value (op-spec-out-type spec))
+        (error 'plan-type-error
+               :op op
+               :reason (format nil "Executor result ~S does not match output type ~S of ~S"
+                               value (op-spec-out-type spec) op)))
       (record-exec-bytes ctx value)
       (when (and use-cache cache)
         (cond
@@ -725,8 +745,15 @@ Returns (values VALUE HANDLED-P)."
                (error 'plan-effect-error
                       :reason (format nil "Batch executor for ~S returned ~D results for ~D members"
                                       op (if (listp vals) (length vals) 0) (length members))))
-             (dolist (val vals)
-               (record-exec-bytes ctx val))
+             (let ((spec (find-op-spec op registry)))
+               (dolist (val vals)
+                 (when spec
+                   (unless (value-matches-type-p val (op-spec-out-type spec))
+                     (error 'plan-type-error
+                            :op op
+                            :reason (format nil "Batch executor result ~S does not match output type ~S of ~S"
+                                            val (op-spec-out-type spec) op))))
+                 (record-exec-bytes ctx val)))
              (mapcar (lambda (call val) (list (plan-call-id call) val nil)) members vals))
            (if (> threads 1)
                (parallel-map
@@ -782,6 +809,11 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                  (when (and strict-par (not (compiled-plan-strict-par compiled)))
                    (error 'plan-effect-error
                           :reason "Compiled plan was not validated with :strict-par t"))
+                 (dolist (assumption (compiled-plan-fs-assumptions compiled))
+                   (unless (equal (resolve-disk-resource (car assumption)) (cdr assumption))
+                     (error 'plan-effect-error
+                            :reason (format nil "Compiled plan filesystem alias changed for ~S; recompile plan"
+                                            (car assumption)))))
                  (or bound registry))
                registry))
          (eff-strict-par (or strict-par (compiled-plan-strict-par compiled)))
