@@ -333,25 +333,35 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                :timeout (max 1 (ceiling timeout))))))
 
 (defun agent-dispatch-call (mgr actor call)
-  "Dispatch approved CALL to either `:kernel' (unless editor fallback) or `:editor'."
+  "Recheck current policy monotonically and dispatch CALL to `:kernel' or `:editor'."
   (let* ((turn (agent-actor-turn actor))
-         (stale-fs-read-p
-           (and (agent-turn-experimental-plan turn)
-                (agent-turn-editor-mutated-p turn)
-                (eq (lispm-kernel/plan:op-spec-effect
-                     (agent-tool-plan-spec (agent-call-name call)))
-                    :read-fs))))
-    (if (and (eq (agent-call-host call) :kernel)
-             (not stale-fs-read-p)
-             (not (agent-call-needs-editor-p
-                   (agent-turn-root turn)
-                   (agent-turn-unsaved-files turn)
-                   (agent-call-name call)
-                   (agent-call-input-json call))))
-        (agent-dispatch-kernel-tool mgr actor call)
-        (progn
-          (setf (agent-call-host call) :editor)
-          (agent-dispatch-editor-effect mgr actor call)))))
+         (old-host (agent-call-host call)))
+    (multiple-value-bind (host approval reasons)
+        (agent-classify-tool (agent-actor-tool-policies actor) (agent-call-name call))
+      (let ((eff-host (if (eq old-host :editor) :editor host)))
+        (setf (agent-call-host call) eff-host)
+        (when (eq approval :deny)
+          (setf (agent-call-approval call) :deny
+                (agent-call-reasons call) reasons)
+          (agent-settle-call mgr actor call "Tool call denied by policy." t)
+          (return-from agent-dispatch-call nil))))
+    (let ((stale-fs-read-p
+            (and (agent-turn-experimental-plan turn)
+                 (agent-turn-editor-mutated-p turn)
+                 (eq (lispm-kernel/plan:op-spec-effect
+                      (agent-tool-plan-spec (agent-call-name call)))
+                     :read-fs))))
+      (if (and (eq (agent-call-host call) :kernel)
+               (not stale-fs-read-p)
+               (not (agent-call-needs-editor-p
+                     (agent-turn-root turn)
+                     (agent-turn-unsaved-files turn)
+                     (agent-call-name call)
+                     (agent-call-input-json call))))
+          (agent-dispatch-kernel-tool mgr actor call)
+          (progn
+            (setf (agent-call-host call) :editor)
+            (agent-dispatch-editor-effect mgr actor call))))))
 
 (defun agent-refresh-acting-state (actor)
   "Update ACTOR's high-level FSM state from its active wave (or all calls if unpartitioned)."
@@ -427,9 +437,10 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
           (clrhash (agent-turn-calls-by-id turn))
           (clrhash (agent-turn-effects-by-id turn))
           (cond
-            ((agent-turn-mutation-timed-out-p turn)
+            ((agent-turn-mutation-abort-reason turn)
              (agent-finish-turn-with-summary
-              mgr actor turn :done :turn-done results :stop-reason "mutation_timeout"))
+              mgr actor turn :done :turn-done results
+              :stop-reason (agent-turn-mutation-abort-reason turn)))
             ((not (agent-turn-auto-continue turn))
              (agent-finish-turn-with-summary mgr actor turn :done :turn-done results))
             ((>= (agent-turn-step turn) (agent-turn-max-steps turn))
@@ -816,7 +827,10 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                 (let* ((items (and (eq status :ok) (listp result) result))
                        (batch-calls (loop for cid in batch-ids
                                           for c = (gethash cid (agent-turn-calls-by-id turn))
-                                          when c collect c)))
+                                          when c collect c))
+                       (remaining *agent-max-batch-reply-chars*)
+                       (batch-err-text (unless (eq status :ok)
+                                         (agent-coerce-effect-text result))))
                   (setf (agent-turn-dispatching turn) t)
                   (unwind-protect
                        (dolist (cid batch-ids)
@@ -827,18 +841,25 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                       (= 1 (count wid batch-calls
                                                   :key #'agent-call-wire-id :test #'equal)))
                                     (item (and items
-                                               (agent-find-batch-reply-item items cid wid unique-wire-p))))
-                               (if item
+                                               (agent-find-batch-reply-item items cid wid unique-wire-p)))
+                                    (raw-text (if item
+                                                  (agent-coerce-effect-text (getf item :result))
+                                                  (if (eq status :ok)
+                                                      "Malformed or missing item in :editor-read-batch reply."
+                                                      batch-err-text)))
+                                    (is-err (if item
+                                                (not (eq (getf item :status :ok) :ok))
+                                                t))
+                                    (fanout (1+ (length (agent-call-dependents call))))
+                                    (cost (* fanout (length raw-text))))
+                               (if (> cost remaining)
                                    (agent-settle-call
                                     mgr actor call
-                                    (agent-coerce-effect-text (getf item :result))
-                                    (not (eq (getf item :status :ok) :ok)))
-                                   (agent-settle-call
-                                    mgr actor call
-                                    (if (eq status :ok)
-                                        "Malformed or missing item in :editor-read-batch reply."
-                                        (agent-coerce-effect-text result))
-                                    t))))))
+                                    "Editor read batch reply exceeded maximum aggregate size budget (262144 chars)."
+                                    t)
+                                   (progn
+                                     (decf remaining cost)
+                                     (agent-settle-call mgr actor call raw-text is-err)))))))
                     (when (eq (agent-actor-turn actor) turn)
                       (setf (agent-turn-dispatching turn) nil)))
                   (agent-refresh-acting-state actor)
@@ -848,6 +869,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                     (when (member status '(:cancelled :timeout) :test #'eq)
                       (agent-abort-on-unconfirmed-mutation
                        mgr actor turn eff
+                       (if (eq status :timeout) "mutation_timeout" "mutation_cancelled")
                        (if (eq status :timeout)
                            "ABORTED: prior editor mutation timed out without confirmed completion."
                            "ABORTED: prior editor mutation was cancelled without confirmed completion.")))
@@ -855,7 +877,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                        (agent-coerce-effect-text result)
                                        (not (eq status :ok))))))))))))
 
-(defun agent-abort-on-unconfirmed-mutation (mgr actor turn eff reason-msg)
+(defun agent-abort-on-unconfirmed-mutation (mgr actor turn eff stop-reason reason-msg)
   "Abort queued waves and block auto-continue when an experimental mutating effect is unconfirmed."
   (when (and (agent-turn-experimental-plan turn)
              (not (eq (agent-effect-kind eff) :editor-read-batch))
@@ -863,7 +885,8 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                       (agent-tool-plan-spec (agent-effect-tool eff)))
                      '(:write-fs :write-editor :world)
                      :test #'eq))
-    (setf (agent-turn-mutation-timed-out-p turn) t)
+    (unless (agent-turn-mutation-abort-reason turn)
+      (setf (agent-turn-mutation-abort-reason turn) stop-reason))
     (when (consp (agent-turn-pending-waves turn))
       (let ((queued (agent-turn-pending-waves turn)))
         (setf (agent-turn-pending-waves turn) '())
@@ -1022,6 +1045,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                        :tool (agent-effect-tool eff))))
         (agent-abort-on-unconfirmed-mutation
          mgr actor turn eff
+         "mutation_timeout"
          "ABORTED: prior editor mutation timed out; barrier not confirmed.")
         (dolist (cid target-ids)
           (let ((call (gethash cid (agent-turn-calls-by-id turn))))

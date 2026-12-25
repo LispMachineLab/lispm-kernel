@@ -215,7 +215,10 @@ When FIELD is non-nil, it must be a keyword projecting a field from a
             (let* ((spec (cadr form))
                    (body (caddr form))
                    (norm-spec
-                    (if (and (consp spec) (eq (cadr spec) :overlay) (listp (caddr spec)))
+                    (if (and (listp spec)
+                             (= (length spec) 3)
+                             (eq (cadr spec) :overlay)
+                             (listp (caddr spec)))
                         (list (car spec) :overlay
                               (mapcar (lambda (entry)
                                         (if (and (consp entry) (stringp (car entry)))

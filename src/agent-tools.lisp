@@ -709,7 +709,7 @@ editor and unknown tools route to `:editor' with `:ask'."
   (calls-by-id (make-hash-table :test 'equal) :read-only t)
   (effects-by-id (make-hash-table :test 'eql) :read-only t)
   (editor-mutated-p nil :type boolean)
-  (mutation-timed-out-p nil :type boolean)
+  (mutation-abort-reason nil :type (or null string))
   (dispatching nil :type boolean))
 
 (defstruct (agent-actor (:constructor %make-agent-actor (session owner-id))
@@ -1041,6 +1041,9 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
 
 (defparameter *agent-max-planned-calls* 64
   "Maximum calls per step eligible for algebraic wave planning on the P_agents thread.")
+
+(defparameter *agent-max-batch-reply-chars* 262144
+  "Maximum aggregate character budget across settled calls (including fan-out) in one batch reply.")
 
 (defun agent-plan-tool-waves (calls invalid root &optional unsaved-files editor-mutated-p)
   "Partition CALLS into conflict-free waves and attach idempotent dedup dependents.

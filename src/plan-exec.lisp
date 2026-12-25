@@ -756,25 +756,25 @@ Returns (values VALUE HANDLED-P)."
         (when hit-p
           (record-exec-bytes ctx cached)
           (return-from execute-single-call (values (plan-call-id effective) cached t)))))
-    (multiple-value-bind (value observed-stamp)
-        (if custom
-            (values (funcall custom (plan-call-args effective)) nil)
-            (run-builtin-op op (plan-call-args effective) ctx))
-      (unless (value-matches-type-p value (op-spec-out-type spec))
-        (error 'plan-type-error
-               :op op
-               :reason (format nil "Executor result ~S does not match output type ~S of ~S"
-                               value (op-spec-out-type spec) op)))
-      (record-exec-bytes ctx value)
-      (when (and use-cache cache)
-        (cond
-          ((effect-write-p (op-spec-effect spec))
-           (if (stringp (plan-call-resource effective))
-               (plan-cache-invalidate-path cache (plan-call-resource effective))
-               (plan-cache-bump-epoch cache)))
-          (cache-read-active
-           (plan-cache-store cache effective spec value observed-stamp))))
-      (values (plan-call-id effective) value nil))))
+    (let ((write-op-p (effect-write-p (op-spec-effect spec))))
+      (unwind-protect
+           (multiple-value-bind (value observed-stamp)
+               (if custom
+                   (values (funcall custom (plan-call-args effective)) nil)
+                   (run-builtin-op op (plan-call-args effective) ctx))
+             (unless (value-matches-type-p value (op-spec-out-type spec))
+               (error 'plan-type-error
+                      :op op
+                      :reason (format nil "Executor result ~S does not match output type ~S of ~S"
+                                      value (op-spec-out-type spec) op)))
+             (record-exec-bytes ctx value)
+             (when (and use-cache cache cache-read-active (not write-op-p))
+               (plan-cache-store cache effective spec value observed-stamp))
+             (values (plan-call-id effective) value nil))
+        (when (and cache write-op-p)
+          (if (stringp (plan-call-resource effective))
+              (plan-cache-invalidate-path cache (plan-call-resource effective))
+              (plan-cache-bump-epoch cache)))))))
 
 (defun execute-scheduled-waves (compiled registry cache executors use-cache threads by-id ctx
                                 &optional (strict-par nil) (initial-world nil))
