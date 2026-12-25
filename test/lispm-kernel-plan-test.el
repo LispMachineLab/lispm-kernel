@@ -193,7 +193,15 @@
                                :input-json (format "{\"buffer\":%S}" (buffer-name buf)))
                          (list :call-id "c2" :key "c2"
                                :tool "read_buffer"
-                               :input-json "{\"buffer\":\"*no-such-buffer-xyz*\"}"))))
+                               :input-json "{\"buffer\":\"*no-such-buffer-xyz*\"}")))
+             (lambda (tool input-json)
+               (let* ((obj (json-parse-string input-json :object-type 'alist))
+                      (b (and (equal tool "read_buffer")
+                              (get-buffer (cdr (assoc 'buffer obj))))))
+                 (if b
+                     (with-current-buffer b
+                       (cons :ok (buffer-substring-no-properties (point-min) (point-max))))
+                   (cons :error "missing buffer")))))
             (should (equal "s1" (nth 0 captured)))
             (should (= 99 (nth 1 captured)))
             (should (eq :ok (nth 2 captured)))

@@ -463,9 +463,9 @@
                   (setf (cdr tail) cell
                         tail cell
                         cur (cdr cur))))
-       (when cur
-         (setf (cdr tail) (canonical-key-value cur)))
-       (cons :list-tag head)))
+       (if cur
+           (list :improper-list-tag head (canonical-key-value cur))
+           (cons :list-tag head))))
     (t val)))
 
 (defun canonical-key-args (args)

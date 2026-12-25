@@ -561,6 +561,8 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
        t)
       ((not (eq (effect-domain eff-a) (effect-domain eff-b))) nil)
       ((and (not (effect-write-p eff-a)) (not (effect-write-p eff-b))) nil)
+      ;; Emacs indirect buffers can alias distinct buffer names; editor writes conflict with any editor access.
+      ((eq (effect-domain eff-a) :editor) t)
       (t (let* ((is-fs (eq (effect-domain eff-a) :fs))
                 (disk-p (and is-fs (not handled-a) (not handled-b))))
            (resources-overlap-p (plan-call-resource call-a)

@@ -301,11 +301,10 @@ GENERATION, PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
   "Handle a coalesced `:editor-read-batch' PAYLOAD for SESSION's EFFECT-ID.
 Each item in PAYLOAD's `:items' is evaluated via DISPATCH-FN, called with
 `(TOOL INPUT-JSON)' and returning a cons `(STATUS . RESULT)' where STATUS
-is `:ok' or `:error'.  When DISPATCH-FN is nil, a built-in handler serves
-`read_buffer' and `list_buffers' directly from live Emacs buffers.  Replies
-once to RUNTIME with `lispm-kernel-agent-effect-reply'."
+is `:ok' or `:error'.  DISPATCH-FN is required so the host preserves its
+buffer visibility, formatting, and revision semantics.  Replies once to
+RUNTIME with `lispm-kernel-agent-effect-reply'."
   (let* ((items (plist-get payload :items))
-         (runner (or dispatch-fn #'lispm-kernel-plan--default-editor-read))
          (max-total-chars 262144)
          (used-chars 0)
          (replies
@@ -316,11 +315,15 @@ once to RUNTIME with `lispm-kernel-agent-effect-reply'."
                     (tool (plist-get item :tool))
                     (input-json (or (plist-get item :input-json) "{}"))
                     (outcome
-                     (if (>= used-chars max-total-chars)
-                         (cons :error "Editor read batch output budget exceeded")
+                     (cond
+                      ((not (functionp dispatch-fn))
+                       (cons :error "Editor read batch requires a host dispatch-fn"))
+                      ((>= used-chars max-total-chars)
+                       (cons :error "Editor read batch output budget exceeded"))
+                      (t
                        (let* ((raw
                                (condition-case err
-                                   (funcall runner tool input-json)
+                                   (funcall dispatch-fn tool input-json)
                                  (error (cons :error (error-message-string err)))))
                               (status (if (consp raw) (car raw) :error))
                               (text (let ((v (if (consp raw) (cdr raw) raw)))
@@ -328,53 +331,13 @@ once to RUNTIME with `lispm-kernel-agent-effect-reply'."
                          (if (> (+ used-chars (length text)) max-total-chars)
                              (cons :error "Editor read batch output budget exceeded")
                            (setq used-chars (+ used-chars (length text)))
-                           (cons status text))))))
+                           (cons status text)))))))
                (list :call-id call-id
                      :key key
                      :status (car outcome)
                      :result (cdr outcome))))
            items)))
     (lispm-kernel-agent-effect-reply runtime session effect-id :ok replies)))
-
-(defconst lispm-kernel-plan--default-read-max-chars 65536
-  "Maximum characters returned by `lispm-kernel-plan--default-editor-read'.")
-
-(defun lispm-kernel-plan--default-editor-read (tool input-json)
-  "Built-in read-only Emacs handler for TOOL with JSON string INPUT-JSON.
-Rejects `read_buffer' selector options (`offset', `limit', `tail', `query')
-when no custom dispatcher is provided, and bounds plain buffer reads."
-  (cond
-   ((equal tool "list_buffers")
-    (cons :error "list_buffers requires a custom dispatch-fn to preserve buffer visibility and metadata"))
-   ((equal tool "read_buffer")
-    (let* ((obj (json-parse-string input-json :object-type 'alist))
-           (name (cdr (assoc 'buffer obj)))
-           (has-selectors (cl-some (lambda (k) (assoc k obj))
-                                   '(offset limit tail query)))
-           (buf (and (stringp name) (get-buffer name))))
-      (cond
-       (has-selectors
-        (cons :error "read_buffer selectors require a custom dispatch-fn"))
-       (buf
-        (with-current-buffer buf
-          (if (or (buffer-file-name buf)
-                  (let ((base (buffer-base-buffer buf)))
-                    (and base (buffer-file-name base))))
-              (cons :error
-                    (format "File-visiting buffer %S requires a custom dispatch-fn to preserve revision tracking"
-                            name))
-            (save-restriction
-              (widen)
-              (let ((len (- (point-max) (point-min))))
-                (if (> len lispm-kernel-plan--default-read-max-chars)
-                    (cons :error
-                          (format "Buffer %S (%d chars) exceeds default %d-char limit; supply a custom dispatch-fn"
-                                  name len lispm-kernel-plan--default-read-max-chars))
-                  (cons :ok (buffer-substring-no-properties (point-min) (point-max)))))))))
-       (t
-        (cons :error (format "No live buffer named %S" name))))))
-   (t
-    (cons :error (format "Unsupported editor-read-batch tool: %s" tool)))))
 
 (provide 'lispm-kernel-plan)
 

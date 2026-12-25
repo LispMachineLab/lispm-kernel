@@ -734,6 +734,7 @@ Returns (values VALUE HANDLED-P)."
          (builtin-spec (find-op-spec op *builtin-op-registry*))
          (matches-builtin (and builtin-spec
                                (eq (op-spec-effect spec) (op-spec-effect builtin-spec))
+                               (eq (op-spec-host spec) (op-spec-host builtin-spec))
                                (eq (op-spec-out-type spec) (op-spec-out-type builtin-spec))))
          (cache-read-active (and use-cache cache (null custom) matches-builtin)))
     (multiple-value-bind (hval handled-p)
@@ -748,10 +749,12 @@ Returns (values VALUE HANDLED-P)."
         (return-from execute-single-call (values (plan-call-id effective) hval nil))))
     (unless custom
       (let ((builtin (find-op-spec op *builtin-op-registry*)))
-        (unless (and builtin (eq (op-spec-effect spec) (op-spec-effect builtin)))
+        (unless (and builtin
+                     (eq (op-spec-effect spec) (op-spec-effect builtin))
+                     (eq (op-spec-host spec) (op-spec-host builtin)))
           (error 'plan-effect-error
-                 :reason (format nil "Custom spec for ~S (~S) requires an explicit executor"
-                                 op (op-spec-effect spec))))))
+                 :reason (format nil "Custom spec for ~S (~S / ~S) requires an explicit executor"
+                                 op (op-spec-host spec) (op-spec-effect spec))))))
     (when cache-read-active
       (multiple-value-bind (cached hit-p) (plan-cache-lookup cache effective spec)
         (when hit-p
