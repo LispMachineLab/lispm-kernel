@@ -483,4 +483,55 @@
          '(:seq
            (:fallback (:perform :read-file :id "p" :path "blanks.txt")
                       (:call :echo :id "b" :value "alt"))
-           (:call :echo :id "use" :value (:ref "b"))))))))
+           (:call :echo :id "use" :value (:ref "b")))))
+      ;; Regression: seq + dataflow cycles inside retry and fallback fail at compile time.
+      (signals lispm-kernel/plan:plan-type-error
+        (lispm-kernel/plan:compile-plan
+         '(:retry (:max 2)
+           (:seq (:call :echo :id "a" :value (:ref "b"))
+                 (:call :echo :id "b" :value 1)))))
+      (signals lispm-kernel/plan:plan-type-error
+        (lispm-kernel/plan:compile-plan
+         '(:fallback
+           (:seq (:call :echo :id "a" :value (:ref "b"))
+                 (:call :echo :id "b" :value 1))
+           (:call :echo :id "ok" :value 2))))
+      (signals lispm-kernel/plan:plan-type-error
+        (lispm-kernel/plan:compile-plan
+         '(:fallback
+           (:call :echo :id "ok" :value 1)
+           (:seq (:call :echo :id "a" :value (:ref "b"))
+                 (:call :echo :id "b" :value 2)))))
+      ;; Regression: :strict-par accepts transitive seq ordering and rejects conflicts inside fallback.
+      (let* ((compiled (lispm-kernel/plan:compile-plan
+                        '(:seq
+                          (:perform :write-file :id "w1" :path "x.txt" :content "a")
+                          (:call :echo :id "mid" :value 1)
+                          (:perform :write-file :id "w2" :path "x.txt" :content "b"))
+                        :root dir :strict-par t))
+             (stats (lispm-kernel/plan:compiled-plan-stats compiled)))
+        (is (= 3 (getf stats :waves))))
+      (signals lispm-kernel/plan:plan-effect-error
+        (lispm-kernel/plan:compile-plan
+         '(:fallback
+           (:par (:perform :write-file :id "w1" :path "x.txt" :content "a")
+                 (:perform :write-file :id "w2" :path "x.txt" :content "b"))
+           (:call :echo :id "b" :value "ok"))
+         :root dir :strict-par t))
+      ;; Regression: relative :root is applied once for resource, overlay, and staged patches.
+      (let* ((compiled (lispm-kernel/plan:compile-plan
+                        '(:perform :write-file :id "w" :path "x.txt" :content "hi")
+                        :root "sub"))
+             (sexp (lispm-kernel/plan:compiled-plan-to-sexp compiled))
+             (item (first (getf (first (getf sexp :waves)) :items))))
+        (is (string= "sub/x.txt" (getf item :resource))))
+      (let ((res (lispm-kernel/plan:execute-plan
+                  '(:pure
+                    (:handle (:read-fs :overlay (("x.txt" . "rel-ok")))
+                     (:handle (:write-fs :stage-patch)
+                      (:seq
+                       (:perform :read-file :id "r" :path "x.txt")
+                       (:perform :write-file :id "w" :path "x.txt" :content (:ref "r"))))))
+                  :root "sub")))
+        (is (string= "rel-ok" (plan-test-result-by-id res "r")))
+        (is (string= "sub/x.txt" (getf (first (getf res :staged-patches)) :path)))))))

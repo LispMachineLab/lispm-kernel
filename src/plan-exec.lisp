@@ -268,8 +268,8 @@ Returns (values VALUE HIT-P)."
         (record-staged-patch parent p)))))
 
 (defun overlay-lookup (config path root)
-  "Look up PATH in an `:overlay' handler CONFIG list of `(KEY . TEXT)' or `(KEY TEXT)'."
-  (let ((norm-target (and (stringp path) (normalize-plan-path root path))))
+  "Look up already-normalized PATH in an `:overlay' handler CONFIG of `(KEY . TEXT)' or `(KEY TEXT)'."
+  (let ((norm-target (and (stringp path) (normalize-plan-path "." path))))
     (dolist (entry config (values nil nil))
       (when (consp entry)
         (let* ((k (car entry))
@@ -476,7 +476,7 @@ Returns (values VALUE HANDLED-P)."
                ;; Already-literal paths were normalized during canonicalization; do not re-prepend root.
                (canon-args (canonicalize-call-args resolved-raw root :normalize-paths nil))
                (res-fn (and spec (op-spec-resource-fn spec)))
-               (resource (if res-fn (funcall res-fn canon-args root) :all))
+               (resource (if res-fn (funcall res-fn canon-args ".") :all))
                (handlers (plan-call-handlers call))
                (resolved (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
                                          :canonical-key (list* (plan-call-op call) canon-args
@@ -521,7 +521,8 @@ Returns (values VALUE HANDLED-P)."
             (plan-cache-store cache effective spec value observed-stamp)))
       (values (plan-call-id effective) value nil))))
 
-(defun execute-scheduled-waves (compiled registry cache executors use-cache threads by-id ctx)
+(defun execute-scheduled-waves (compiled registry cache executors use-cache threads by-id ctx
+                                &optional (strict-par nil))
   "Execute all waves of COMPILED into BY-ID and CTX; return list of (ID VALUE CACHED-P)."
   (let ((triples '())
         (plan-root (compiled-plan-root compiled))
@@ -537,12 +538,12 @@ Returns (values VALUE HANDLED-P)."
                    (parallel-map
                     (lambda (item)
                       (execute-wave-item item registry cache executors
-                                         use-cache inner-threads by-id plan-root ctx))
+                                         use-cache inner-threads by-id plan-root ctx strict-par))
                     items
                     :threads threads)
                    (mapcar (lambda (item)
                              (execute-wave-item item registry cache executors
-                                                use-cache threads by-id plan-root ctx))
+                                                use-cache threads by-id plan-root ctx strict-par))
                            items))))
         (dolist (group item-results)
           (dolist (triple group)
@@ -555,13 +556,14 @@ Returns (values VALUE HANDLED-P)."
                   (setf (gethash (plan-ref-id ref) by-id) val))))))))
     (nreverse triples)))
 
-(defun execute-subplan (node registry cache executors use-cache threads parent-by-id root parent-ctx)
+(defun execute-subplan (node registry cache executors use-cache threads parent-by-id root parent-ctx
+                        &optional (strict-par nil))
   "Compile and execute canonical recovery body NODE with isolated local results and staged patches."
-  (let* ((sub-compiled (compile-canonical-node node root registry nil '()))
+  (let* ((sub-compiled (compile-canonical-node node root registry strict-par '()))
          (local-by-id (copy-result-table parent-by-id))
          (local-ctx (make-plan-exec-ctx))
          (triples (execute-scheduled-waves sub-compiled registry cache executors
-                                           use-cache threads local-by-id local-ctx)))
+                                           use-cache threads local-by-id local-ctx strict-par)))
     ;; Commit staged patches and results only after the subplan succeeds.
     (merge-exec-ctx parent-ctx local-ctx)
     (dolist (ref (compiled-plan-refs sub-compiled))
@@ -570,7 +572,8 @@ Returns (values VALUE HANDLED-P)."
         (push (list id (gethash target local-by-id) t) triples)))
     triples))
 
-(defun execute-wave-item (item registry cache executors use-cache threads by-id root ctx)
+(defun execute-wave-item (item registry cache executors use-cache threads by-id root ctx
+                          &optional (strict-par nil))
   "Execute one wave ITEM; return list of (ID VALUE CACHED-P) triples."
   (etypecase item
     (plan-call
@@ -610,7 +613,7 @@ Returns (values VALUE HANDLED-P)."
              do (checkpoint)
                 (handler-case
                     (return (execute-subplan body registry cache executors
-                                             use-cache threads by-id root ctx))
+                                             use-cache threads by-id root ctx strict-par))
                   (error (e)
                     (when (= attempt max-n)
                       (error e)))))))
@@ -618,13 +621,13 @@ Returns (values VALUE HANDLED-P)."
      (checkpoint)
      (handler-case
          (execute-subplan (plan-fallback-primary item) registry cache executors
-                          use-cache threads by-id root ctx)
+                          use-cache threads by-id root ctx strict-par)
        (error ()
          (checkpoint)
          (execute-subplan (plan-fallback-backup item) registry cache executors
-                          use-cache threads by-id root ctx))))
+                          use-cache threads by-id root ctx strict-par))))
     ((or plan-par plan-seq)
-     (execute-subplan item registry cache executors use-cache threads by-id root ctx))))
+     (execute-subplan item registry cache executors use-cache threads by-id root ctx strict-par))))
 
 (defun execute-plan (plan-or-sexp &key (root ".") (registry *default-op-registry*)
                                        (cache *kernel-plan-cache*) (use-cache t)
@@ -638,7 +641,7 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
          (ctx (make-plan-exec-ctx))
          (by-id (make-hash-table :test #'equal))
          (triples (execute-scheduled-waves compiled registry cache executors
-                                           use-cache threads by-id ctx))
+                                           use-cache threads by-id ctx strict-par))
          (ordered-ids '())
          (executed 0)
          (cache-hits 0))

@@ -386,7 +386,8 @@
             (spec (find-op-spec op registry))
             (canon-args (canonicalize-call-args (plan-call-args node) root))
             (res-fn (and spec (op-spec-resource-fn spec)))
-            (resource (if res-fn (funcall res-fn canon-args root) :all))
+            ;; `canon-args' already normalized `:path' against ROOT; pass "." to avoid double-rooting.
+            (resource (if res-fn (funcall res-fn canon-args ".") :all))
             (all-handlers (append (plan-call-handlers node) handlers))
             (key (list* op (canonical-key-args canon-args)
                         (when all-handlers (list :handlers all-handlers)))))
@@ -523,12 +524,19 @@ Signals `plan-type-error' if the combined graph contains a cycle."
 (defun schedule-items (items seq-edges registry strict-par)
   "Partition ITEMS into ordered waves honoring `seq' barriers, dataflow deps, and conflicts."
   (let ((sorted (topo-sort-items items seq-edges))
+        (id->item (make-hash-table :test #'equal))
+        (ancestors (make-hash-table :test #'eq))
         (waves '())
         (wave-of-item (make-hash-table :test #'eq))
         (wave-of-id (make-hash-table :test #'equal)))
+    (dolist (it sorted)
+      (dolist (id (item-produced-ids it))
+        (setf (gethash id id->item) it)))
     (dolist (item sorted)
       (let* ((deps (item-external-dep-ids item))
              (seq-preds (gethash item seq-edges))
+             (direct-preds (copy-list seq-preds))
+             (item-ancestors '())
              (min-from-data (loop for d in deps
                                   for dw = (gethash d wave-of-id)
                                   maximize (if dw (1+ dw) 0)))
@@ -537,11 +545,19 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                                  maximize (if pw (1+ pw) 0)))
              (min-wave (max min-from-data min-from-seq))
              (placed nil))
+        (dolist (d deps)
+          (let ((prod (gethash d id->item)))
+            (when (and prod (not (eq prod item)))
+              (pushnew prod direct-preds :test #'eq))))
+        (dolist (p direct-preds)
+          (pushnew p item-ancestors :test #'eq)
+          (dolist (anc (gethash p ancestors))
+            (pushnew anc item-ancestors :test #'eq)))
+        (setf (gethash item ancestors) item-ancestors)
         (when strict-par
           (dolist (w waves)
             (dolist (other w)
-              (when (and (not (member other seq-preds :test #'eq))
-                         (not (intersection (item-produced-ids other) deps :test #'string=))
+              (when (and (not (member other item-ancestors :test #'eq))
                          (items-conflict-p item other registry))
                 (error 'plan-effect-error
                        :left item :right other
@@ -640,11 +656,23 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                                        (first members)))))))
       (values out merged))))
 
+(defun validate-recovery-subplans (items root registry strict-par)
+  "Recursively compile-check `plan-retry' and `plan-fallback' bodies in ITEMS."
+  (dolist (item items)
+    (typecase item
+      (plan-retry
+       (compile-canonical-node (plan-retry-body item) root registry strict-par '()))
+      (plan-fallback
+       (compile-canonical-node (plan-fallback-primary item) root registry strict-par '())
+       (compile-canonical-node (plan-fallback-backup item) root registry strict-par '())))))
+
 (defun compile-canonical-node (canon root registry strict-par effect-row)
   "Schedule canonicalized CANON into waves, apply CSE alias rewriting and batch fusion."
   (let* ((seq-edges (make-hash-table :test #'eq))
          (flat-items (collect-seq-items-and-edges canon seq-edges))
-         (raw-waves (schedule-items flat-items seq-edges registry strict-par))
+         (raw-waves (progn
+                      (validate-recovery-subplans flat-items root registry strict-par)
+                      (schedule-items flat-items seq-edges registry strict-par)))
          (seen (make-hash-table :test #'equal))
          (alias-map (make-hash-table :test #'equal))
          (refs '())

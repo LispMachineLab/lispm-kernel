@@ -192,6 +192,19 @@
       (when (buffer-live-p buf)
         (kill-buffer buf)))))
 
+(ert-deftest lispm-kernel-plan-command-list-propagates-experimental-flag ()
+  (skip-unless (and lispm-kernel-plan-test-program
+                    (file-executable-p lispm-kernel-plan-test-program)))
+  (let* ((lispm-kernel-experimental-plan t)
+         (rt (lispm-kernel-start (list lispm-kernel-plan-test-program "--cpu-workers" "1"))))
+    (unwind-protect
+        (progn
+          (should (lispm-kernel-plan-test--wait
+                   rt (lambda () (lispm-kernel-runtime-hello rt))))
+          (should (memq :experimental-plan
+                        (plist-get (lispm-kernel-runtime-hello rt) :features))))
+      (lispm-kernel-stop rt))))
+
 (provide 'lispm-kernel-plan-test)
 
 ;;; lispm-kernel-plan-test.el ends here

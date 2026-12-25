@@ -176,13 +176,17 @@ PROGRAM is an executable file, or a command list (EXECUTABLE . ARGS) such
 as an SSH command running the kernel on HOST (a TRAMP remote prefix, or
 nil for this computer).  Its standard error goes to the buffer
 \" *lispm-kernel*\" (or \" *lispm-kernel HOST*\" when HOST is given)."
-  (let ((command (cond
-                  ((consp program) program)
-                  ((stringp program)
-                   (if (and lispm-kernel-experimental-plan (null host))
-                       (list program "--experimental-plan")
-                     (list program)))
-                  (t nil))))
+  (let* ((base-command (cond
+                        ((consp program) program)
+                        ((stringp program) (list program))
+                        (t nil)))
+         (command (if (and lispm-kernel-experimental-plan
+                           (null host)
+                           (consp base-command)
+                           (cl-every #'stringp base-command)
+                           (not (member "--experimental-plan" base-command)))
+                      (append base-command '("--experimental-plan"))
+                    base-command)))
     (unless (and (consp command)
                  (cl-every #'stringp command)
                  (if (consp program)
