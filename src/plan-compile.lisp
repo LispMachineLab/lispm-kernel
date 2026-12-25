@@ -192,7 +192,8 @@
   (or (eq source-type target-type)
       (eq target-type :any)
       (eq source-type :any)
-      (and (eq source-type :pos-int) (eq target-type :integer))))
+      (and (eq source-type :pos-int) (eq target-type :integer))
+      (and (eq source-type :plist) (eq target-type :list))))
 
 (defun item-leaf-calls (node)
   "Return all leaf `plan-call' structs nested inside NODE."
@@ -819,6 +820,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                                  :canonical-key (list* (plan-call-op item) (canonical-key-args new-args)
                                                        (when handlers (list :handlers handlers)))
                                  :resource (plan-call-resource item)
+                                 :lexical-resource (plan-call-lexical-resource item)
                                  :effectful (plan-call-effectful item)
                                  :handlers handlers)))))
         (plan-retry
