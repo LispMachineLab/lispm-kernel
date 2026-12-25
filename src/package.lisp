@@ -156,6 +156,7 @@
            #:*agent-effect-timeout*
            #:*agent-max-events*
            #:*agent-chunk-limit*
+           #:*experimental-plan*
            #:kernel-epoch
            #:kernel-agent-snapshot
            #:kernel-agent-list
@@ -187,7 +188,8 @@
                 #:define-job
                 #:checkpoint
                 #:parallel-map
-                #:*cache-clearers*)
+                #:*cache-clearers*
+                #:*experimental-plan*)
   (:export ;; Conditions
            #:plan-error
            #:plan-syntax-error

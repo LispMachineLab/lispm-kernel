@@ -77,6 +77,13 @@ It gives way to typing after them; one callback can take longer."
 The kernel is asked to cancel it.  Nil waits for ever."
   :type '(choice (const :tag "Never" nil) number))
 
+(defcustom lispm-kernel-experimental-plan nil
+  "When non-nil, pass `--experimental-plan' when starting a local kernel.
+This opts into experimental algebraic Plan IR jobs (`plan-compile',
+`plan-run'), stamp-cached `read-file-range', and opt-in `P_agents'
+algebraic wave scheduling."
+  :type 'boolean)
+
 (defvar lispm-kernel-scheduler nil
   "Nil, or a function that schedules the taking in of a runtime's messages.
 It is called with the runtime and returns non-nil when it took it; else a
@@ -169,7 +176,13 @@ PROGRAM is an executable file, or a command list (EXECUTABLE . ARGS) such
 as an SSH command running the kernel on HOST (a TRAMP remote prefix, or
 nil for this computer).  Its standard error goes to the buffer
 \" *lispm-kernel*\" (or \" *lispm-kernel HOST*\" when HOST is given)."
-  (let ((command (if (consp program) program (and (stringp program) (list program)))))
+  (let ((command (cond
+                  ((consp program) program)
+                  ((stringp program)
+                   (if (and lispm-kernel-experimental-plan (null host))
+                       (list program "--experimental-plan")
+                     (list program)))
+                  (t nil))))
     (unless (and (consp command)
                  (cl-every #'stringp command)
                  (if (consp program)

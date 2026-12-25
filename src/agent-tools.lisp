@@ -235,7 +235,8 @@ Validates and reuses the kernel's nanosecond file-stamp cache when unchanged."
            (cache-key (list :read-file-range path off lim cap)))
       (checkpoint)
       (multiple-value-bind (cached hit-p)
-          (lispm-kernel/plan:plan-cache-get-file cache-key path)
+          (when *experimental-plan*
+            (lispm-kernel/plan:plan-cache-get-file cache-key path))
         (if hit-p
             (list :path path :content cached :cached t)
             (progn
@@ -250,10 +251,13 @@ Validates and reuses the kernel's nanosecond file-stamp cache when unchanged."
                     (multiple-value-bind (lines more-p byte-trunc-p)
                         (agent-read-stream-lines stream off lim cap)
                       (setf output (agent-format-numbered-lines lines off lim more-p byte-trunc-p))
-                      (lispm-kernel/plan:plan-cache-put-file cache-key path stamp output))))
+                      (when *experimental-plan*
+                        (lispm-kernel/plan:plan-cache-put-file cache-key path stamp output)))))
                 (unless handled
                   (job-error "Cannot read regular file: ~A" path))
-                (list :path path :content output :cached nil))))))))
+                (if *experimental-plan*
+                    (list :path path :content output :cached nil)
+                    (list :path path :content output)))))))))
 
 ;;;; Tool classification, routing guards, and job-plan builders
 
@@ -690,6 +694,7 @@ editor and unknown tools route to `:editor' with `:ask'."
   (auto-continue t :type boolean)
   (effect-timeout nil :type (or null real))
   (tool-policies '() :type list)
+  (experimental-plan nil :type boolean)
   (batch-editor-reads nil :type boolean)
   (viewport :visible :type (member :visible :hidden))
   (turn-seq 0 :type integer)
@@ -815,6 +820,8 @@ editor and unknown tools route to `:editor' with `:ask'."
     (setf (agent-actor-effect-timeout actor) (max 0.01 (getf config :effect-timeout))))
   (when (agent-plist-member-p config :tool-policies)
     (setf (agent-actor-tool-policies actor) (getf config :tool-policies)))
+  (when (agent-plist-member-p config :experimental-plan)
+    (setf (agent-actor-experimental-plan actor) (and (getf config :experimental-plan) t)))
   (when (agent-plist-member-p config :batch-editor-reads)
     (setf (agent-actor-batch-editor-reads actor) (and (getf config :batch-editor-reads) t)))
   (when (member (getf config :viewport) '(:visible :hidden))

@@ -67,6 +67,8 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
           do (cond
                ((string= flag "--version")
                 (return-from parse-cli-options :version))
+               ((string= flag "--experimental-plan")
+                (setf (getf options :experimental-plan) t))
                ((string= flag "--socket")
                 (unless rest
                   (message-error "Option ~A requires a path argument" flag))
@@ -86,6 +88,14 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
                           (parse-bounded-integer flag (pop rest) min max)))))))
     options))
 
+(defun experimental-plan-env-p ()
+  "Return true when `LISPM_KERNEL_EXPERIMENTAL_PLAN' enables the experimental plan feature."
+  (let ((raw (sb-posix:getenv "LISPM_KERNEL_EXPERIMENTAL_PLAN")))
+    (and (stringp raw)
+         (plusp (length raw))
+         (not (member raw '("0" "false" "no" "off") :test #'string-equal))
+         t)))
+
 (defun hello (&optional kernel)
   "Construct the initial `(hello ...)' greeting form for optional KERNEL."
   (list 'hello
@@ -100,7 +110,8 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
                       :reactor *max-reactor-slots*
                       :stream-credit *exec-stream-credit*)
         :nanoseconds (and (lispm-kernel/files:native-stat-p) t)
-        :features '(:agent-actors :sse-decode :effect-rpc :socket-reconnect)
+        :features (append '(:agent-actors :sse-decode :effect-rpc :socket-reconnect)
+                          (when *experimental-plan* '(:experimental-plan)))
         :jobs (sort (loop for name being the hash-keys of *jobs* collect name) #'string<)))
 
 (declaim (ftype (function () *) main))
@@ -290,7 +301,10 @@ with SOCKET-PATH once bound and listening."
               +protocol+ (lisp-implementation-type) (lisp-implementation-version))
       (finish-output)
       (sb-ext:exit :code 0))
-    (setf (sb-ext:bytes-consed-between-gcs) (* 16 1024 1024))
+    (setf (sb-ext:bytes-consed-between-gcs) (* 16 1024 1024)
+          *experimental-plan* (or (getf options :experimental-plan)
+                                  (experimental-plan-env-p)
+                                  *experimental-plan*))
     (let* ((*cpu-workers* (or (getf options :cpu-workers) *cpu-workers*))
            (*io-workers* (or (getf options :io-workers) *io-workers*))
            (*subworkers* (or (getf options :subworkers) *subworkers*))

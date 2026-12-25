@@ -271,30 +271,38 @@
                                 when (>= (get-internal-real-time) deadline)
                                   do (return nil)
                                 do (sb-thread:condition-wait condvar lock :timeout 0.1))))))
-               (lispm-kernel:handle-message
-                kernel
-                `(:submit 1 :plan-compile
-                          (:plan (:allow (:read-fs)
-                                  (:par (:perform :read-file :id "f1" :path "hello.txt")
-                                        (:perform :read-file :id "f2" :path "./hello.txt")))
-                           :root ,dir)))
-               (let ((msg1 (await-done 1)))
-                 (is (eq :success (third msg1)))
-                 (is (equal '(:read-fs) (getf (fourth msg1) :effect-row)))
-                 (is (= 1 (getf (getf (fourth msg1) :stats) :deduped))))
-               (lispm-kernel:handle-message
-                kernel
-                `(:submit 2 :plan-run
-                          (:plan (:par (:perform :read-file :id "f1" :path "hello.txt")
-                                       (:perform :read-file :id "f2" :path "./hello.txt")
-                                       (:call :echo :id "e1" :value 99))
-                           :root ,dir)))
-               (let ((msg2 (await-done 2)))
-                 (is (eq :success (third msg2)))
-                 (let ((payload (fourth msg2)))
-                   (is (string= "hello-kernel-plan" (plan-test-result-by-id payload "f1")))
-                   (is (string= "hello-kernel-plan" (plan-test-result-by-id payload "f2")))
-                   (is (eql 99 (plan-test-result-by-id payload "e1"))))))
+                    (lispm-kernel:handle-message
+                     kernel
+                     `(:submit 0 :plan-compile
+                               (:plan (:call :echo :id "e0" :value 1) :root ,dir)))
+                    (let ((msg0 (await-done 0)))
+                      ;; Default-OFF: experimental plan jobs fail cleanly until enabled.
+                      (is (eq :failed (third msg0))))
+                    (with-globals ((lispm-kernel:*experimental-plan* t))
+                      (lispm-kernel:handle-message
+                       kernel
+                       `(:submit 1 :plan-compile
+                                 (:plan (:allow (:read-fs)
+                                         (:par (:perform :read-file :id "f1" :path "hello.txt")
+                                               (:perform :read-file :id "f2" :path "./hello.txt")))
+                                  :root ,dir)))
+                      (let ((msg1 (await-done 1)))
+                        (is (eq :success (third msg1)))
+                        (is (equal '(:read-fs) (getf (fourth msg1) :effect-row)))
+                        (is (= 1 (getf (getf (fourth msg1) :stats) :deduped))))
+                      (lispm-kernel:handle-message
+                       kernel
+                       `(:submit 2 :plan-run
+                                 (:plan (:par (:perform :read-file :id "f1" :path "hello.txt")
+                                              (:perform :read-file :id "f2" :path "./hello.txt")
+                                              (:call :echo :id "e1" :value 99))
+                                  :root ,dir)))
+                      (let ((msg2 (await-done 2)))
+                        (is (eq :success (third msg2)))
+                        (let ((payload (fourth msg2)))
+                          (is (string= "hello-kernel-plan" (plan-test-result-by-id payload "f1")))
+                          (is (string= "hello-kernel-plan" (plan-test-result-by-id payload "f2")))
+                          (is (eql 99 (plan-test-result-by-id payload "e1")))))))
           (lispm-kernel:stop-kernel kernel))))))
 
 (deftest plan-dataflow-static-type-checks-and-cycles ()

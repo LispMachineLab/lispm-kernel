@@ -686,7 +686,8 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
     (write-string (sse-event "{\"type\":\"message_stop\"}" "message_stop") out)))
 
 (deftest agent-algebraic-dedup-and-wave-barriers ()
-  (with-directory (dir)
+  (with-globals ((lispm-kernel:*experimental-plan* t))
+    (with-directory (dir)
     (let ((target (path dir "doc.txt")))
       (write-file target "version-1")
       ;; 1) Duplicate idempotent read_buffer calls emit only ONE editor-effect-request.
@@ -707,6 +708,7 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
                                                           (mock-http-server-port srv))
                                             :root ,dir
                                             :auto-continue nil
+                                            :experimental-plan t
                                             :tool-policies (:auto ("read_buffer"))))))
                (send kernel (message-string '(agent-turn "s-dedup" (:turn-id "t1" :body "{}"))))
                (let* ((msgs (await collector
@@ -756,6 +758,7 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
                                                           (mock-http-server-port srv))
                                             :root ,dir
                                             :auto-continue nil
+                                            :experimental-plan t
                                             :tool-policies (:auto ("read_file" "edit_file"))))))
                (send kernel (message-string '(agent-turn "s-wave" (:turn-id "t1" :body "{}"))))
                ;; Wait for edit_file editor-effect-request (only emitted after wave 0 read_file finishes).
@@ -808,6 +811,7 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
                                                           (mock-http-server-port srv))
                                             :root ,dir
                                             :auto-continue nil
+                                            :experimental-plan t
                                             :batch-editor-reads t
                                             :tool-policies (:auto ("read_buffer"))))))
                (send kernel (message-string '(agent-turn "s-batch" (:turn-id "t1" :body "{}"))))
@@ -866,4 +870,4 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
                (d3 (find-if (lambda (m) (and (eq (first m) :done) (eql (second m) 703))) m3)))
           (is (eq :success (third d3)))
           (is (null (getf (fourth d3) :cached)))
-          (is (search "version-3-fresh" (getf (fourth d3) :content))))))))
+          (is (search "version-3-fresh" (getf (fourth d3) :content)))))))))

@@ -669,7 +669,10 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
 ;;;; Kernel wire jobs (:plan-compile and :plan-run)
 
 (define-job (plan-compile :class :cpu) (input)
-  "Type-check, effect-check, canonicalize, deduplicate, fuse, and wave-schedule `:plan'."
+  "Type-check, effect-check, canonicalize, deduplicate, fuse, and wave-schedule `:plan'.
+Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMENTAL_PLAN=1')."
+  (unless *experimental-plan*
+    (job-error "Experimental plan IR is disabled (pass --experimental-plan or set LISPM_KERNEL_EXPERIMENTAL_PLAN=1)"))
   (destructuring-bind (&key plan (root ".") strict-par) input
     (handler-case
         (compiled-plan-to-sexp
@@ -679,7 +682,10 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
         (job-error "~A" condition)))))
 
 (define-job (plan-run :class :io) (input)
-  "Compile and execute `:plan' in parallel on kernel worker pools with effect handlers."
+  "Compile and execute `:plan' in parallel on kernel worker pools with effect handlers.
+Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMENTAL_PLAN=1')."
+  (unless *experimental-plan*
+    (job-error "Experimental plan IR is disabled (pass --experimental-plan or set LISPM_KERNEL_EXPERIMENTAL_PLAN=1)"))
   (destructuring-bind (&key plan (root ".") (use-cache t) strict-par (threads 4)) input
     (check-type threads (integer 1 32))
     (handler-case

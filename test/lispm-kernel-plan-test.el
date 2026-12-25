@@ -55,12 +55,34 @@
   (should-error (lispm-plan-call 'echo :value 1) :type 'lispm-kernel-plan-error)
   (should-error (lispm-plan-call :echo :value) :type 'lispm-kernel-plan-error))
 
+(ert-deftest lispm-kernel-plan-disabled-by-default ()
+  (let* ((lispm-kernel-experimental-plan nil)
+         (rt (lispm-kernel-start lispm-kernel-plan-test-program)))
+    (unwind-protect
+        (let ((done nil)
+              (status nil))
+          (should (lispm-kernel-plan-test--wait
+                   rt (lambda () (lispm-kernel-runtime-hello rt))))
+          (should-not (lispm-kernel-feature-p rt :experimental-plan))
+          (lispm-kernel-plan-compile
+           rt (lispm-plan-call :echo :value 1)
+           :on-result (lambda (kind _val)
+                        (unless (eq kind 'chunk)
+                          (setq status kind done t))))
+          (should (lispm-kernel-plan-test--wait rt (lambda () done)))
+          (should (eq status 'failed)))
+      (lispm-kernel-stop rt))))
+
 (ert-deftest lispm-kernel-plan-compile-and-run-roundtrip ()
-  (let ((dir (make-temp-file "lispm-plan-test-" t))
-        (rt (lispm-kernel-start lispm-kernel-plan-test-program)))
+  (let* ((lispm-kernel-experimental-plan t)
+         (dir (make-temp-file "lispm-plan-test-" t))
+         (rt (lispm-kernel-start lispm-kernel-plan-test-program)))
     (unwind-protect
         (let ((file-a (expand-file-name "a.txt" dir))
               (file-b (expand-file-name "b.txt" dir)))
+          (should (lispm-kernel-plan-test--wait
+                   rt (lambda () (lispm-kernel-runtime-hello rt))))
+          (should (lispm-kernel-feature-p rt :experimental-plan))
           (with-temp-file file-a (insert "hello-from-a"))
           (with-temp-file file-b (insert "hello-from-b"))
           (let* ((plan (lispm-plan-allow
