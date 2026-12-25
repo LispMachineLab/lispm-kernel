@@ -190,11 +190,11 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                             (agent-handle-http-done mgr actor status value))))))
       (setf (agent-turn-stream-job-id turn) job-id))))
 
-(defun agent-settle-call (mgr actor call result-str is-error)
-  "Record outcome of CALL on ACTOR, emit `:tool-result', and advance turn if done."
+(defun agent-record-call-settlement (mgr actor call result-str is-error)
+  "Mark CALL `:done', record summary in resync log, and emit `:tool-result'."
   (let ((turn (agent-actor-turn actor))
         (log (agent-actor-resync actor)))
-    (when turn
+    (when (and turn (not (eq (agent-call-status call) :done)))
       (setf (agent-call-status call) :done
             (agent-call-result call) result-str
             (agent-call-is-error call) (and is-error t))
@@ -207,8 +207,31 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                            :result result-str)))
         (setf (agent-resync-log-completed-tools log)
               (agent-append-limited (agent-resync-log-completed-tools log) summary 64))
-        (agent-emit-turn-event mgr actor (list* :type :tool-result summary)))
-      (agent-maybe-finish-wave mgr actor))))
+        (agent-emit-turn-event mgr actor (list* :type :tool-result summary))))))
+
+(defun agent-invalidate-cache-for-call (actor call)
+  "Invalidate kernel plan cache entries impacted by mutating CALL."
+  (let* ((spec (agent-tool-plan-spec (agent-call-name call)))
+         (eff (lispm-kernel/plan:op-spec-effect spec)))
+    (cond
+      ((eq eff :write-fs)
+       (let* ((obj (agent-parse-json-object (agent-call-input-json call)))
+              (raw (lispm-kernel/json:json-get obj "path")))
+         (if (stringp raw)
+             (lispm-kernel/plan:plan-cache-invalidate-kernel-path
+              (agent-canonicalize-with-ancestor (agent-resolve-path (agent-actor-root actor) raw)))
+             (lispm-kernel/plan:plan-cache-bump-kernel-epoch))))
+      ((eq eff :world)
+       (lispm-kernel/plan:plan-cache-bump-kernel-epoch)))))
+
+(defun agent-settle-call (mgr actor call result-str is-error)
+  "Record outcome of CALL and its deduplicated dependents, then advance wave."
+  (when (agent-actor-turn actor)
+    (agent-invalidate-cache-for-call actor call)
+    (agent-record-call-settlement mgr actor call result-str is-error)
+    (dolist (dep (agent-call-dependents call))
+      (agent-record-call-settlement mgr actor dep result-str is-error))
+    (agent-maybe-finish-wave mgr actor)))
 
 (defun agent-dispatch-kernel-tool (mgr actor call)
   "Execute kernel-hosted CALL via `P_scheduler' without blocking Emacs."
@@ -259,6 +282,38 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                (list :call-id (agent-call-wire-id call)
                      :tool (agent-call-name call)
                      :input-json (agent-call-input-json call))
+               :timeout (max 1 (ceiling timeout))))))
+
+(defun agent-dispatch-editor-read-batch (mgr actor calls)
+  "Coalesce multiple read-only editor CALLS into one `:editor-read-batch' RPC."
+  (let* ((turn (agent-actor-turn actor))
+         (effect-id (agent-manager-next-effect-id mgr))
+         (timeout (or (agent-actor-effect-timeout actor) *agent-effect-timeout*))
+         (call-ids (mapcar #'agent-call-id calls))
+         (items (mapcar (lambda (c)
+                          (list :call-id (agent-call-wire-id c)
+                                :key (agent-call-id c)
+                                :tool (agent-call-name c)
+                                :input-json (agent-call-input-json c)))
+                        calls))
+         (eff (make-agent-effect effect-id
+                                 (first call-ids)
+                                 :editor-read-batch
+                                 "editor_read_batch"
+                                 "{}"
+                                 (agent-deadline-sec timeout)
+                                 call-ids)))
+    (incf (agent-manager-next-effect-id mgr))
+    (dolist (c calls)
+      (setf (agent-call-status c) :awaiting-effect
+            (agent-call-effect-id c) effect-id))
+    (setf (gethash effect-id (agent-turn-effects-by-id turn)) eff)
+    (agent-wire-emit
+     mgr (list 'editor-effect-request
+               (agent-actor-session actor)
+               effect-id
+               :editor-read-batch
+               (list :items items)
                :timeout (max 1 (ceiling timeout))))))
 
 (defun agent-dispatch-call (mgr actor call)
@@ -316,51 +371,59 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
              (when usage (list :usage usage))))))
 
 (defun agent-maybe-finish-wave (mgr actor)
-  "If all CALLS in ACTOR's non-empty active wave settled, advance or end turn."
+  "Advance to the next algebraic wave, or finish/continue turn when all calls settle."
   (let ((turn (agent-actor-turn actor)))
     (when (and turn
                (not (agent-turn-dispatching turn))
                (member (agent-actor-state actor)
                        '(:acting :awaiting-approval :awaiting-effect))
-               (consp (agent-turn-calls turn))
-               (every (lambda (c) (eq (agent-call-status c) :done))
-                      (agent-turn-calls turn)))
-      (let* ((calls (agent-turn-calls turn))
-             (blocks (agent-turn-last-blocks turn))
-             (results (loop for c in calls
-                            collect (list :call-id (agent-call-wire-id c)
-                                          :tool (agent-call-name c)
-                                          :is-error (agent-call-is-error c)
-                                          :result (or (agent-call-result c) ""))))
-             (records (loop for c in calls
-                            collect (list :id (agent-call-wire-id c)
-                                          :result (or (agent-call-result c) "")
-                                          :is-error (agent-call-is-error c)))))
-        (setf (agent-turn-calls turn) '())
-        (clrhash (agent-turn-calls-by-id turn))
-        (clrhash (agent-turn-effects-by-id turn))
-        (cond
-          ((not (agent-turn-auto-continue turn))
-           (agent-finish-turn-with-summary mgr actor turn :done :turn-done results))
-          ((>= (agent-turn-step turn) (agent-turn-max-steps turn))
-           (agent-finish-turn-with-summary mgr actor turn :step-limit :step-limit results))
-          (t
-           (handler-case
-               (let ((next-body (agent-append-next-turn-body
-                                 (agent-actor-dialect actor)
-                                 (agent-turn-body-json turn)
-                                 blocks records)))
-                 (incf (agent-turn-step turn))
-                 (setf (agent-turn-body-json turn) next-body)
-                 (agent-start-http-step mgr actor))
-             (serious-condition (condition)
-               (let ((turn-id (agent-turn-id turn))
-                     (step (agent-turn-step turn)))
-                 (agent-retire-turn actor)
-                 (agent-emit-turn-event
-                  mgr actor (list :turn-id turn-id :step step :type :turn-error
-                                  :status 0 :error-type "body_build_error"
-                                  :message (condition-text condition))))))))))
+               (consp (agent-turn-calls turn)))
+      (when (and (consp (agent-turn-active-wave turn))
+                 (every (lambda (c) (eq (agent-call-status c) :done))
+                        (agent-turn-active-wave turn))
+                 (consp (agent-turn-pending-waves turn)))
+        (agent-launch-next-wave mgr actor)
+        (return-from agent-maybe-finish-wave nil))
+      (when (every (lambda (c) (eq (agent-call-status c) :done))
+                   (agent-turn-calls turn))
+        (let* ((calls (agent-turn-calls turn))
+               (blocks (agent-turn-last-blocks turn))
+               (results (loop for c in calls
+                              collect (list :call-id (agent-call-wire-id c)
+                                            :tool (agent-call-name c)
+                                            :is-error (agent-call-is-error c)
+                                            :result (or (agent-call-result c) ""))))
+               (records (loop for c in calls
+                              collect (list :id (agent-call-wire-id c)
+                                            :result (or (agent-call-result c) "")
+                                            :is-error (agent-call-is-error c)))))
+          (setf (agent-turn-calls turn) '()
+                (agent-turn-active-wave turn) '()
+                (agent-turn-pending-waves turn) '())
+          (clrhash (agent-turn-calls-by-id turn))
+          (clrhash (agent-turn-effects-by-id turn))
+          (cond
+            ((not (agent-turn-auto-continue turn))
+             (agent-finish-turn-with-summary mgr actor turn :done :turn-done results))
+            ((>= (agent-turn-step turn) (agent-turn-max-steps turn))
+             (agent-finish-turn-with-summary mgr actor turn :step-limit :step-limit results))
+            (t
+             (handler-case
+                 (let ((next-body (agent-append-next-turn-body
+                                   (agent-actor-dialect actor)
+                                   (agent-turn-body-json turn)
+                                   blocks records)))
+                   (incf (agent-turn-step turn))
+                   (setf (agent-turn-body-json turn) next-body)
+                   (agent-start-http-step mgr actor))
+               (serious-condition (condition)
+                 (let ((turn-id (agent-turn-id turn))
+                       (step (agent-turn-step turn)))
+                   (agent-retire-turn actor)
+                   (agent-emit-turn-event
+                    mgr actor (list :turn-id turn-id :step step :type :turn-error
+                                    :status 0 :error-type "body_build_error"
+                                    :message (condition-text condition)))))))))))
     (agent-refresh-acting-state actor)))
 
 (defun agent-handle-http-done (mgr actor status value)
@@ -432,12 +495,58 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
               unless (gethash candidate table)
                 do (return candidate)))))
 
+(defun agent-launch-next-wave (mgr actor)
+  "Pop and launch the next scheduled algebraic wave on ACTOR's active turn."
+  (let* ((turn (agent-actor-turn actor))
+         (wave-entries (pop (agent-turn-pending-waves turn))))
+    (when (and turn wave-entries)
+      (let* ((batch-enabled (agent-actor-batch-editor-reads actor))
+             (batch-calls
+               (when batch-enabled
+                 (loop for (call . inv-p) in wave-entries
+                       when (and (not inv-p) (agent-call-editor-read-batchable-p call))
+                         collect call)))
+             (use-batch (> (length batch-calls) 1)))
+        (setf (agent-turn-active-wave turn) (mapcar #'car wave-entries)
+              (agent-turn-dispatching turn) t)
+        (unwind-protect
+             (progn
+               (when use-batch
+                 (agent-dispatch-editor-read-batch mgr actor batch-calls))
+               (dolist (entry wave-entries)
+                 (let ((call (car entry))
+                       (inv-p (cdr entry)))
+                   (unless (and use-batch (member call batch-calls :test #'eq))
+                     (cond
+                       (inv-p
+                        (agent-settle-call
+                         mgr actor call
+                         "INVALID_JSON: the input of this call was not valid JSON. Make the call again." t))
+                       ((eq (agent-call-approval call) :deny)
+                        (agent-settle-call mgr actor call "Tool call denied by policy." t))
+                       ((eq (agent-call-approval call) :ask)
+                        (setf (agent-call-status call) :awaiting-approval)
+                        (agent-wire-emit mgr (list 'approval-request
+                                                   (agent-actor-session actor)
+                                                   (agent-call-id call)
+                                                   (agent-call-name call)
+                                                   (agent-call-input-json call)
+                                                   (agent-call-reasons call))))
+                       (t
+                        (agent-dispatch-call mgr actor call)))))))
+          (when (eq (agent-actor-turn actor) turn)
+            (setf (agent-turn-dispatching turn) nil)))
+        (agent-refresh-acting-state actor)
+        (agent-maybe-finish-wave mgr actor)))))
+
 (defun agent-begin-tool-wave (mgr actor tool-blocks invalid)
-  "Create, classify, and launch all tool calls in TOOL-BLOCKS for ACTOR."
+  "Create, classify, algebraically schedule, and launch TOOL-BLOCKS for ACTOR."
   (let ((turn (agent-actor-turn actor))
         (calls '()))
     (setf (agent-actor-state actor) :acting
-          (agent-turn-calls turn) '())
+          (agent-turn-calls turn) '()
+          (agent-turn-active-wave turn) '()
+          (agent-turn-pending-waves turn) '())
     (clrhash (agent-turn-calls-by-id turn))
     (clrhash (agent-turn-effects-by-id turn))
     (dolist (b tool-blocks)
@@ -453,30 +562,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
             (setf (gethash key (agent-turn-calls-by-id turn)) call)))))
     (setf calls (nreverse calls)
           (agent-turn-calls turn) calls
-          (agent-turn-dispatching turn) t)
-    (unwind-protect
-         (dolist (call calls)
-           (cond
-             ((member (agent-call-wire-id call) invalid :test #'string=)
-              (agent-settle-call
-               mgr actor call
-               "INVALID_JSON: the input of this call was not valid JSON. Make the call again." t))
-             ((eq (agent-call-approval call) :deny)
-              (agent-settle-call mgr actor call "Tool call denied by policy." t))
-             ((eq (agent-call-approval call) :ask)
-              (setf (agent-call-status call) :awaiting-approval)
-              (agent-wire-emit mgr (list 'approval-request
-                                         (agent-actor-session actor)
-                                         (agent-call-id call)
-                                         (agent-call-name call)
-                                         (agent-call-input-json call)
-                                         (agent-call-reasons call))))
-             (t
-              (agent-dispatch-call mgr actor call))))
-      (when (eq (agent-actor-turn actor) turn)
-        (setf (agent-turn-dispatching turn) nil)))
-    (agent-refresh-acting-state actor)
-    (agent-maybe-finish-wave mgr actor)))
+          (agent-turn-pending-waves turn)
+          (agent-plan-tool-waves calls invalid (agent-actor-root actor)))
+    (agent-launch-next-wave mgr actor)))
 
 ;;;; Snapshot, resync, cancellation & command handlers
 
@@ -599,20 +687,54 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                  (list :turn-id turn-id :step step :type :turn-cancelled
                                        :reason reason))))))
 
+(defun agent-coerce-effect-text (result)
+  "Convert effect RESULT datum to a string for tool settlement."
+  (cond ((stringp result) result)
+        ((null result) "")
+        (t (princ-to-string result))))
+
 (defun agent-handle-effect-reply-cmd (mgr actor effect-id status result)
-  "Apply `:agent-effect-reply' for ACTOR/EFFECT-ID."
+  "Apply `:agent-effect-reply' for ACTOR/EFFECT-ID (single or batched)."
   (let ((turn (agent-actor-turn actor)))
     (when turn
       (let ((eff (gethash effect-id (agent-turn-effects-by-id turn))))
         (when eff
           (remhash effect-id (agent-turn-effects-by-id turn))
-          (let ((call (gethash (agent-effect-call-id eff) (agent-turn-calls-by-id turn))))
-            (when (and call (eq (agent-call-status call) :awaiting-effect))
-              (let ((text (cond ((stringp result) result)
-                                ((null result) "")
-                                (t (princ-to-string result))))
-                    (err-p (not (eq status :ok))))
-                (agent-settle-call mgr actor call text err-p)))))))))
+          (let ((batch-ids (agent-effect-batch-call-ids eff)))
+            (if batch-ids
+                (let ((items (and (eq status :ok) (listp result) result)))
+                  (setf (agent-turn-dispatching turn) t)
+                  (unwind-protect
+                       (dolist (cid batch-ids)
+                         (let ((call (gethash cid (agent-turn-calls-by-id turn))))
+                           (when (and call (eq (agent-call-status call) :awaiting-effect))
+                             (let ((item (and items
+                                              (find-if (lambda (e)
+                                                         (and (listp e)
+                                                              (or (equal (getf e :key) cid)
+                                                                  (equal (getf e :call-id)
+                                                                         (agent-call-wire-id call)))))
+                                                       items))))
+                               (if item
+                                   (agent-settle-call
+                                    mgr actor call
+                                    (agent-coerce-effect-text (getf item :result))
+                                    (not (eq (getf item :status :ok) :ok)))
+                                   (agent-settle-call
+                                    mgr actor call
+                                    (if (eq status :ok)
+                                        "Missing item in :editor-read-batch reply."
+                                        (agent-coerce-effect-text result))
+                                    t))))))
+                    (when (eq (agent-actor-turn actor) turn)
+                      (setf (agent-turn-dispatching turn) nil)))
+                  (agent-refresh-acting-state actor)
+                  (agent-maybe-finish-wave mgr actor))
+                (let ((call (gethash (agent-effect-call-id eff) (agent-turn-calls-by-id turn))))
+                  (when (and call (eq (agent-call-status call) :awaiting-effect))
+                    (agent-settle-call mgr actor call
+                                       (agent-coerce-effect-text result)
+                                       (not (eq status :ok))))))))))))
 
 (defun agent-handle-approval-decision-cmd (mgr actor call-id decision reason)
   "Apply `:agent-approval-decision' for ACTOR/CALL-ID."
@@ -745,22 +867,23 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
     (dolist (pair expired)
       (let* ((eid (car pair))
              (eff (cdr pair))
-             (call (gethash (agent-effect-call-id eff) (agent-turn-calls-by-id turn))))
+             (target-ids (or (agent-effect-batch-call-ids eff)
+                             (list (agent-effect-call-id eff))))
+             (msg (format nil "Editor effect ~A timed out after ~As"
+                          (agent-effect-tool eff)
+                          (or (agent-actor-effect-timeout actor) *agent-effect-timeout*))))
         (remhash eid (agent-turn-effects-by-id turn))
         (agent-emit-turn-event mgr actor
                                (list :turn-id (agent-turn-id turn)
                                      :step (agent-turn-step turn)
                                      :type :effect-timeout
                                      :effect-id eid
-                                     :call-id (if call (agent-call-wire-id call) (agent-effect-call-id eff))
+                                     :call-id (agent-effect-call-id eff)
                                      :tool (agent-effect-tool eff)))
-        (when (and call (eq (agent-call-status call) :awaiting-effect))
-          (agent-settle-call
-           mgr actor call
-           (format nil "Editor effect ~A timed out after ~As"
-                   (agent-effect-tool eff)
-                   (or (agent-actor-effect-timeout actor) *agent-effect-timeout*))
-           t))))))
+        (dolist (cid target-ids)
+          (let ((call (gethash cid (agent-turn-calls-by-id turn))))
+            (when (and call (eq (agent-call-status call) :awaiting-effect))
+              (agent-settle-call mgr actor call msg t))))))))
 
 (defun agent-advance-timers (mgr now)
   "Flush expired delta coalescers and expire timed-out editor effects cleanly."

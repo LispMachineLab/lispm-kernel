@@ -225,27 +225,35 @@
       (values (nreverse kept) more-lines byte-truncated))))
 
 (define-job (read-file-range :class :io) (input)
-  "Read bounded numbered lines from regular file `:path' on an `:io' worker."
+  "Read bounded numbered lines from regular file `:path' on an `:io' worker.
+Validates and reuses the kernel's nanosecond file-stamp cache when unchanged."
   (destructuring-bind (&key path (offset 1) (limit 2000) (max-bytes 262144)) input
     (check-type path string)
-    (let ((off (max 1 offset))
-          (lim (min 2000 (max 1 limit)))
-          (cap (min 4194304 (max 1024 max-bytes))))
+    (let* ((off (max 1 offset))
+           (lim (min 2000 (max 1 limit)))
+           (cap (min 4194304 (max 1024 max-bytes)))
+           (cache-key (list :read-file-range path off lim cap)))
       (checkpoint)
-      (let ((stamp0 (lispm-kernel/files:file-stamp path :follow t)))
-        (when (and stamp0 (eq (lispm-kernel/files:stamp-kind stamp0) :directory))
-          (job-error "~A is a directory; use list_directory" path)))
-      (let ((handled nil)
-            (output ""))
-        (lispm-kernel/files:with-regular-file (stream stamp path)
-          (when (lispm-kernel/files:stamp-p stamp)
-            (setf handled t)
-            (multiple-value-bind (lines more-p byte-trunc-p)
-                (agent-read-stream-lines stream off lim cap)
-              (setf output (agent-format-numbered-lines lines off lim more-p byte-trunc-p)))))
-        (unless handled
-          (job-error "Cannot read regular file: ~A" path))
-        (list :path path :content output)))))
+      (multiple-value-bind (cached hit-p)
+          (lispm-kernel/plan:plan-cache-get-file cache-key path)
+        (if hit-p
+            (list :path path :content cached :cached t)
+            (progn
+              (let ((stamp0 (lispm-kernel/files:file-stamp path :follow t)))
+                (when (and stamp0 (eq (lispm-kernel/files:stamp-kind stamp0) :directory))
+                  (job-error "~A is a directory; use list_directory" path)))
+              (let ((handled nil)
+                    (output ""))
+                (lispm-kernel/files:with-regular-file (stream stamp path)
+                  (when (lispm-kernel/files:stamp-p stamp)
+                    (setf handled t)
+                    (multiple-value-bind (lines more-p byte-trunc-p)
+                        (agent-read-stream-lines stream off lim cap)
+                      (setf output (agent-format-numbered-lines lines off lim more-p byte-trunc-p))
+                      (lispm-kernel/plan:plan-cache-put-file cache-key path stamp output))))
+                (unless handled
+                  (job-error "Cannot read regular file: ~A" path))
+                (list :path path :content output :cached nil))))))))
 
 ;;;; Tool classification, routing guards, and job-plan builders
 
@@ -590,15 +598,16 @@ editor and unknown tools route to `:editor' with `:ask'."
   "Byte credit limit on internal reactor chunks queued toward `P_agents'.")
 
 (defstruct (agent-effect (:constructor make-agent-effect
-                          (id call-id kind tool input-json deadline))
+                          (id call-id kind tool input-json deadline &optional batch-call-ids))
                          (:copier nil))
-  "One outstanding Kernel -> Emacs `editor-effect-request'."
+  "One outstanding Kernel -> Emacs `editor-effect-request' (single or batched)."
   (id 0 :type integer :read-only t)
   (call-id "" :type string :read-only t)
   (kind :tool :type keyword :read-only t)
   (tool "" :type string :read-only t)
   (input-json "{}" :type string :read-only t)
-  (deadline 0 :type integer :read-only t))
+  (deadline 0 :type integer :read-only t)
+  (batch-call-ids '() :type list :read-only t))
 
 (defstruct (agent-call (:constructor make-agent-call
                         (id wire-id name input-json host approval))
@@ -615,6 +624,8 @@ editor and unknown tools route to `:editor' with `:ask'."
   (effect-id nil :type (or null integer))
   (reasons '() :type list)
   (chunks '() :type list)
+  (dedup-of nil :type (or null string))
+  (dependents '() :type list)
   (result nil :type (or null string))
   (is-error nil :type boolean))
 
@@ -655,6 +666,8 @@ editor and unknown tools route to `:editor' with `:ask'."
   (last-blocks '() :type list)
   (active-jobs (make-hash-table :test 'eql) :read-only t)
   (calls '() :type list)
+  (active-wave '() :type list)
+  (pending-waves '() :type list)
   (calls-by-id (make-hash-table :test 'equal) :read-only t)
   (effects-by-id (make-hash-table :test 'eql) :read-only t)
   (dispatching nil :type boolean))
@@ -675,6 +688,7 @@ editor and unknown tools route to `:editor' with `:ask'."
   (auto-continue t :type boolean)
   (effect-timeout nil :type (or null real))
   (tool-policies '() :type list)
+  (batch-editor-reads nil :type boolean)
   (viewport :visible :type (member :visible :hidden))
   (turn-seq 0 :type integer)
   (coalescer (make-agent-coalescer) :type agent-coalescer :read-only t)
@@ -799,6 +813,8 @@ editor and unknown tools route to `:editor' with `:ask'."
     (setf (agent-actor-effect-timeout actor) (max 0.01 (getf config :effect-timeout))))
   (when (agent-plist-member-p config :tool-policies)
     (setf (agent-actor-tool-policies actor) (getf config :tool-policies)))
+  (when (agent-plist-member-p config :batch-editor-reads)
+    (setf (agent-actor-batch-editor-reads actor) (and (getf config :batch-editor-reads) t)))
   (when (member (getf config :viewport) '(:visible :hidden))
     (setf (agent-actor-viewport actor) (getf config :viewport))))
 
@@ -831,3 +847,109 @@ editor and unknown tools route to `:editor' with `:ask'."
   (agent-snapshot-turn-stream actor)
   (setf (agent-actor-state actor) :idle
         (agent-actor-turn actor) nil))
+
+;;;; Pure algebraic tool-wave planner for P_agents
+
+(defparameter *agent-opaque-op-spec*
+  (lispm-kernel/plan:make-op-spec :name :opaque :host :editor :effect :world)
+  "Conservative barrier `op-spec' for unknown agent tools.")
+
+(defun agent-tool-plan-spec (tool-name)
+  "Map LLM TOOL-NAME string to its algebraic `op-spec'."
+  (let ((op (cond ((string= tool-name "read_file") :read-file)
+                  ((string= tool-name "search_files") :search-files)
+                  ((string= tool-name "read_buffer") :read-buffer)
+                  ((string= tool-name "list_buffers") :list-buffers)
+                  ((string= tool-name "edit_file") :edit-file)
+                  ((string= tool-name "write_file") :write-file)
+                  ((string= tool-name "edit_buffer") :edit-buffer)
+                  ((or (string= tool-name "run_shell") (string= tool-name "workspace_cmd"))
+                   :run-shell)
+                  ((string= tool-name "eval_elisp") :eval-elisp)
+                  (t nil))))
+    (or (and op (lispm-kernel/plan:find-op-spec op))
+        *agent-opaque-op-spec*)))
+
+(defun agent-call-editor-read-batchable-p (call)
+  "Return true when CALL is eligible for `:editor-read-batch' coalescing."
+  (let ((spec (agent-tool-plan-spec (agent-call-name call))))
+    (and (eq (agent-call-host call) :editor)
+         (eq (agent-call-approval call) :auto)
+         (lispm-kernel/plan:op-batchable-p spec)
+         (eq (lispm-kernel/plan:op-spec-effect spec) :read-editor))))
+
+(defun agent-call-algebra-proxy (call root)
+  "Build (values PLAN-CALL OP-SPEC) for algebraic conflict and dedup analysis."
+  (let* ((spec (agent-tool-plan-spec (agent-call-name call)))
+         (obj (agent-parse-json-object (agent-call-input-json call)))
+         (pairs (sort (copy-list (lispm-kernel/json:json-object-pairs obj))
+                      #'string< :key #'car))
+         (norm-pairs (loop for (k . v) in pairs
+                           collect (cons k (if (and (string= k "path") (stringp v))
+                                               (agent-canonicalize-with-ancestor
+                                                (agent-resolve-path root v))
+                                               v))))
+         (path-pair (assoc "path" norm-pairs :test #'string=))
+         (buf-pair (assoc "buffer" norm-pairs :test #'string=))
+         (resource (cond ((and path-pair (stringp (cdr path-pair))) (cdr path-pair))
+                         ((and buf-pair (stringp (cdr buf-pair))) (cdr buf-pair))
+                         (t :all)))
+         (ckey (list (agent-call-host call) (agent-call-name call) norm-pairs)))
+    (values (lispm-kernel/plan:make-plan-call
+             (agent-call-id call) (lispm-kernel/plan:op-spec-name spec) '()
+             :canonical-key ckey :resource resource)
+            spec)))
+
+(defun agent-plan-tool-waves (calls invalid root)
+  "Partition CALLS into conflict-free waves and attach idempotent dedup dependents.
+Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entries."
+  (let ((waves '())
+        (seen (make-hash-table :test #'equal)))
+    (dolist (call calls)
+      (let ((inv-p (and (member (agent-call-wire-id call) invalid :test #'string=) t)))
+        (if (or inv-p (eq (agent-call-approval call) :deny))
+            (if waves
+                (setf (first waves) (append (first waves) (list (list call nil nil inv-p))))
+                (setf waves (list (list (list call nil nil inv-p)))))
+            (multiple-value-bind (proxy spec) (agent-call-algebra-proxy call root)
+              (let* ((ckey (lispm-kernel/plan:plan-call-canonical-key proxy))
+                     (idemp-p (lispm-kernel/plan:op-idempotent-p spec))
+                     (prior (and idemp-p (gethash ckey seen))))
+                (if prior
+                    (progn
+                      (setf (agent-call-dedup-of call) (agent-call-id (car prior)))
+                      (setf (agent-call-dependents (car prior))
+                            (append (agent-call-dependents (car prior)) (list call))))
+                    (let ((placed nil))
+                      (when (member (lispm-kernel/plan:op-spec-effect spec)
+                                    '(:write-fs :write-editor :world) :test #'eq)
+                        (maphash (lambda (k entry)
+                                   (when (lispm-kernel/plan:calls-conflict-p
+                                          proxy spec (second entry) (third entry))
+                                     (remhash k seen)))
+                                 seen))
+                      (when idemp-p
+                        (setf (gethash ckey seen) (list call proxy spec)))
+                      (loop for tail on waves
+                            for w = (first tail)
+                            for later-conflict =
+                              (some (lambda (lw)
+                                      (some (lambda (e)
+                                              (and (second e)
+                                                   (lispm-kernel/plan:calls-conflict-p
+                                                    proxy spec (second e) (third e))))
+                                            lw))
+                                    (rest tail))
+                            when (and (not later-conflict)
+                                      (not (some (lambda (e)
+                                                   (and (second e)
+                                                        (lispm-kernel/plan:calls-conflict-p
+                                                         proxy spec (second e) (third e))))
+                                                 w)))
+                              do (setf (first tail)
+                                       (append w (list (list call proxy spec nil)))
+                                       placed t)
+                                 (return))
+                      (unless placed
+                        (setf waves (append waves (list (list (list call proxy spec nil)))))))))))))
+    (mapcar (lambda (w) (mapcar (lambda (e) (cons (first e) (fourth e))) w)) waves)))

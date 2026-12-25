@@ -1,0 +1,177 @@
+;;; lispm-kernel-plan.el --- Typed algebraic plan DSL for lispm-kernel -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Ryan.K
+
+;; Author: Ryan.K
+;; URL: https://github.com/LispMachineLab/lispm-kernel
+;; Version: 0.11.2
+;; Package-Requires: ((emacs "30.1"))
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+;; This file is not part of GNU Emacs.
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU Affero General Public License as published
+;; by the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU Affero General Public License for more details.
+
+;; You should have received a copy of the GNU Affero General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Surface S-expression builders and kernel client functions for
+;; `lispm-kernel/plan'.  Emacs constructs algebraic plans as plain data
+;; (`lispm-plan-par', `lispm-plan-seq', `lispm-plan-call') and submits
+;; them to `lispm-kernel' over the S-expression wire for static schema
+;; checking, deduplication, batch fusion, stamp caching, and native
+;; multi-threaded wave execution.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'lispm-kernel)
+(require 'lispm-kernel-exec)
+
+(define-error 'lispm-kernel-plan-error "LispM kernel plan error" 'lispm-kernel-error)
+
+;;;; Pure surface AST builders
+
+(defun lispm-plan-call (op &rest args)
+  "Construct a typed plan call node for operator OP with keyword ARGS.
+OP must be a keyword symbol such as `:read-file' or `:echo'.  ARGS must
+be a proper keyword-value plist."
+  (unless (keywordp op)
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan operator must be a keyword, got %S" op))))
+  (unless (cl-evenp (length args))
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan call arguments must be key-value pairs: %S" args))))
+  (cons 'call (cons op (copy-sequence args))))
+
+(defun lispm-plan-par (&rest children)
+  "Construct an Applicative parallel plan node from CHILDREN."
+  (cons 'par (copy-sequence children)))
+
+(defun lispm-plan-seq (&rest children)
+  "Construct a barrier-ordered sequential plan node from CHILDREN."
+  (cons 'seq (copy-sequence children)))
+
+(defun lispm-plan-ref (target-id &optional field)
+  "Construct a typed dataflow reference to TARGET-ID's output.
+When FIELD is non-nil, it must be a keyword projecting a field from a
+`:plist' output."
+  (unless (and (stringp target-id) (> (length target-id) 0))
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan ref target-id must be a non-empty string, got %S" target-id))))
+  (when (and field (not (keywordp field)))
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan ref field must be a keyword, got %S" field))))
+  (if field
+      (list 'ref target-id :field field)
+      (list 'ref target-id)))
+
+(defun lispm-plan-result-get (run-result id)
+  "Return the value associated with call ID in RUN-RESULT, or nil."
+  (let ((entry (cl-find id (plist-get run-result :results)
+                        :key (lambda (item) (plist-get item :id))
+                        :test #'equal)))
+    (and entry (plist-get entry :value))))
+
+;;;; Kernel wire client functions
+
+(cl-defun lispm-kernel-plan-compile (runtime plan &key (root default-directory)
+                                             strict-par on-result
+                                             (owner 0) (generation 0) (priority 0)
+                                             (timeout lispm-kernel-request-timeout))
+  "Submit PLAN to RUNTIME's `:plan-compile' job for static check and scheduling.
+ROOT is the workspace root used to canonicalize relative file paths.
+When STRICT-PAR is non-nil, conflicting calls inside a `par' combinator
+fail compilation instead of being partitioned into sequential waves.
+ON-RESULT, OWNER, GENERATION, PRIORITY, and TIMEOUT behave as in
+`lispm-kernel-submit'."
+  (let ((input (list :plan plan
+                     :root (expand-file-name (or root "."))
+                     :strict-par (and strict-par t))))
+    (lispm-kernel-submit runtime 'plan-compile input
+                         :owner owner
+                         :generation generation
+                         :priority priority
+                         :on-result on-result
+                         :timeout timeout)))
+
+(cl-defun lispm-kernel-plan-run (runtime plan &key (root default-directory)
+                                         (use-cache t) strict-par (threads 4)
+                                         on-result
+                                         (owner 0) (generation 0) (priority 0)
+                                         (timeout lispm-kernel-request-timeout))
+  "Submit PLAN to RUNTIME's `:plan-run' job for parallel wave execution.
+ROOT is the workspace root.  When USE-CACHE is non-nil, stamp-validated
+caching is enabled for pure and `:read-fs' operators.  THREADS bounds
+the kernel subworker parallelism per wave.  ON-RESULT, OWNER,
+GENERATION, PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
+  (cl-check-type threads (integer 1 32))
+  (let ((input (list :plan plan
+                     :root (expand-file-name (or root "."))
+                     :use-cache (and use-cache t)
+                     :strict-par (and strict-par t)
+                     :threads threads)))
+    (lispm-kernel-submit runtime 'plan-run input
+                         :owner owner
+                         :generation generation
+                         :priority priority
+                         :on-result on-result
+                         :timeout timeout)))
+
+(defun lispm-kernel-plan-handle-editor-read-batch (runtime session effect-id payload
+                                                           &optional dispatch-fn)
+  "Handle a coalesced `:editor-read-batch' PAYLOAD for SESSION's EFFECT-ID.
+Each item in PAYLOAD's `:items' is evaluated via DISPATCH-FN, called with
+`(TOOL INPUT-JSON)' and returning a cons `(STATUS . RESULT)' where STATUS
+is `:ok' or `:error'.  When DISPATCH-FN is nil, a built-in handler serves
+`read_buffer' and `list_buffers' directly from live Emacs buffers.  Replies
+once to RUNTIME with `lispm-kernel-agent-effect-reply'."
+  (let* ((items (plist-get payload :items))
+         (runner (or dispatch-fn #'lispm-kernel-plan--default-editor-read))
+         (replies
+          (mapcar
+           (lambda (item)
+             (let* ((call-id (plist-get item :call-id))
+                    (key (plist-get item :key))
+                    (tool (plist-get item :tool))
+                    (input-json (or (plist-get item :input-json) "{}"))
+                    (outcome
+                     (condition-case err
+                         (funcall runner tool input-json)
+                       (error (cons :error (error-message-string err))))))
+               (list :call-id call-id
+                     :key key
+                     :status (car outcome)
+                     :result (cdr outcome))))
+           items)))
+    (lispm-kernel-agent-effect-reply runtime session effect-id :ok replies)))
+
+(defun lispm-kernel-plan--default-editor-read (tool input-json)
+  "Built-in read-only Emacs handler for TOOL with JSON string INPUT-JSON."
+  (cond
+   ((equal tool "list_buffers")
+    (cons :ok (mapconcat #'buffer-name (buffer-list) "\n")))
+   ((equal tool "read_buffer")
+    (let* ((obj (json-parse-string input-json :object-type 'alist))
+           (name (cdr (assoc 'buffer obj)))
+           (buf (and (stringp name) (get-buffer name))))
+      (if buf
+          (with-current-buffer buf
+            (cons :ok (buffer-substring-no-properties (point-min) (point-max))))
+        (cons :error (format "No live buffer named %S" name)))))
+   (t
+    (cons :error (format "Unsupported editor-read-batch tool: %s" tool)))))
+
+(provide 'lispm-kernel-plan)
+
+;;; lispm-kernel-plan.el ends here

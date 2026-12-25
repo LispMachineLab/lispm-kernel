@@ -652,3 +652,214 @@
       (when (sb-thread:thread-alive-p srv-thread)
         (sb-thread:join-thread srv-thread :default nil :timeout 5))
       (ignore-errors (sb-posix:unlink sock-path)))))
+
+(defun anthropic-tools-sse (specs)
+  "Return an Anthropic SSE response streaming multiple `tool_use' blocks.
+SPECS is a list of `(ID NAME INPUT-JSON)' triples."
+  (with-output-to-string (out)
+    (write-string
+     (sse-event "{\"type\":\"message_start\",\"message\":{\"id\":\"m-multi\",\"usage\":{\"input_tokens\":5}}}"
+                "message_start")
+     out)
+    (loop for (id name input-json) in specs
+          for idx from 0
+          do (write-string
+              (sse-event
+               (format nil "{\"type\":\"content_block_start\",\"index\":~D,\"content_block\":{\"type\":\"tool_use\",\"id\":\"~A\",\"name\":\"~A\",\"input\":{}}}"
+                       idx id name)
+               "content_block_start")
+              out)
+             (write-string
+              (sse-event
+               (format nil "{\"type\":\"content_block_delta\",\"index\":~D,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":~A}}"
+                       idx (encode-json input-json))
+               "content_block_delta")
+              out)
+             (write-string
+              (sse-event (format nil "{\"type\":\"content_block_stop\",\"index\":~D}" idx)
+                         "content_block_stop")
+              out))
+    (write-string
+     (sse-event "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":8}}"
+                "message_delta")
+     out)
+    (write-string (sse-event "{\"type\":\"message_stop\"}" "message_stop") out)))
+
+(deftest agent-algebraic-dedup-and-wave-barriers ()
+  (with-directory (dir)
+    (let ((target (path dir "doc.txt")))
+      (write-file target "version-1")
+      ;; 1) Duplicate idempotent read_buffer calls emit only ONE editor-effect-request.
+      (let ((srv (start-mock-http-server
+                  (lambda (_body stream)
+                    (declare (ignore _body))
+                    (send-http-response
+                     stream 200 "text/event-stream"
+                     (anthropic-tools-sse
+                      '(("rb1" "read_buffer" "{\"buffer\":\"*scratch*\"}")
+                        ("rb2" "read_buffer" "{\"buffer\":\"*scratch*\"}"))))))))
+        (unwind-protect
+             (with-kernel (kernel collector)
+               (send kernel (message-string
+                             `(agent-start "s-dedup"
+                                           (:dialect :anthropic
+                                            :url ,(format nil "http://127.0.0.1:~D/v1/messages"
+                                                          (mock-http-server-port srv))
+                                            :root ,dir
+                                            :auto-continue nil
+                                            :tool-policies (:auto ("read_buffer"))))))
+               (send kernel (message-string '(agent-turn "s-dedup" (:turn-id "t1" :body "{}"))))
+               (let* ((msgs (await collector
+                                   (lambda (ms)
+                                     (some (lambda (m)
+                                             (and (eq (first m) :editor-effect-request)
+                                                  (equal (second m) "s-dedup")))
+                                           ms))))
+                      (effs (remove-if-not (lambda (m)
+                                             (and (eq (first m) :editor-effect-request)
+                                                  (equal (second m) "s-dedup")))
+                                           msgs)))
+                 (is (= 1 (length effs)))
+                 (send kernel (message-string
+                               `(agent-effect-reply "s-dedup" ,(third (first effs))
+                                                    :ok "scratch-contents"))))
+               (let* ((done-msgs (await collector
+                                        (lambda (ms) (some (lambda (m) (turn-event-p m "s-dedup" :turn-done)) ms))))
+                      (done-ev (find-if (lambda (m) (turn-event-p m "s-dedup" :turn-done)) done-msgs))
+                      (results (getf (third done-ev) :tool-results)))
+                 (is (= 2 (length results)))
+                 (is (string= "scratch-contents" (getf (first results) :result)))
+                 (is (string= "scratch-contents" (getf (second results) :result)))
+                 ;; Still only 1 editor-effect-request was ever sent.
+                 (is (= 1 (count-if (lambda (m)
+                                      (and (eq (first m) :editor-effect-request)
+                                           (equal (second m) "s-dedup")))
+                                    done-msgs)))))
+          (stop-mock-http-server srv)))
+      ;; 2) Conflicting [read_file, edit_file, read_file] on same path splits into 3 waves;
+      ;;    second read_file is NOT deduplicated and observes post-edit content.
+      (let ((srv (start-mock-http-server
+                  (lambda (_body stream)
+                    (declare (ignore _body))
+                    (send-http-response
+                     stream 200 "text/event-stream"
+                     (anthropic-tools-sse
+                      '(("r1" "read_file" "{\"path\":\"doc.txt\"}")
+                        ("w1" "edit_file" "{\"path\":\"doc.txt\",\"old\":\"version-1\",\"new\":\"version-2\"}")
+                        ("r2" "read_file" "{\"path\":\"./doc.txt\"}"))))))))
+        (unwind-protect
+             (with-kernel (kernel collector)
+               (send kernel (message-string
+                             `(agent-start "s-wave"
+                                           (:dialect :anthropic
+                                            :url ,(format nil "http://127.0.0.1:~D/v1/messages"
+                                                          (mock-http-server-port srv))
+                                            :root ,dir
+                                            :auto-continue nil
+                                            :tool-policies (:auto ("read_file" "edit_file"))))))
+               (send kernel (message-string '(agent-turn "s-wave" (:turn-id "t1" :body "{}"))))
+               ;; Wait for edit_file editor-effect-request (only emitted after wave 0 read_file finishes).
+               (let* ((msgs (await collector
+                                   (lambda (ms)
+                                     (some (lambda (m)
+                                             (and (eq (first m) :editor-effect-request)
+                                                  (equal (second m) "s-wave")))
+                                           ms))))
+                      (eff (find-if (lambda (m)
+                                      (and (eq (first m) :editor-effect-request)
+                                           (equal (second m) "s-wave")))
+                                    msgs))
+                      (r1-done (find-if (lambda (m)
+                                          (and (turn-event-p m "s-wave" :tool-result)
+                                               (equal (getf (third m) :call-id) "r1")))
+                                        msgs)))
+                 ;; Wave 0 (r1) must already have settled with version-1 before w1 was dispatched.
+                 (is (not (null r1-done)))
+                 (is (search "version-1" (getf (third r1-done) :result)))
+                 ;; Simulate Emacs performing the edit on disk, then replying :ok.
+                 (write-file target "version-2")
+                 (send kernel (message-string `(agent-effect-reply "s-wave" ,(third eff) :ok "edited"))))
+               (let* ((done-msgs (await collector
+                                        (lambda (ms) (some (lambda (m) (turn-event-p m "s-wave" :turn-done)) ms))))
+                      (done-ev (find-if (lambda (m) (turn-event-p m "s-wave" :turn-done)) done-msgs))
+                      (results (getf (third done-ev) :tool-results)))
+                 (is (= 3 (length results)))
+                 (is (search "version-1" (getf (first results) :result)))
+                 (is (string= "edited" (getf (second results) :result)))
+                 (is (search "version-2" (getf (third results) :result)))))
+          (stop-mock-http-server srv)))
+      ;; 3) Opt-in :batch-editor-reads coalesces 2 distinct + 1 duplicate read_buffer
+      ;;    into ONE :editor-read-batch RPC, settling all 3 calls from 1 reply.
+      (let ((srv (start-mock-http-server
+                  (lambda (_body stream)
+                    (declare (ignore _body))
+                    (send-http-response
+                     stream 200 "text/event-stream"
+                     (anthropic-tools-sse
+                      '(("b1" "read_buffer" "{\"buffer\":\"*a*\"}")
+                        ("b2" "read_buffer" "{\"buffer\":\"*b*\"}")
+                        ("b3" "read_buffer" "{\"buffer\":\"*a*\"}"))))))))
+        (unwind-protect
+             (with-kernel (kernel collector)
+               (send kernel (message-string
+                             `(agent-start "s-batch"
+                                           (:dialect :anthropic
+                                            :url ,(format nil "http://127.0.0.1:~D/v1/messages"
+                                                          (mock-http-server-port srv))
+                                            :root ,dir
+                                            :auto-continue nil
+                                            :batch-editor-reads t
+                                            :tool-policies (:auto ("read_buffer"))))))
+               (send kernel (message-string '(agent-turn "s-batch" (:turn-id "t1" :body "{}"))))
+               (let* ((msgs (await collector
+                                   (lambda (ms)
+                                     (some (lambda (m)
+                                             (and (eq (first m) :editor-effect-request)
+                                                  (equal (second m) "s-batch")))
+                                           ms))))
+                      (eff (find-if (lambda (m)
+                                      (and (eq (first m) :editor-effect-request)
+                                           (equal (second m) "s-batch")))
+                                    msgs))
+                      (kind (fourth eff))
+                      (items (getf (fifth eff) :items)))
+                 (is (eq :editor-read-batch kind))
+                 (is (= 2 (length items)))
+                 (send kernel (message-string
+                               `(agent-effect-reply
+                                 "s-batch" ,(third eff) :ok
+                                 ((:call-id "b1" :key "b1" :status :ok :result "buf-a")
+                                  (:call-id "b2" :key "b2" :status :ok :result "buf-b"))))))
+               (let* ((done-msgs (await collector
+                                        (lambda (ms) (some (lambda (m) (turn-event-p m "s-batch" :turn-done)) ms))))
+                      (done-ev (find-if (lambda (m) (turn-event-p m "s-batch" :turn-done)) done-msgs))
+                      (results (getf (third done-ev) :tool-results)))
+                 (is (= 3 (length results)))
+                 (is (string= "buf-a" (getf (first results) :result)))
+                 (is (string= "buf-b" (getf (second results) :result)))
+                 (is (string= "buf-a" (getf (third results) :result)))
+                 (is (= 1 (count-if (lambda (m)
+                                      (and (eq (first m) :editor-effect-request)
+                                           (equal (second m) "s-batch")))
+                                    done-msgs)))))
+          (stop-mock-http-server srv)))
+      ;; 4) read-file-range job reuses stamp-validated cache and invalidates on write.
+      (lispm-kernel/plan:clear-plan-caches)
+      (with-kernel (kernel collector)
+        (send kernel (message-string `(submit 701 read-file-range (:path ,target))))
+        (let* ((m1 (await collector (lambda (ms) (some (lambda (m) (and (eq (first m) :done) (eql (second m) 701))) ms))))
+               (d1 (find-if (lambda (m) (and (eq (first m) :done) (eql (second m) 701))) m1)))
+          (is (eq :success (third d1)))
+          (is (null (getf (fourth d1) :cached))))
+        (send kernel (message-string `(submit 702 read-file-range (:path ,target))))
+        (let* ((m2 (await collector (lambda (ms) (some (lambda (m) (and (eq (first m) :done) (eql (second m) 702))) ms))))
+               (d2 (find-if (lambda (m) (and (eq (first m) :done) (eql (second m) 702))) m2)))
+          (is (eq :success (third d2)))
+          (is (eq t (getf (fourth d2) :cached))))
+        (write-file target "version-3-fresh")
+        (send kernel (message-string `(submit 703 read-file-range (:path ,target))))
+        (let* ((m3 (await collector (lambda (ms) (some (lambda (m) (and (eq (first m) :done) (eql (second m) 703))) ms))))
+               (d3 (find-if (lambda (m) (and (eq (first m) :done) (eql (second m) 703))) m3)))
+          (is (eq :success (third d3)))
+          (is (null (getf (fourth d3) :cached)))
+          (is (search "version-3-fresh" (getf (fourth d3) :content))))))))
