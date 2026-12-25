@@ -394,7 +394,10 @@
                          :op op :field key
                          :reason (format nil "Expected ~S for ~S, got ~S"
                                          (arg-spec-type field) key val)))
-                (when (and (eq op :read-file) (eq key :limit) (> val 2000))
+                (when (and (eq op :read-file) (eq key :limit)
+                           (integerp val)
+                           (eq spec (find-op-spec :read-file *default-op-registry*))
+                           (> val 2000))
                   (error 'plan-type-error
                          :op op :field key
                          :reason (format nil ":limit ~D exceeds maximum supported limit 2000" val))))))))

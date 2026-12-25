@@ -331,25 +331,27 @@ Returns (values VALUE HIT-P)."
 (defparameter *plan-max-overlay-key-bytes* (* 1 1024 1024)
   "Maximum aggregate normalized key bytes retained by a single `:overlay' index.")
 
-(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes)) (:copier nil))
+(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes budget-owner)) (:copier nil))
   "Thread-safe execution context collecting staged patches, wire budgets, and overlay indexes."
   (lock (sb-thread:make-mutex :name "plan-exec-ctx") :read-only t)
   (staged-patches '() :type list)
   (max-bytes nil :type (or null (integer 1)) :read-only t)
+  (budget-owner nil :type (or null plan-exec-ctx) :read-only t)
   (acc-bytes 0 :type (integer 0))
   (overlay-key-bytes 0 :type (integer 0))
   (overlay-cache (make-hash-table :test #'eq) :read-only t))
 
 (defun record-exec-bytes (ctx datum)
   "Account for DATUM's encoded wire size in CTX; signal `plan-budget-error' once over budget."
-  (when (and ctx (plan-exec-ctx-max-bytes ctx))
-    (let* ((cap (plan-exec-ctx-max-bytes ctx))
-           (sz (estimate-datum-bytes datum cap)))
-      (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
-        (incf (plan-exec-ctx-acc-bytes ctx) sz)
-        (when (> (plan-exec-ctx-acc-bytes ctx) cap)
-          (error 'plan-budget-error
-                 :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))))))
+  (let ((target (and ctx (or (plan-exec-ctx-budget-owner ctx) ctx))))
+    (when (and target (plan-exec-ctx-max-bytes target))
+      (let* ((cap (plan-exec-ctx-max-bytes target))
+             (sz (estimate-datum-bytes datum cap)))
+        (sb-thread:with-mutex ((plan-exec-ctx-lock target))
+          (incf (plan-exec-ctx-acc-bytes target) sz)
+          (when (> (plan-exec-ctx-acc-bytes target) cap)
+            (error 'plan-budget-error
+                   :reason (format nil "Plan response exceeds ~D-byte wire budget" cap))))))))
 
 (defun record-staged-patch (ctx patch)
   "Append PATCH to CTX's staged patches safely."
@@ -819,20 +821,34 @@ Returns (values VALUE HANDLED-P)."
              (inner-threads (if multi 1 threads))
              (item-results
                (if multi
-                   (let ((budget-box (cons nil nil)))
-                     (handler-case
-                         (parallel-map
-                          (lambda (item)
-                            (handler-bind
-                                ((plan-budget-error
-                                   (lambda (e)
-                                     (sb-ext:compare-and-swap (car budget-box) nil e))))
-                              (execute-wave-item item registry cache executors
-                                                 use-cache inner-threads by-id plan-root ctx strict-par saw-world)))
-                          items
-                          :threads threads)
-                       (error (e)
-                         (error (or (car budget-box) e)))))
+                   (let* ((budget-box (cons nil nil))
+                          (root-budget (and ctx (or (plan-exec-ctx-budget-owner ctx) ctx)))
+                          (item-ctxs (loop repeat (length items)
+                                           collect (when ctx
+                                                     (make-plan-exec-ctx
+                                                      :max-bytes (plan-exec-ctx-max-bytes ctx)
+                                                      :budget-owner root-budget))))
+                          (pairs (mapcar #'cons items item-ctxs))
+                          (groups
+                            (handler-case
+                                (parallel-map
+                                 (lambda (pair)
+                                   (handler-bind
+                                       ((plan-budget-error
+                                          (lambda (e)
+                                            (sb-ext:compare-and-swap (car budget-box) nil e))))
+                                     (execute-wave-item (car pair) registry cache executors
+                                                        use-cache inner-threads by-id plan-root
+                                                        (cdr pair) strict-par saw-world)))
+                                 pairs
+                                 :threads threads)
+                              (error (e)
+                                (error (or (car budget-box) e))))))
+                     ;; Merge per-item patches and overlay-key budgets in deterministic item order.
+                     (dolist (ictx item-ctxs)
+                       (when ictx
+                         (merge-exec-ctx ctx ictx)))
+                     groups)
                    (mapcar (lambda (item)
                              (execute-wave-item item registry cache executors
                                                 use-cache threads by-id plan-root ctx strict-par saw-world))
@@ -845,8 +861,9 @@ Returns (values VALUE HANDLED-P)."
             (destructuring-bind (id val cached-p) triple
               (setf (gethash id by-id) val)
               (push (list id val cached-p) triples)
-              ;; Publish any deduplicated alias IDs immediately in O(aliases) as their producer settles.
+              ;; Publish and charge deduplicated alias IDs immediately in O(aliases) as their producer settles.
               (dolist (alias-id (gethash id refs-by-target))
+                (record-exec-bytes ctx val)
                 (setf (gethash alias-id by-id) val)))))))
     (nreverse triples)))
 
@@ -858,12 +875,10 @@ Returns (values VALUE HANDLED-P)."
          (local-ctx (make-plan-exec-ctx :max-bytes (and parent-ctx (plan-exec-ctx-max-bytes parent-ctx))))
          (triples (execute-scheduled-waves sub-compiled registry cache executors
                                            use-cache threads local-by-id local-ctx strict-par saw-world)))
-    ;; Charge serialized bytes of deduplicated alias outputs before committing recovery.
     (dolist (ref (compiled-plan-refs sub-compiled))
       (let* ((id (plan-ref-id ref))
              (target (plan-ref-target-id ref))
              (val (gethash target local-by-id)))
-        (record-exec-bytes local-ctx val)
         (push (list id val :deduped) triples)))
     ;; Commit staged patches and results only after the subplan succeeds.
     (merge-exec-ctx parent-ctx local-ctx)
@@ -1042,7 +1057,6 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
       (let* ((id (plan-ref-id ref))
              (target (plan-ref-target-id ref))
              (val (gethash target by-id)))
-        (record-exec-bytes ctx val)
         (setf (gethash id by-id) val)
         (push id ordered-ids)))
     (let ((results (loop for id in (nreverse ordered-ids)
