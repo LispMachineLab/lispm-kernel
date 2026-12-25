@@ -72,7 +72,9 @@ Traverses proper list tails iteratively at the same nesting depth."
                   (incf total (estimate-string-wire-bytes x (- limit total))))
                  ((symbolp x)
                   (incf total (+ 2 (estimate-string-wire-bytes (symbol-name x) (- limit total)))))
-                 ((numberp x) (incf total 16))
+                 ((integerp x)
+                  (incf total (+ 2 (ceiling (max 1 (integer-length x)) 3))))
+                 ((numberp x) (incf total 24))
                  ((consp x)
                   (incf total 2)
                   (loop for cell = x then (cdr cell)
@@ -88,6 +90,7 @@ Traverses proper list tails iteratively at the same nesting depth."
                   (incf total 4)
                   (loop for elem across x
                         do (walk elem (1+ depth))
+                           (incf total 1)
                            (when (> total limit)
                              (return-from estimate-datum-bytes total))))
                  (t (incf total 64)))))
@@ -179,13 +182,15 @@ Traverses proper list tails iteratively at the same nesting depth."
         (t nil)))
 
 (defun stamp-safe-for-reuse-p (st)
-  "Return true when ST has sub-second precision or is safely older than 2 seconds."
+  "Return true when ST has sub-second precision on both mtime and ctime, or both are >2s old."
   (and (stamp-p st)
-       (or (not (zerop (mod (stamp-mtime st) 1000000000)))
-           (not (zerop (mod (stamp-ctime st) 1000000000)))
+       (or (and (not (zerop (mod (stamp-mtime st) 1000000000)))
+                (not (zerop (mod (stamp-ctime st) 1000000000))))
            (let ((now-unix (- (get-universal-time) 2208988800))
-                 (mtime-sec (floor (stamp-mtime st) 1000000000)))
-             (< (+ mtime-sec 2) now-unix)))))
+                 (mtime-sec (floor (stamp-mtime st) 1000000000))
+                 (ctime-sec (floor (stamp-ctime st) 1000000000)))
+             (and (< (+ mtime-sec 2) now-unix)
+                  (< (+ ctime-sec 2) now-unix))))))
 
 (defun call-stamp-path (call)
   "Return the current requested filesystem `:path' of CALL for stamp validation."
@@ -436,6 +441,25 @@ Returns (values VALUE HANDLED-P)."
 
 ;;;; Built-in kernel executors (bounded forward reader + exact read stamp)
 
+(defun trim-incomplete-utf8-tail (octets len)
+  "Return length <= LEN excluding any incomplete trailing UTF-8 multibyte sequence."
+  (if (zerop len)
+      0
+      (let ((start (1- len)))
+        ;; Walk back past up to 3 continuation bytes (#x80..#xBF).
+        (loop while (and (> start 0)
+                         (< (- len start) 4)
+                         (= (logand (aref octets start) #xC0) #x80))
+              do (decf start))
+        (let* ((lead (aref octets start))
+               (avail (- len start))
+               (need (cond ((< lead #x80) 1)
+                           ((= (logand lead #xE0) #xC0) 2)
+                           ((= (logand lead #xF0) #xE0) 3)
+                           ((= (logand lead #xF8) #xF0) 4)
+                           (t 1))))
+          (if (< avail need) start len)))))
+
 (defun read-forward-lines (stream offset limit max-bytes)
   "Read lines forward from STREAM starting at 1-based OFFSET with strictly bounded memory."
   (let ((buf (make-array 8192 :element-type '(unsigned-byte 8)))
@@ -445,9 +469,12 @@ Returns (values VALUE HANDLED-P)."
         (kept-bytes 0)
         (stop-early nil)
         (saw-any nil))
-    (flet ((flush-line ()
+    (flet ((flush-line (&optional truncated-p)
              (when (>= line-no offset)
-               (let* ((len (length line-buf))
+               (let* ((raw-len (length line-buf))
+                      (len (if truncated-p
+                               (trim-incomplete-utf8-tail line-buf raw-len)
+                               raw-len))
                       (trim-len (if (and (plusp len) (= (aref line-buf (1- len)) 13))
                                     (1- len)
                                     len)))
@@ -472,7 +499,7 @@ Returns (values VALUE HANDLED-P)."
                                 (when (< (length line-buf) remaining)
                                   (vector-push-extend byte line-buf))
                                 (when (>= (length line-buf) remaining)
-                                  (flush-line)
+                                  (flush-line t)
                                   (setf stop-early t)))))))
       (when (and (not stop-early) saw-any (plusp (length line-buf)))
         (flush-line))
@@ -593,24 +620,25 @@ Returns (values VALUE HANDLED-P)."
          (op (plan-call-op effective))
          (spec (find-op-spec op registry))
          (custom (and executors (gethash op executors)))
-         ;; Isolate custom executors from read caching, while still invalidating on writes.
-         (cache-read-active (and use-cache cache (null custom))))
+         ;; Isolate custom executors and non-default registries from read caching.
+         (cache-read-active (and use-cache cache (null custom)
+                                 (eq registry *default-op-registry*))))
     (multiple-value-bind (hval handled-p)
         (try-apply-effect-handler effective spec ctx root)
       (when handled-p
         (record-exec-bytes ctx hval)
         (return-from execute-single-call (values (plan-call-id effective) hval nil))))
-    (when cache-read-active
-      (multiple-value-bind (cached hit-p) (plan-cache-lookup cache effective spec)
-        (when hit-p
-          (record-exec-bytes ctx cached)
-          (return-from execute-single-call (values (plan-call-id effective) cached t)))))
     (unless custom
       (let ((builtin (find-op-spec op *default-op-registry*)))
         (unless (and builtin (eq (op-spec-effect spec) (op-spec-effect builtin)))
           (error 'plan-effect-error
                  :reason (format nil "Custom spec for ~S (~S) requires an explicit executor"
                                  op (op-spec-effect spec))))))
+    (when cache-read-active
+      (multiple-value-bind (cached hit-p) (plan-cache-lookup cache effective spec)
+        (when hit-p
+          (record-exec-bytes ctx cached)
+          (return-from execute-single-call (values (plan-call-id effective) cached t)))))
     (multiple-value-bind (value observed-stamp)
         (if custom
             (values (funcall custom (plan-call-args effective)) nil)

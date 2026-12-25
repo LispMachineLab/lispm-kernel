@@ -965,10 +965,10 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
                                               (lispm-kernel/files:file-stamp rf :follow t))))
                                 (if (and st (eq (lispm-kernel/files:stamp-kind st) :regular))
                                     rf
-                                    (list :prefix rf)))
+                                    :all))
                               :all))
-                         ((and is-search resolved-path)
-                          (list :prefix resolved-path))
+                         ;; Directory search follows symlinks outside its prefix, so treat as :all.
+                         (is-search :all)
                          (resolved-path resolved-path)
                          ((and buf-pair (stringp (cdr buf-pair)))
                           (cdr buf-pair))

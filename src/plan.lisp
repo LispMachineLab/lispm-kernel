@@ -496,7 +496,7 @@
                :host :kernel
                :effect :read-fs
                :algebra '(:idempotent :commutative :cacheable :batchable)
-               :resource-fn #'path-resource
+               :resource-fn #'dir-resource
                :merge-key-fn (constant-merge-key :kernel-stat-batch))
               (make-op-spec
                :name :list-dir

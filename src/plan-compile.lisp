@@ -527,72 +527,128 @@ Signals `plan-type-error' if the combined graph contains a cycle."
       (dolist (it items) (emit it)))
     (nreverse ordered)))
 
+(defparameter *plan-max-items* 2048
+  "Maximum number of top-level scheduled items admitted by `compile-plan'.")
+
+(defun item-has-unhandled-world-p (item registry)
+  "Return true when ITEM contains an unhandled `:world' barrier leaf call."
+  (some (lambda (leaf)
+          (let ((spec (find-op-spec (plan-call-op leaf) registry)))
+            (and spec
+                 (effect-barrier-p (op-spec-effect spec))
+                 (not (find :world (plan-call-handlers leaf) :key #'first :test #'eq)))))
+        (item-leaf-calls item)))
+
+(defun item-fs-access-flags (item registry)
+  "Return (values READS-FS-P WRITES-FS-P) for unhandled filesystem leaf calls in ITEM."
+  (let ((reads nil)
+        (writes nil))
+    (dolist (leaf (item-leaf-calls item))
+      (let* ((spec (find-op-spec (plan-call-op leaf) registry))
+             (eff (and spec (op-spec-effect spec))))
+        (when (and eff (not (find eff (plan-call-handlers leaf) :key #'first :test #'eq)))
+          (when (eq eff :read-fs) (setf reads t))
+          (when (eq eff :write-fs) (setf writes t)))))
+    (values reads writes)))
+
+(defun items-conflict-with-barrier-p (item-a item-b registry after-world)
+  "Return true when ITEM-A and ITEM-B conflict, conservatively after a `:world' barrier."
+  (or (items-conflict-p item-a item-b registry)
+      (when (and after-world (or (gethash item-a after-world) (gethash item-b after-world)))
+        (multiple-value-bind (ra wa) (item-fs-access-flags item-a registry)
+          (multiple-value-bind (rb wb) (item-fs-access-flags item-b registry)
+            (or (and wa (or rb wb))
+                (and wb (or ra wa))))))))
+
+(defun item-conflicts-with-wave-barrier-p (item wave-items registry after-world)
+  "Return true when ITEM conflicts with any item in WAVE-ITEMS."
+  (some (lambda (other)
+          (items-conflict-with-barrier-p item other registry after-world))
+        wave-items))
+
 (defun schedule-items (items seq-edges registry strict-par)
   "Partition ITEMS into ordered waves honoring `seq' barriers, dataflow deps, and conflicts."
-  (let ((sorted (topo-sort-items items seq-edges))
-        (id->item (when strict-par (make-hash-table :test #'equal)))
-        (ancestors (when strict-par (make-hash-table :test #'eq)))
-        (waves '())
-        (wave-of-item (make-hash-table :test #'eq))
-        (wave-of-id (make-hash-table :test #'equal)))
-    (when strict-par
-      (dolist (it sorted)
-        (dolist (id (item-produced-ids it))
-          (setf (gethash id id->item) it))))
-    (dolist (item sorted)
-      (let* ((deps (item-external-dep-ids item))
-             (seq-preds (gethash item seq-edges))
-             (min-from-data (loop for d in deps
-                                  for dw = (gethash d wave-of-id)
-                                  maximize (if dw (1+ dw) 0)))
-             (min-from-seq (loop for p in seq-preds
-                                 for pw = (gethash p wave-of-item)
-                                 maximize (if pw (1+ pw) 0)))
-             (min-wave (max min-from-data min-from-seq))
-             (placed nil))
-        (when strict-par
-          (let ((anc-set (make-hash-table :test #'eq)))
-            (flet ((add-pred (p)
-                     (setf (gethash p anc-set) t)
-                     (let ((p-anc (gethash p ancestors)))
-                       (when p-anc
-                         (maphash (lambda (k _v)
-                                    (declare (ignore _v))
-                                    (setf (gethash k anc-set) t))
-                                  p-anc)))))
-              (dolist (p seq-preds) (add-pred p))
-              (dolist (d deps)
-                (let ((prod (gethash d id->item)))
-                  (when (and prod (not (eq prod item)))
-                    (add-pred prod)))))
-            (setf (gethash item ancestors) anc-set)
-            (dolist (w waves)
-              (dolist (other w)
-                (when (and (not (gethash other anc-set))
-                           (items-conflict-p item other registry))
-                  (error 'plan-effect-error
-                         :left item :right other
-                         :reason "Conflicting operations inside strict par"))))))
-        (loop for tail on waves
-              for idx from 0
-              for wave-items = (first tail)
-              when (and (>= idx min-wave)
-                        (not (some (lambda (lw)
-                                     (item-conflicts-with-wave-p item lw registry))
-                                   (rest tail)))
-                        (not (item-conflicts-with-wave-p item wave-items registry)))
-                do (setf (first tail) (append wave-items (list item))
-                         (gethash item wave-of-item) idx
-                         placed t)
+  (when (> (length items) *plan-max-items*)
+    (error 'plan-effect-error
+           :reason (format nil "Plan exceeds maximum of ~D scheduled items" *plan-max-items*)))
+  (let* ((sorted (topo-sort-items items seq-edges))
+         (n (length sorted))
+         (id->item (make-hash-table :test #'equal))
+         (item->idx (when strict-par (make-hash-table :test #'eq)))
+         (anc-bits (when strict-par (make-array n)))
+         (after-world (make-hash-table :test #'eq))
+         (waves '())
+         (wave-of-item (make-hash-table :test #'eq))
+         (wave-of-id (make-hash-table :test #'equal)))
+    (loop for it in sorted
+          for i from 0
+          do (when strict-par
+               (setf (gethash it item->idx) i
+                     (aref anc-bits i) (make-array n :element-type 'bit :initial-element 0)))
+             (dolist (id (item-produced-ids it))
+               (setf (gethash id id->item) it)))
+    (loop for item in sorted
+          for idx from 0
+          do (checkpoint)
+             (let* ((deps (item-external-dep-ids item))
+                    (seq-preds (gethash item seq-edges))
+                    (min-from-data (loop for d in deps
+                                         for dw = (gethash d wave-of-id)
+                                         maximize (if dw (1+ dw) 0)))
+                    (min-from-seq (loop for p in seq-preds
+                                        for pw = (gethash p wave-of-item)
+                                        maximize (if pw (1+ pw) 0)))
+                    (min-wave (max min-from-data min-from-seq))
+                    (placed nil)
+                    (pred-has-world nil))
+               (flet ((visit-pred (p)
+                        (when (or (gethash p after-world)
+                                  (item-has-unhandled-world-p p registry))
+                          (setf pred-has-world t))
+                        (when strict-par
+                          (let ((pred-idx (gethash p item->idx)))
+                            (when pred-idx
+                              (setf (sbit (aref anc-bits idx) pred-idx) 1)
+                              (bit-ior (aref anc-bits idx) (aref anc-bits pred-idx) t))))))
+                 (dolist (p seq-preds) (visit-pred p))
+                 (dolist (d deps)
+                   (let ((prod (gethash d id->item)))
+                     (when (and prod (not (eq prod item)))
+                       (visit-pred prod)))))
+               (when pred-has-world
+                 (setf (gethash item after-world) t))
+               (when strict-par
+                 (let ((my-anc (aref anc-bits idx)))
+                   (dolist (w waves)
+                     (dolist (other w)
+                       (let ((oi (gethash other item->idx)))
+                         (when (and (or (null oi) (zerop (sbit my-anc oi)))
+                                    (items-conflict-with-barrier-p item other registry after-world))
+                           (error 'plan-effect-error
+                                  :left item :right other
+                                  :reason "Conflicting operations inside strict par")))))))
+               (loop for tail on waves
+                     for widx from 0
+                     for wave-items = (first tail)
+                     when (and (>= widx min-wave)
+                               (not (some (lambda (lw)
+                                            (item-conflicts-with-wave-barrier-p
+                                             item lw registry after-world))
+                                          (rest tail)))
+                               (not (item-conflicts-with-wave-barrier-p
+                                     item wave-items registry after-world)))
+                       do (setf (first tail) (append wave-items (list item))
+                                (gethash item wave-of-item) widx
+                                placed t)
+                          (dolist (id (item-produced-ids item))
+                            (setf (gethash id wave-of-id) widx))
+                          (return))
+               (unless placed
+                 (let ((new-idx (length waves)))
+                   (setf waves (append waves (list (list item)))
+                         (gethash item wave-of-item) new-idx)
                    (dolist (id (item-produced-ids item))
-                     (setf (gethash id wave-of-id) idx))
-                   (return))
-        (unless placed
-          (let ((new-idx (length waves)))
-            (setf waves (append waves (list (list item)))
-                  (gethash item wave-of-item) new-idx)
-            (dolist (id (item-produced-ids item))
-              (setf (gethash id wave-of-id) new-idx))))))
+                     (setf (gethash id wave-of-id) new-idx))))))
     waves))
 
 (defun rewrite-item-aliases (item alias-map)
