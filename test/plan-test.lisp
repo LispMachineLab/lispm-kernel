@@ -527,11 +527,48 @@
         (is (string= "sub/x.txt" (getf item :resource))))
       (let ((res (lispm-kernel/plan:execute-plan
                   '(:pure
-                    (:handle (:read-fs :overlay (("x.txt" . "rel-ok")))
+                    (:handle (:read-fs :overlay (("sub/x.txt" . "nested")
+                                                 ("x.txt" . "rel-ok")))
                      (:handle (:write-fs :stage-patch)
                       (:seq
                        (:perform :read-file :id "r" :path "x.txt")
                        (:perform :write-file :id "w" :path "x.txt" :content (:ref "r"))))))
                   :root "sub")))
         (is (string= "rel-ok" (plan-test-result-by-id res "r")))
-        (is (string= "sub/x.txt" (getf (first (getf res :staged-patches)) :path)))))))
+        (is (string= "sub/x.txt" (getf (first (getf res :staged-patches)) :path))))
+      ;; Regression: overlay trailing newline aligns with disk read-forward-lines.
+      (let ((res (lispm-kernel/plan:execute-plan
+                  `(:pure
+                    (:handle (:read-fs :overlay (("nl.txt" . ,(format nil "alpha~%"))))
+                     (:perform :read-file :id "r" :path "nl.txt")))
+                  :root dir)))
+        (is (string= "alpha" (plan-test-result-by-id res "r"))))
+      ;; Regression: duplicate invocation keys rejected at parse time.
+      (signals lispm-kernel/plan:plan-syntax-error
+        (lispm-kernel/plan:compile-plan
+         '(:call :echo :value 1 :value (:ref "missing"))))
+      ;; Regression: 120-item flat list does not trip wire depth limit; CJK UTF-8 counts wire bytes.
+      (let* ((names (loop for i from 1 to 120 collect (format nil "f~D.txt" i)))
+             (res (lispm-kernel/plan:execute-plan
+                   `(:call :echo :id "l" :value ,names))))
+        (is (= 120 (length (plan-test-result-by-id res "l"))))
+        (is (< (lispm-kernel/plan::estimate-datum-bytes res lispm-kernel/plan::*plan-max-wire-bytes*)
+               lispm-kernel/plan::*plan-max-wire-bytes*))
+        (let ((cjk (make-string 1100000 :initial-element (code-char #x4E2D))))
+          (is (> (lispm-kernel/plan::estimate-datum-bytes cjk lispm-kernel/plan::*plan-max-wire-bytes*)
+                 lispm-kernel/plan::*plan-max-wire-bytes*))))
+      ;; Regression: recovery-subplan dedup counts as :deduped, not :cache-hits.
+      (let* ((res (lispm-kernel/plan:execute-plan
+                   '(:retry (:max 2)
+                     (:par (:call :echo :id "e1" :value "same")
+                           (:call :echo :id "e2" :value "same")))
+                   :use-cache nil))
+             (stats (getf res :stats)))
+        (is (= 0 (getf stats :cache-hits)))
+        (is (= 1 (getf stats :deduped))))
+      ;; Regression: pre-compiled plan rejects mismatched execution registry.
+      (let* ((custom-reg (make-hash-table :test #'eq))
+             (compiled (lispm-kernel/plan:compile-plan
+                        '(:call :echo :id "e" :value 1))))
+        (signals lispm-kernel/plan:plan-effect-error
+          (lispm-kernel/plan:execute-plan compiled :registry custom-reg))))))

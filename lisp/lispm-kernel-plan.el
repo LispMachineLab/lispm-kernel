@@ -149,6 +149,14 @@ When FIELD is non-nil, it must be a keyword projecting a field from a
 
 ;;;; Kernel wire client functions
 
+(defun lispm-kernel-plan--local-root (runtime root)
+  "Validate ROOT against RUNTIME's host and return its host-local path."
+  (let ((expanded (expand-file-name (or root "."))))
+    (unless (lispm-kernel-same-host-p runtime expanded)
+      (signal 'lispm-kernel-state-error
+              (list (format "Plan root %S does not match kernel host" expanded))))
+    (lispm-kernel-local-path expanded)))
+
 (cl-defun lispm-kernel-plan-compile (runtime plan &key (root default-directory)
                                              strict-par on-result
                                              (owner 0) (generation 0) (priority 0)
@@ -160,7 +168,7 @@ fail compilation instead of being partitioned into sequential waves.
 ON-RESULT, OWNER, GENERATION, PRIORITY, and TIMEOUT behave as in
 `lispm-kernel-submit'."
   (let ((input (list :plan plan
-                     :root (expand-file-name (or root "."))
+                     :root (lispm-kernel-plan--local-root runtime root)
                      :strict-par (and strict-par t))))
     (lispm-kernel-submit runtime 'plan-compile input
                          :owner owner
@@ -181,7 +189,7 @@ the kernel subworker parallelism per wave.  ON-RESULT, OWNER,
 GENERATION, PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
   (cl-check-type threads (integer 1 32))
   (let ((input (list :plan plan
-                     :root (expand-file-name (or root "."))
+                     :root (lispm-kernel-plan--local-root runtime root)
                      :use-cache (and use-cache t)
                      :strict-par (and strict-par t)
                      :threads threads)))

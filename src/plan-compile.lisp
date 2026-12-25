@@ -385,10 +385,16 @@
      (let* ((op (plan-call-op node))
             (spec (find-op-spec op registry))
             (canon-args (canonicalize-call-args (plan-call-args node) root))
+            (all-handlers (append (plan-call-handlers node) handlers))
             (res-fn (and spec (op-spec-resource-fn spec)))
             ;; `canon-args' already normalized `:path' against ROOT; pass "." to avoid double-rooting.
-            (resource (if res-fn (funcall res-fn canon-args ".") :all))
-            (all-handlers (append (plan-call-handlers node) handlers))
+            (raw-resource (if res-fn (funcall res-fn canon-args ".") :all))
+            (handled-p (and spec (find (op-spec-effect spec) all-handlers :key #'first :test #'eq)))
+            (resource (if (and (not handled-p)
+                               spec
+                               (eq (effect-domain (op-spec-effect spec)) :fs))
+                          (resolve-disk-resource raw-resource)
+                          raw-resource))
             (key (list* op (canonical-key-args canon-args)
                         (when all-handlers (list :handlers all-handlers)))))
        (make-plan-call (plan-call-id node) op canon-args
@@ -524,19 +530,18 @@ Signals `plan-type-error' if the combined graph contains a cycle."
 (defun schedule-items (items seq-edges registry strict-par)
   "Partition ITEMS into ordered waves honoring `seq' barriers, dataflow deps, and conflicts."
   (let ((sorted (topo-sort-items items seq-edges))
-        (id->item (make-hash-table :test #'equal))
-        (ancestors (make-hash-table :test #'eq))
+        (id->item (when strict-par (make-hash-table :test #'equal)))
+        (ancestors (when strict-par (make-hash-table :test #'eq)))
         (waves '())
         (wave-of-item (make-hash-table :test #'eq))
         (wave-of-id (make-hash-table :test #'equal)))
-    (dolist (it sorted)
-      (dolist (id (item-produced-ids it))
-        (setf (gethash id id->item) it)))
+    (when strict-par
+      (dolist (it sorted)
+        (dolist (id (item-produced-ids it))
+          (setf (gethash id id->item) it))))
     (dolist (item sorted)
       (let* ((deps (item-external-dep-ids item))
              (seq-preds (gethash item seq-edges))
-             (direct-preds (copy-list seq-preds))
-             (item-ancestors '())
              (min-from-data (loop for d in deps
                                   for dw = (gethash d wave-of-id)
                                   maximize (if dw (1+ dw) 0)))
@@ -545,23 +550,29 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                                  maximize (if pw (1+ pw) 0)))
              (min-wave (max min-from-data min-from-seq))
              (placed nil))
-        (dolist (d deps)
-          (let ((prod (gethash d id->item)))
-            (when (and prod (not (eq prod item)))
-              (pushnew prod direct-preds :test #'eq))))
-        (dolist (p direct-preds)
-          (pushnew p item-ancestors :test #'eq)
-          (dolist (anc (gethash p ancestors))
-            (pushnew anc item-ancestors :test #'eq)))
-        (setf (gethash item ancestors) item-ancestors)
         (when strict-par
-          (dolist (w waves)
-            (dolist (other w)
-              (when (and (not (member other item-ancestors :test #'eq))
-                         (items-conflict-p item other registry))
-                (error 'plan-effect-error
-                       :left item :right other
-                       :reason "Conflicting operations inside strict par")))))
+          (let ((anc-set (make-hash-table :test #'eq)))
+            (flet ((add-pred (p)
+                     (setf (gethash p anc-set) t)
+                     (let ((p-anc (gethash p ancestors)))
+                       (when p-anc
+                         (maphash (lambda (k _v)
+                                    (declare (ignore _v))
+                                    (setf (gethash k anc-set) t))
+                                  p-anc)))))
+              (dolist (p seq-preds) (add-pred p))
+              (dolist (d deps)
+                (let ((prod (gethash d id->item)))
+                  (when (and prod (not (eq prod item)))
+                    (add-pred prod)))))
+            (setf (gethash item ancestors) anc-set)
+            (dolist (w waves)
+              (dolist (other w)
+                (when (and (not (gethash other anc-set))
+                           (items-conflict-p item other registry))
+                  (error 'plan-effect-error
+                         :left item :right other
+                         :reason "Conflicting operations inside strict par"))))))
         (loop for tail on waves
               for idx from 0
               for wave-items = (first tail)
@@ -727,7 +738,8 @@ Signals `plan-type-error' if the combined graph contains a cycle."
              :merged merged
              :waves (length waves))
        root
-       effect-row))))
+       effect-row
+       registry))))
 
 (declaim (ftype (function (t &key (:root string) (:registry hash-table) (:strict-par boolean))
                           compiled-plan)

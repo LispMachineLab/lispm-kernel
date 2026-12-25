@@ -184,19 +184,47 @@
                   (string= dir path :end2 dlen)
                   (char= (char path dlen) #\/))))))
 
+(defun path-absolute-p (path)
+  "Return true when PATH is an absolute filesystem path string."
+  (and (stringp path) (plusp (length path)) (char= (char path 0) #\/)))
+
+(defun resource-path-string (res)
+  "Extract the underlying path string from filesystem resource RES, or nil."
+  (cond ((stringp res) res)
+        ((and (consp res) (eq (car res) :prefix) (stringp (cadr res))) (cadr res))
+        (t nil)))
+
+(defun resolve-disk-resource (res)
+  "Resolve existing filesystem symlink aliases in RES via `probe-file', preserving non-existent paths."
+  (flet ((canon-one (p)
+           (if (stringp p)
+               (let ((real (ignore-errors (probe-file p))))
+                 (if real
+                     (string-right-trim "/" (namestring real))
+                     p))
+               p)))
+    (cond ((stringp res) (canon-one res))
+          ((and (consp res) (eq (car res) :prefix) (stringp (cadr res)))
+           (list :prefix (canon-one (cadr res))))
+          (t res))))
+
 (defun resources-overlap-p (res-a res-b)
   "Return true when resource keys RES-A and RES-B may alias (including directory prefixes)."
-  (cond
-    ((or (null res-a) (null res-b) (eq res-a :all) (eq res-b :all)) t)
-    ((and (consp res-a) (eq (car res-a) :prefix)
-          (consp res-b) (eq (car res-b) :prefix))
-     (or (path-prefix-p (cadr res-a) (cadr res-b))
-         (path-prefix-p (cadr res-b) (cadr res-a))))
-    ((and (consp res-a) (eq (car res-a) :prefix))
-     (path-prefix-p (cadr res-a) res-b))
-    ((and (consp res-b) (eq (car res-b) :prefix))
-     (path-prefix-p (cadr res-b) res-a))
-    (t (equal res-a res-b))))
+  (let ((pa (resource-path-string res-a))
+        (pb (resource-path-string res-b)))
+    (cond
+      ((or (null res-a) (null res-b) (eq res-a :all) (eq res-b :all)) t)
+      ;; Conservatively treat relative vs absolute filesystem paths as potentially aliasing.
+      ((and pa pb (not (eq (path-absolute-p pa) (path-absolute-p pb)))) t)
+      ((and (consp res-a) (eq (car res-a) :prefix)
+            (consp res-b) (eq (car res-b) :prefix))
+       (or (path-prefix-p (cadr res-a) (cadr res-b))
+           (path-prefix-p (cadr res-b) (cadr res-a))))
+      ((and (consp res-a) (eq (car res-a) :prefix))
+       (path-prefix-p (cadr res-a) res-b))
+      ((and (consp res-b) (eq (car res-b) :prefix))
+       (path-prefix-p (cadr res-b) res-a))
+      (t (equal res-a res-b)))))
 
 (defun canonical-effect-row (effects)
   "Return a fresh sorted deduplicated Effect Row excluding `:pure'."
@@ -316,14 +344,15 @@
   (items '() :type list :read-only t))
 
 (defstruct (compiled-plan (:constructor make-compiled-plan
-                              (waves refs stats root &optional effect-row))
+                              (waves refs stats root &optional effect-row registry))
                           (:copier nil))
   "Result of compiling a surface plan into scheduled parallel waves."
   (waves '() :type list :read-only t)
   (refs '() :type list :read-only t)
   (stats '() :type list :read-only t)
   (root "." :type string :read-only t)
-  (effect-row '() :type list :read-only t))
+  (effect-row '() :type list :read-only t)
+  (registry nil :type (or null hash-table) :read-only t))
 
 (defun plan-arg-ref-sexp (ref)
   "Serialize `plan-arg-ref' REF to a wire-safe list key."
@@ -577,13 +606,20 @@
       val))
 
 (defun normalize-arg-plist (raw-args)
-  "Convert RAW-ARGS plist to a fresh plist with keyword keys and parsed refs."
+  "Convert RAW-ARGS plist to a fresh plist with unique keyword keys and parsed refs."
   (unless (valid-plist-p raw-args)
     (error 'plan-syntax-error
            :form raw-args
            :reason "Call arguments must be a proper key-value plist"))
-  (loop for (k v) on raw-args by #'cddr
-        append (list (normalize-keyword k) (parse-arg-value v))))
+  (let ((seen '()))
+    (loop for (k v) on raw-args by #'cddr
+          for kw = (normalize-keyword k)
+          when (member kw seen :test #'eq)
+            do (error 'plan-syntax-error
+                      :form raw-args
+                      :reason (format nil "Duplicate argument key ~S" kw))
+          do (push kw seen)
+          append (list kw (parse-arg-value v)))))
 
 (defun parse-invocation-node (sexp tail effectful next-id-fn)
   "Parse a `call' (pure) or `perform' (effectful) node."

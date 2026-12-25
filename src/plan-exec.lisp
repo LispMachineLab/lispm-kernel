@@ -39,26 +39,57 @@
 (defparameter *plan-max-wire-bytes* (* 3 1024 1024)
   "Aggregate byte budget for `:plan-run' wire payloads before scheduler serialization.")
 
+(defun estimate-string-wire-bytes (str limit)
+  "Return encoded UTF-8 wire byte length of STR including quotes and escapes, stopping once > LIMIT."
+  (let ((total 2))
+    (loop for ch across str
+          for code = (char-code ch)
+          do (incf total
+                   (cond ((or (char= ch #\") (char= ch #\\)
+                              (char= ch #\Newline) (char= ch #\Return) (char= ch #\Tab))
+                          2)
+                         ((or (< code 32) (= code 127)) 4)
+                         ((< code #x80) 1)
+                         ((< code #x800) 2)
+                         ((< code #x10000) 3)
+                         (t 4)))
+             (when (> total limit)
+               (return-from estimate-string-wire-bytes total)))
+    total))
+
 (defun estimate-datum-bytes (datum limit)
-  "Return approximate serialized byte size of DATUM, stopping once > LIMIT."
+  "Return approximate serialized wire byte size of DATUM, stopping once > LIMIT.
+Traverses proper list tails iteratively at the same nesting depth."
   (let ((total 0))
     (labels ((walk (x depth)
                (when (> total limit)
                  (return-from estimate-datum-bytes total))
                (when (> depth 64)
-                 (incf total limit)
+                 (incf total (1+ limit))
                  (return-from estimate-datum-bytes total))
                (cond
-                 ((stringp x) (incf total (+ 2 (length x))))
-                 ((symbolp x) (incf total (+ 2 (length (symbol-name x)))))
+                 ((stringp x)
+                  (incf total (estimate-string-wire-bytes x (- limit total))))
+                 ((symbolp x)
+                  (incf total (+ 2 (estimate-string-wire-bytes (symbol-name x) (- limit total)))))
                  ((numberp x) (incf total 16))
                  ((consp x)
                   (incf total 2)
-                  (walk (car x) (1+ depth))
-                  (walk (cdr x) (1+ depth)))
+                  (loop for cell = x then (cdr cell)
+                        while (consp cell)
+                        do (walk (car cell) (1+ depth))
+                           (incf total 1)
+                           (when (> total limit)
+                             (return-from estimate-datum-bytes total))
+                        finally (when cell
+                                  (incf total 3)
+                                  (walk cell (1+ depth)))))
                  ((vectorp x)
                   (incf total 4)
-                  (loop for elem across x do (walk elem (1+ depth))))
+                  (loop for elem across x
+                        do (walk elem (1+ depth))
+                           (when (> total limit)
+                             (return-from estimate-datum-bytes total))))
                  (t (incf total 64)))))
       (walk datum 0)
       total)))
@@ -147,6 +178,15 @@
          (cadr resource))
         (t nil)))
 
+(defun stamp-safe-for-reuse-p (st)
+  "Return true when ST has sub-second precision or is safely older than 2 seconds."
+  (and (stamp-p st)
+       (or (not (zerop (mod (stamp-mtime st) 1000000000)))
+           (not (zerop (mod (stamp-ctime st) 1000000000)))
+           (let ((now-unix (- (get-universal-time) 2208988800))
+                 (mtime-sec (floor (stamp-mtime st) 1000000000)))
+             (< (+ mtime-sec 2) now-unix)))))
+
 (defun plan-cache-lookup (cache call spec)
   "Look up CALL in CACHE without holding the mutex across `stat' syscalls.
 Returns (values VALUE HIT-P)."
@@ -164,15 +204,18 @@ Returns (values VALUE HIT-P)."
              (values (cache-entry-value entry) t))
             ((and (eq (op-spec-effect spec) :read-fs)
                   (cache-entry-stamp entry)
+                  (eql (cache-entry-epoch entry) cur-epoch)
                   spath)
              (let ((cur (file-stamp spath :follow t)))
-               (if (and cur (stamp= cur (cache-entry-stamp entry)))
+               (if (and cur
+                        (stamp= cur (cache-entry-stamp entry))
+                        (stamp-safe-for-reuse-p cur))
                    (values (cache-entry-value entry) t)
                    (progn
                      (plan-cache-evict-if-same cache ckey entry)
                      (values nil nil)))))
             ((eq (op-spec-effect spec) :read-fs)
-             ;; Never trust unstamped filesystem results across external changes.
+             ;; Never trust unstamped or stale-epoch filesystem results.
              (plan-cache-evict-if-same cache ckey entry)
              (values nil nil))
             ((eql (cache-entry-epoch entry) cur-epoch)
@@ -206,13 +249,19 @@ Returns (values VALUE HIT-P)."
   "Kernel-wide stamp/epoch cache cleared on `(clear-caches)'.")
 
 (defun plan-cache-get-file (key path &optional (cache *kernel-plan-cache*))
-  "Look up KEY in CACHE validated against PATH's current `file-stamp' outside lock.
+  "Look up KEY in CACHE validated against PATH's current `file-stamp' and epoch outside lock.
 Returns (values VALUE HIT-P)."
-  (let ((entry (sb-thread:with-mutex ((plan-cache-lock cache))
-                 (gethash key (plan-cache-entries cache)))))
+  (let ((entry nil)
+        (cur-epoch 0))
+    (sb-thread:with-mutex ((plan-cache-lock cache))
+      (setf entry (gethash key (plan-cache-entries cache))
+            cur-epoch (plan-cache-epoch cache)))
     (when (and entry (cache-entry-stamp entry))
-      (let ((cur (file-stamp path :follow t)))
-        (if (and cur (stamp= cur (cache-entry-stamp entry)))
+      (let ((cur (and (eql (cache-entry-epoch entry) cur-epoch)
+                      (file-stamp path :follow t))))
+        (if (and cur
+                 (stamp= cur (cache-entry-stamp entry))
+                 (stamp-safe-for-reuse-p cur))
             (values (cache-entry-value entry) t)
             (progn
               (plan-cache-evict-if-same cache key entry)
@@ -275,17 +324,17 @@ Returns (values VALUE HIT-P)."
         (let* ((k (car entry))
                (v (if (consp (cdr entry)) (cadr entry) (cdr entry)))
                (norm-k (and (stringp k) (normalize-plan-path root k))))
-          (when (and norm-target (or (equal k path) (equal norm-k norm-target)))
+          (when (and norm-target norm-k (equal norm-k norm-target))
             (return (values v t))))))))
 
 (defun slice-string-lines (text offset limit max-bytes)
-  "Slice TEXT by 1-based OFFSET, LIMIT, and MAX-BYTES preserving empty lines."
+  "Slice TEXT by 1-based OFFSET, LIMIT, and MAX-BYTES matching `read-forward-lines' EOF semantics."
   (let ((len (length text))
         (pos 0)
         (line-no 0)
         (kept '())
         (kept-bytes 0))
-    (loop while (and (<= pos len) (< (length kept) limit) (< kept-bytes max-bytes))
+    (loop while (and (< pos len) (< (length kept) limit) (< kept-bytes max-bytes))
           for nl = (position #\Newline text :start pos)
           for end = (or nl len)
           for trim-end = (if (and (> end pos) (char= (char text (1- end)) #\Return))
@@ -380,7 +429,10 @@ Returns (values VALUE HANDLED-P)."
                             (when (>= line-no offset)
                               (let ((remaining (- max-bytes kept-bytes)))
                                 (when (< (length line-buf) remaining)
-                                  (vector-push-extend byte line-buf)))))))
+                                  (vector-push-extend byte line-buf))
+                                (when (>= (length line-buf) remaining)
+                                  (flush-line)
+                                  (setf stop-early t)))))))
       (when (and (not stop-early) saw-any (plusp (length line-buf)))
         (flush-line))
       (format nil "~{~A~^~%~}" (nreverse kept)))))
@@ -569,7 +621,7 @@ Returns (values VALUE HANDLED-P)."
     (dolist (ref (compiled-plan-refs sub-compiled))
       (let ((id (plan-ref-id ref))
             (target (plan-ref-target-id ref)))
-        (push (list id (gethash target local-by-id) t) triples)))
+        (push (list id (gethash target local-by-id) :deduped) triples)))
     triples))
 
 (defun execute-wave-item (item registry cache executors use-cache threads by-id root ctx
@@ -629,7 +681,7 @@ Returns (values VALUE HANDLED-P)."
     ((or plan-par plan-seq)
      (execute-subplan item registry cache executors use-cache threads by-id root ctx strict-par))))
 
-(defun execute-plan (plan-or-sexp &key (root ".") (registry *default-op-registry*)
+(defun execute-plan (plan-or-sexp &key (root ".") (registry *default-op-registry* registry-supplied-p)
                                        (cache *kernel-plan-cache*) (use-cache t)
                                        executors (strict-par nil) (threads 4))
   "Compile (if needed) and execute PLAN-OR-SEXP across `lispm-kernel' parallel waves.
@@ -638,18 +690,29 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                        plan-or-sexp
                        (compile-plan plan-or-sexp :root root :registry registry
                                      :strict-par strict-par)))
+         (eff-registry
+           (if (compiled-plan-p plan-or-sexp)
+               (let ((bound (compiled-plan-registry compiled)))
+                 (when (and registry-supplied-p bound (not (eq registry bound)))
+                   (error 'plan-effect-error
+                          :reason "Execution registry does not match compiled plan's validated registry"))
+                 (or bound registry))
+               registry))
          (ctx (make-plan-exec-ctx))
          (by-id (make-hash-table :test #'equal))
-         (triples (execute-scheduled-waves compiled registry cache executors
+         (triples (execute-scheduled-waves compiled eff-registry cache executors
                                            use-cache threads by-id ctx strict-par))
          (ordered-ids '())
          (executed 0)
-         (cache-hits 0))
+         (cache-hits 0)
+         (sub-deduped 0))
     (dolist (triple triples)
-      (destructuring-bind (id _val cached-p) triple
+      (destructuring-bind (id _val status) triple
         (declare (ignore _val))
         (push id ordered-ids)
-        (if cached-p (incf cache-hits) (incf executed))))
+        (cond ((eq status :deduped) (incf sub-deduped))
+              (status (incf cache-hits))
+              (t (incf executed)))))
     (dolist (ref (compiled-plan-refs compiled))
       (let ((id (plan-ref-id ref))
             (target (plan-ref-target-id ref)))
@@ -665,7 +728,7 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
             :stats (list :original-calls (getf cstats :original-calls 0)
                          :executed executed
                          :cache-hits cache-hits
-                         :deduped (getf cstats :deduped 0)
+                         :deduped (+ (getf cstats :deduped 0) sub-deduped)
                          :merged (getf cstats :merged 0)
                          :waves (getf cstats :waves 0))))))
 

@@ -918,7 +918,7 @@ editor and unknown tools route to `:editor' with `:ask'."
   "Conservative barrier `op-spec' when kernel fs reads route to Emacs for unsaved buffers,
 ensuring conflicts with both filesystem writes and editor buffer writes.")
 
-(defun agent-call-algebra-proxy (call root &optional unsaved-files)
+(defun agent-call-algebra-proxy (call root &optional unsaved-files (resolve-symlinks t))
   "Build (values PLAN-CALL OP-SPEC) for algebraic conflict and dedup analysis."
   (let* ((name (agent-call-name call))
          (base-spec (agent-tool-plan-spec name))
@@ -926,8 +926,9 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
                                 (agent-call-needs-editor-p
                                  root unsaved-files name (agent-call-input-json call))))
          (eff-host (if routed-to-editor :editor (agent-call-host call)))
-         (spec (if (and routed-to-editor
-                        (eq (lispm-kernel/plan:op-spec-effect base-spec) :read-fs))
+         (editor-fs-read (and (eq eff-host :editor)
+                              (eq (lispm-kernel/plan:op-spec-effect base-spec) :read-fs)))
+         (spec (if editor-fs-read
                    *agent-editor-read-fallback-spec*
                    base-spec))
          (obj (agent-parse-json-object (agent-call-input-json call)))
@@ -935,12 +936,26 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
                       #'string< :key #'car))
          (norm-pairs (loop for (k . v) in pairs
                            collect (cons k (if (and (string= k "path") (stringp v))
-                                               (agent-canonicalize-with-ancestor
-                                                (agent-resolve-path root v))
+                                               (let ((res (agent-resolve-path root v)))
+                                                 (if resolve-symlinks
+                                                     (agent-canonicalize-with-ancestor res)
+                                                     res))
                                                (agent-canonical-json-value v)))))
          (path-pair (assoc "path" norm-pairs :test #'string=))
          (buf-pair (assoc "buffer" norm-pairs :test #'string=))
-         (resource (cond (routed-to-editor :all)
+         (raw-files (cdr (assoc "files" pairs :test #'string=)))
+         (nonempty-files (and (vectorp raw-files) (not (stringp raw-files)) (plusp (length raw-files))))
+         (resource (cond (editor-fs-read :all)
+                         ((and (not resolve-symlinks)
+                               (eq (lispm-kernel/plan:op-spec-effect spec) :write-fs))
+                          :all)
+                         ((and (string= name "search_files") nonempty-files)
+                          (if (and (= (length raw-files) 1) (stringp (aref raw-files 0)))
+                              (let ((f (agent-resolve-path root (aref raw-files 0))))
+                                (if resolve-symlinks
+                                    (agent-canonicalize-with-ancestor f)
+                                    f))
+                              :all))
                          ((and (string= name "search_files")
                                path-pair (stringp (cdr path-pair)))
                           (list :prefix (cdr path-pair)))
@@ -959,16 +974,20 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
   "Partition CALLS into conflict-free waves and attach idempotent dedup dependents.
 Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entries."
   (let ((waves '())
-        (seen (make-hash-table :test #'equal)))
+        (seen (make-hash-table :test #'equal))
+        (saw-barrier nil))
     (dolist (call calls)
       (let ((inv-p (and (member (agent-call-wire-id call) invalid :test #'string=) t)))
         (if (or inv-p (eq (agent-call-approval call) :deny))
             (if waves
                 (setf (first waves) (append (first waves) (list (list call nil nil inv-p))))
                 (setf waves (list (list (list call nil nil inv-p)))))
-            (multiple-value-bind (proxy spec) (agent-call-algebra-proxy call root unsaved-files)
-              (let* ((ckey (lispm-kernel/plan:plan-call-canonical-key proxy))
-                     (idemp-p (lispm-kernel/plan:op-idempotent-p spec))
+            (multiple-value-bind (proxy spec)
+                (agent-call-algebra-proxy call root unsaved-files (not saw-barrier))
+              (let* ((eff (lispm-kernel/plan:op-spec-effect spec))
+                     (ckey (lispm-kernel/plan:plan-call-canonical-key proxy))
+                     (idemp-p (and (lispm-kernel/plan:op-idempotent-p spec)
+                                   (not (and saw-barrier (eq eff :read-fs)))))
                      (prior (and idemp-p (gethash ckey seen))))
                 (if prior
                     (progn
@@ -976,8 +995,9 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
                       (setf (agent-call-dependents (car prior))
                             (append (agent-call-dependents (car prior)) (list call))))
                     (let ((placed nil))
-                      (when (member (lispm-kernel/plan:op-spec-effect spec)
-                                    '(:write-fs :write-editor :world) :test #'eq)
+                      (when (eq eff :world)
+                        (setf saw-barrier t))
+                      (when (member eff '(:write-fs :write-editor :world) :test #'eq)
                         (maphash (lambda (k entry)
                                    (when (lispm-kernel/plan:calls-conflict-p
                                           proxy spec (second entry) (third entry))
