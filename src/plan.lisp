@@ -352,9 +352,9 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
 
 (defun resources-overlap-p (res-a res-b &key check-disk (fs-p check-disk))
   "Return true when resource keys RES-A and RES-B may alias.
-When FS-P is non-nil, applies filesystem absolute-vs-relative alias rules.
-When CHECK-DISK is non-nil, also checks device/inode hard links and conservatively
-treats case/Unicode-equivalent filesystem paths as potentially aliasing (e.g. APFS/casefold)."
+When FS-P is non-nil, applies filesystem absolute-vs-relative and pure lexical
+case/Unicode-folding alias rules (without probing disk).
+When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
   (let ((pa (resource-path-string res-a))
         (pb (resource-path-string res-b)))
     (cond
@@ -365,25 +365,23 @@ treats case/Unicode-equivalent filesystem paths as potentially aliasing (e.g. AP
             (consp res-b) (eq (car res-b) :prefix))
        (or (path-prefix-p (cadr res-a) (cadr res-b))
            (path-prefix-p (cadr res-b) (cadr res-a))
+           (and fs-p
+                (or (path-prefix-ci-p (cadr res-a) (cadr res-b))
+                    (path-prefix-ci-p (cadr res-b) (cadr res-a))))
            (and check-disk
-                (or (same-existing-file-p (cadr res-a) (cadr res-b))
-                    (path-prefix-ci-p (cadr res-a) (cadr res-b))
-                    (path-prefix-ci-p (cadr res-b) (cadr res-a))))))
+                (same-existing-file-p (cadr res-a) (cadr res-b)))))
       ((and (consp res-a) (eq (car res-a) :prefix))
        (or (path-prefix-p (cadr res-a) res-b)
-           (and check-disk
-                (or (same-existing-file-p (cadr res-a) res-b)
-                    (path-prefix-ci-p (cadr res-a) res-b)))))
+           (and fs-p (path-prefix-ci-p (cadr res-a) res-b))
+           (and check-disk (same-existing-file-p (cadr res-a) res-b))))
       ((and (consp res-b) (eq (car res-b) :prefix))
        (or (path-prefix-p (cadr res-b) res-a)
-           (and check-disk
-                (or (same-existing-file-p (cadr res-b) res-a)
-                    (path-prefix-ci-p (cadr res-b) res-a)))))
+           (and fs-p (path-prefix-ci-p (cadr res-b) res-a))
+           (and check-disk (same-existing-file-p (cadr res-b) res-a))))
       (t (or (equal res-a res-b)
-             (and check-disk
-                  (or (same-existing-file-p res-a res-b)
-                      (and (stringp res-a) (stringp res-b)
-                           (string= (path-fold-key res-a) (path-fold-key res-b))))))))))
+             (and fs-p (stringp res-a) (stringp res-b)
+                  (string= (path-fold-key res-a) (path-fold-key res-b)))
+             (and check-disk (same-existing-file-p res-a res-b)))))))
 
 (defun canonical-effect-row (effects)
   "Return a fresh sorted deduplicated Effect Row excluding `:pure'."
@@ -544,19 +542,27 @@ treats case/Unicode-equivalent filesystem paths as potentially aliasing (e.g. AP
 
 (defun calls-conflict-p (call-a spec-a call-b spec-b)
   "Return true when CALL-A and CALL-B cannot safely execute in parallel."
-  (let ((eff-a (effective-call-effect call-a spec-a))
-        (eff-b (effective-call-effect call-b spec-b)))
+  (let* ((eff-a (effective-call-effect call-a spec-a))
+         (eff-b (effective-call-effect call-b spec-b))
+         (handled-a (find eff-a (plan-call-handlers call-a) :key #'first :test #'eq))
+         (handled-b (find eff-b (plan-call-handlers call-b) :key #'first :test #'eq))
+         (editor-fs-write-a
+           (and (eq eff-a :write-fs) (eq (op-spec-host spec-a) :editor) (not handled-a)))
+         (editor-fs-write-b
+           (and (eq eff-b :write-fs) (eq (op-spec-host spec-b) :editor) (not handled-b))))
     (cond
       ((or (eq eff-a :pure) (eq eff-b :pure)
            (op-pure-p spec-a) (op-pure-p spec-b))
        nil)
       ((or (effect-barrier-p eff-a) (effect-barrier-p eff-b)) t)
+      ;; Unhandled editor-hosted file writes can mutate visiting buffers in the :editor domain.
+      ((or (and editor-fs-write-a (eq (effect-domain eff-b) :editor))
+           (and editor-fs-write-b (eq (effect-domain eff-a) :editor)))
+       t)
       ((not (eq (effect-domain eff-a) (effect-domain eff-b))) nil)
       ((and (not (effect-write-p eff-a)) (not (effect-write-p eff-b))) nil)
       (t (let* ((is-fs (eq (effect-domain eff-a) :fs))
-                (disk-p (and is-fs
-                             (not (find eff-a (plan-call-handlers call-a) :key #'first :test #'eq))
-                             (not (find eff-b (plan-call-handlers call-b) :key #'first :test #'eq)))))
+                (disk-p (and is-fs (not handled-a) (not handled-b))))
            (resources-overlap-p (plan-call-resource call-a)
                                 (plan-call-resource call-b)
                                 :check-disk disk-p

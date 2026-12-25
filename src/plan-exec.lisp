@@ -697,8 +697,9 @@ Returns (values VALUE HANDLED-P)."
                                                                    :reason (format nil "Expected plist from ~S for :field ~S, got ~S"
                                                                                    tid fld val)))
                                                         val)))
-                                              ;; Normalize newly substituted :path values once against root.
-                                              (if (and (eq k :path) (stringp extracted))
+                                              ;; Normalize newly substituted :path values once for fs-domain ops.
+                                              (if (and (eq k :path) (stringp extracted)
+                                                       spec (eq (effect-domain (op-spec-effect spec)) :fs))
                                                   (normalize-plan-path root extracted)
                                                   extracted))))
                                         v))))

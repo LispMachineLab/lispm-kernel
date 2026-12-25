@@ -235,10 +235,18 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
     ;; Only invalidate caches for calls that actually reached kernel or editor execution.
     (when (member (agent-call-status call) '(:running :awaiting-effect) :test #'eq)
       (agent-invalidate-cache-for-call actor call))
-    (agent-record-call-settlement mgr actor call result-str is-error)
-    (dolist (dep (agent-call-dependents call))
-      (setf (agent-call-host dep) (agent-call-host call))
-      (agent-record-call-settlement mgr actor dep result-str is-error))
+    (let* ((fanout (1+ (length (agent-call-dependents call))))
+           (over-budget-p (and (> fanout 1)
+                               (stringp result-str)
+                               (> (* fanout (length result-str)) *agent-max-batch-reply-chars*)))
+           (eff-str (if over-budget-p
+                        "Tool reply exceeded maximum aggregate fan-out size budget (262144 chars)."
+                        result-str))
+           (eff-err (or is-error over-budget-p)))
+      (agent-record-call-settlement mgr actor call eff-str eff-err)
+      (dolist (dep (agent-call-dependents call))
+        (setf (agent-call-host dep) (agent-call-host call))
+        (agent-record-call-settlement mgr actor dep eff-str eff-err)))
     (agent-maybe-finish-wave mgr actor)))
 
 (defun agent-dispatch-kernel-tool (mgr actor call)
@@ -947,7 +955,8 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
               (active-turn (and existing (agent-actor-turn existing)))
               (new-root (getf config :root)))
          (when (and active-turn new-root
-                    (not (equal new-root (agent-turn-root active-turn))))
+                    (not (equal (agent-resolve-path new-root nil)
+                                (agent-resolve-path (agent-turn-root active-turn) nil))))
            (agent-cmd-cancel mgr existing "Workspace root changed during active turn.")))
        (let ((actor (agent-ensure-actor mgr session config)))
          (agent-emit-turn-event mgr actor (list :type :session-ready :dialect (agent-actor-dialect actor))))))

@@ -500,7 +500,9 @@
     (plan-call
      (let* ((op (plan-call-op node))
             (spec (find-op-spec op registry))
-            (canon-args (canonicalize-call-args (plan-call-args node) root))
+            (fs-domain-p (and spec (eq (effect-domain (op-spec-effect spec)) :fs)))
+            (canon-args (canonicalize-call-args (plan-call-args node) root
+                                                :normalize-paths fs-domain-p))
             (all-handlers (append (plan-call-handlers node) handlers))
             (res-fn (and spec (op-spec-resource-fn spec)))
             ;; `canon-args' already normalized `:path' against ROOT; pass "." to avoid double-rooting.
