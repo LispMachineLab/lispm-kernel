@@ -228,19 +228,33 @@ once to RUNTIME with `lispm-kernel-agent-effect-reply'."
            items)))
     (lispm-kernel-agent-effect-reply runtime session effect-id :ok replies)))
 
+(defconst lispm-kernel-plan--default-read-max-chars 65536
+  "Maximum characters returned by `lispm-kernel-plan--default-editor-read'.")
+
 (defun lispm-kernel-plan--default-editor-read (tool input-json)
-  "Built-in read-only Emacs handler for TOOL with JSON string INPUT-JSON."
+  "Built-in read-only Emacs handler for TOOL with JSON string INPUT-JSON.
+Rejects `read_buffer' selector options (`offset', `limit', `tail', `query')
+when no custom dispatcher is provided, and bounds plain buffer reads."
   (cond
    ((equal tool "list_buffers")
     (cons :ok (mapconcat #'buffer-name (buffer-list) "\n")))
    ((equal tool "read_buffer")
     (let* ((obj (json-parse-string input-json :object-type 'alist))
            (name (cdr (assoc 'buffer obj)))
+           (has-selectors (cl-some (lambda (k) (assoc k obj))
+                                   '(offset limit tail query)))
            (buf (and (stringp name) (get-buffer name))))
-      (if buf
-          (with-current-buffer buf
-            (cons :ok (buffer-substring-no-properties (point-min) (point-max))))
-        (cons :error (format "No live buffer named %S" name)))))
+      (cond
+       (has-selectors
+        (cons :error "read_buffer selectors require a custom dispatch-fn"))
+       (buf
+        (with-current-buffer buf
+          (let* ((pmin (point-min))
+                 (pmax (min (point-max)
+                            (+ pmin lispm-kernel-plan--default-read-max-chars))))
+            (cons :ok (buffer-substring-no-properties pmin pmax)))))
+       (t
+        (cons :error (format "No live buffer named %S" name))))))
    (t
     (cons :error (format "Unsupported editor-read-batch tool: %s" tool)))))
 

@@ -802,16 +802,14 @@ Returns (values VALUE HANDLED-P)."
      (execute-subplan item registry cache executors use-cache threads by-id root ctx strict-par saw-world))))
 
 (defun verify-registry-matches-snapshot (compiled registry snapshot)
-  "Verify every operator referenced in COMPILED matches SNAPSHOT in REGISTRY."
+  "Verify every operator referenced in COMPILED keeps its exact immutable `op-spec' in REGISTRY."
   (dolist (wave (compiled-plan-waves compiled))
     (dolist (item (plan-wave-items wave))
       (dolist (leaf (item-leaf-calls item))
         (let* ((op (plan-call-op leaf))
                (cur (find-op-spec op registry))
                (snap (find-op-spec op snapshot)))
-          (unless (and cur snap
-                       (eq (op-spec-effect cur) (op-spec-effect snap))
-                       (eq (op-spec-out-type cur) (op-spec-out-type snap)))
+          (unless (and cur snap (eq cur snap))
             (error 'plan-effect-error
                    :reason (format nil "Execution registry spec for ~S differs from compiled snapshot"
                                    op))))))))
@@ -889,9 +887,14 @@ Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMEN
     (job-error "Experimental plan IR is disabled (pass --experimental-plan or set LISPM_KERNEL_EXPERIMENTAL_PLAN=1)"))
   (destructuring-bind (&key plan (root ".") strict-par) input
     (handler-case
-        (compiled-plan-to-sexp
-         (compile-plan plan :root (if (stringp root) root ".")
-                       :strict-par (and strict-par t)))
+        (let ((payload (compiled-plan-to-sexp
+                        (compile-plan plan :root (if (stringp root) root ".")
+                                      :strict-par (and strict-par t)))))
+          (when (> (estimate-datum-bytes payload *plan-max-wire-bytes*) *plan-max-wire-bytes*)
+            (error 'plan-effect-error
+                   :reason (format nil "Compiled plan response exceeds ~D-byte wire budget"
+                                   *plan-max-wire-bytes*)))
+          payload)
       (plan-error (condition)
         (job-error "~A" condition)))))
 

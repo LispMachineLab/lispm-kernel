@@ -333,8 +333,25 @@
 
 (declaim (ftype (function (plan-node &key (:registry hash-table)) plan-node) type-check-plan))
 
+(defun max-retry-product (node)
+  "Return the worst-case nested retry multiplier across NODE."
+  (etypecase node
+    ((or plan-call plan-batch plan-ref) 1)
+    (plan-par (loop for c in (plan-par-children node) maximize (max-retry-product c)))
+    (plan-seq (loop for c in (plan-seq-children node) maximize (max-retry-product c)))
+    (plan-pure (max-retry-product (plan-pure-body node)))
+    (plan-allow (max-retry-product (plan-allow-body node)))
+    (plan-handle (max-retry-product (plan-handle-body node)))
+    (plan-retry (* (plan-retry-max-attempts node)
+                   (max-retry-product (plan-retry-body node))))
+    (plan-fallback (max (max-retry-product (plan-fallback-primary node))
+                        (max-retry-product (plan-fallback-backup node))))))
+
 (defun type-check-plan (node &key (registry *default-op-registry*))
-  "Verify every call, effect isolation boundary, dataflow availability, and DAG acyclicity."
+  "Verify every call, effect isolation boundary, retry budget, dataflow availability, and DAG acyclicity."
+  (when (> (max-retry-product node) 64)
+    (error 'plan-effect-error
+           :reason "Nested retry attempts exceed maximum budget of 64"))
   (let ((env (make-hash-table :test #'equal)))
     (collect-call-specs node registry env)
     (check-effect-isolation node registry)
@@ -438,26 +455,17 @@
 ;;;; Barrier-preserving wave scheduling, CSE alias rewriting, and batch fusion
 
 (defun invalidate-seen-for-call (seen call spec)
-  "Remove entries from SEEN table invalidated by mutating CALL."
+  "Remove entries from SEEN table invalidated by mutating CALL using `calls-conflict-p'."
   (let ((eff (op-spec-effect spec)))
     (unless (find eff (plan-call-handlers call) :key #'first :test #'eq)
-      (cond
-        ((effect-barrier-p eff)
-         (maphash (lambda (k entry)
-                    (unless (op-pure-p (cdr entry))
-                      (remhash k seen)))
-                  seen))
-        ((effect-write-p eff)
-         (let ((dom (effect-domain eff))
-               (res (plan-call-resource call)))
-           (maphash (lambda (k entry)
-                      (let* ((prev-call (car entry))
-                             (prev-spec (cdr entry)))
-                        (when (and (not (op-pure-p prev-spec))
-                                   (eq (effect-domain (op-spec-effect prev-spec)) dom)
-                                   (resources-overlap-p res (plan-call-resource prev-call)))
-                          (remhash k seen))))
-                    seen)))))))
+      (when (or (effect-barrier-p eff) (effect-write-p eff))
+        (maphash (lambda (k entry)
+                   (let ((prev-call (car entry))
+                         (prev-spec (cdr entry)))
+                     (when (and (not (op-pure-p prev-spec))
+                                (calls-conflict-p call spec prev-call prev-spec))
+                       (remhash k seen))))
+                 seen)))))
 
 (defun items-conflict-p (item-a item-b registry)
   "Return true when any leaf call in ITEM-A conflicts with any leaf call in ITEM-B."
@@ -731,23 +739,20 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                                        (first members)))))))
       (values out merged))))
 
-(defun validate-recovery-subplans (items root registry strict-par)
-  "Recursively compile-check `plan-retry' and `plan-fallback' bodies in ITEMS."
-  (dolist (item items)
-    (typecase item
-      (plan-retry
-       (compile-canonical-node (plan-retry-body item) root registry strict-par '()))
-      (plan-fallback
-       (compile-canonical-node (plan-fallback-primary item) root registry strict-par '())
-       (compile-canonical-node (plan-fallback-backup item) root registry strict-par '())))))
+(defun validate-recovery-item (item root registry strict-par saw-world)
+  "Recursively compile-check `plan-retry' or `plan-fallback' ITEM with SAW-WORLD context."
+  (typecase item
+    (plan-retry
+     (compile-canonical-node (plan-retry-body item) root registry strict-par '() saw-world))
+    (plan-fallback
+     (compile-canonical-node (plan-fallback-primary item) root registry strict-par '() saw-world)
+     (compile-canonical-node (plan-fallback-backup item) root registry strict-par '() saw-world))))
 
 (defun compile-canonical-node (canon root registry strict-par effect-row &optional initial-world)
   "Schedule canonicalized CANON into waves, apply CSE alias rewriting and batch fusion."
   (let* ((seq-edges (make-hash-table :test #'eq))
          (flat-items (collect-seq-items-and-edges canon seq-edges))
-         (raw-waves (progn
-                      (validate-recovery-subplans flat-items root registry strict-par)
-                      (schedule-items flat-items seq-edges registry strict-par initial-world)))
+         (raw-waves (schedule-items flat-items seq-edges registry strict-par initial-world))
          (seen (make-hash-table :test #'equal))
          (alias-map (make-hash-table :test #'equal))
          (refs '())
@@ -758,18 +763,20 @@ Signals `plan-type-error' if the combined graph contains a cycle."
          (wave-idx 0)
          (saw-world initial-world))
     (dolist (wave-items raw-waves)
-      (let ((kept '()))
+      (let ((kept '())
+            (wave-has-world nil))
         (dolist (raw-item wave-items)
           (let ((item (rewrite-item-aliases raw-item alias-map)))
             (if (not (plan-call-p item))
                 (let ((leaves (item-leaf-calls item)))
+                  (validate-recovery-item item root registry strict-par saw-world)
                   (incf original-calls (length leaves))
                   ;; Conservatively invalidate CSE bindings for any mutating leaf inside wrapper.
                   (dolist (leaf leaves)
                     (let ((lspec (find-op-spec (plan-call-op leaf) registry)))
                       (when (and (effect-barrier-p (op-spec-effect lspec))
                                  (not (find :world (plan-call-handlers leaf) :key #'first :test #'eq)))
-                        (setf saw-world t))
+                        (setf wave-has-world t))
                       (invalidate-seen-for-call seen leaf lspec)))
                   (push item kept))
                 (progn
@@ -792,11 +799,13 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                         (progn
                           (when (and (effect-barrier-p eff)
                                      (not (find :world (plan-call-handlers item) :key #'first :test #'eq)))
-                            (setf saw-world t))
+                            (setf wave-has-world t))
                           (invalidate-seen-for-call seen item spec)
                           (when (and (op-idempotent-p spec) (not fs-after-world))
                             (setf (gethash ckey seen) (cons item spec)))
                           (push item kept))))))))
+        (when wave-has-world
+          (setf saw-world t))
         (setf kept (nreverse kept))
         (when kept
           (multiple-value-bind (items wave-merged)
