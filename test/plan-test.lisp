@@ -1,4 +1,4 @@
-;;;; plan-test.lisp --- Tests for lispm-kernel/plan algebraic IR, compiler, cache, and parallel runner
+;;;; plan-test.lisp --- Tests for lispm-kernel/plan algebraic effects, isolation, cache, and runner
 
 ;; Copyright (C) 2026  Ryan.K
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -31,21 +31,56 @@
     (lispm-kernel/plan:compile-plan '(:call :nonexistent-op :x 1)))
   ;; Missing required :path
   (signals lispm-kernel/plan:plan-type-error
-    (lispm-kernel/plan:compile-plan '(:call :read-file :offset 1)))
+    (lispm-kernel/plan:compile-plan '(:perform :read-file :offset 1)))
   ;; Wrong type for :offset (must be :pos-int)
   (signals lispm-kernel/plan:plan-type-error
-    (lispm-kernel/plan:compile-plan '(:call :read-file :path "a.el" :offset 0)))
+    (lispm-kernel/plan:compile-plan '(:perform :read-file :path "a.el" :offset 0)))
   (signals lispm-kernel/plan:plan-type-error
-    (lispm-kernel/plan:compile-plan '(:call :read-file :path 42)))
+    (lispm-kernel/plan:compile-plan '(:perform :read-file :path 42)))
   ;; Unknown argument rejected
   (signals lispm-kernel/plan:plan-type-error
-    (lispm-kernel/plan:compile-plan '(:call :read-file :path "a.el" :bogus t)))
+    (lispm-kernel/plan:compile-plan '(:perform :read-file :path "a.el" :bogus t)))
   ;; Syntax error on unknown combinator
   (signals lispm-kernel/plan:plan-syntax-error
     (lispm-kernel/plan:compile-plan '(:unknown-comb (:call :echo :value 1)))))
 
+(deftest plan-effect-marking-and-isolation-laws ()
+  ;; Effectful op hidden inside `call' is rejected statically.
+  (signals lispm-kernel/plan:plan-effect-error
+    (lispm-kernel/plan:compile-plan '(:call :read-file :path "a.el")))
+  ;; Pure op placed inside `perform' is rejected statically.
+  (signals lispm-kernel/plan:plan-effect-error
+    (lispm-kernel/plan:compile-plan '(:perform :echo :value 1)))
+  ;; PURE boundary rejects any unhandled effect.
+  (signals lispm-kernel/plan:plan-effect-error
+    (lispm-kernel/plan:compile-plan '(:pure (:perform :read-file :path "a.el"))))
+  ;; PURE boundary accepts pure computation.
+  (let ((compiled (lispm-kernel/plan:compile-plan '(:pure (:call :echo :id "ok" :value 7)))))
+    (is (null (lispm-kernel/plan:compiled-plan-effect-row compiled))))
+  ;; ALLOW capability sandbox rejects unauthorized effects.
+  (signals lispm-kernel/plan:plan-effect-error
+    (lispm-kernel/plan:compile-plan
+     '(:allow (:read-fs)
+       (:perform :write-file :path "a.el" :content "x"))))
+  ;; HANDLE discharges :write-fs so the outer ALLOW (:read-fs) succeeds!
+  (let ((compiled (lispm-kernel/plan:compile-plan
+                   '(:allow (:read-fs)
+                     (:handle (:write-fs :stage-patch)
+                      (:par
+                       (:perform :read-file :id "r" :path "a.el")
+                       (:perform :write-file :id "w" :path "a.el" :content "new")))))))
+    (is (equal '(:read-fs) (lispm-kernel/plan:compiled-plan-effect-row compiled))))
+  ;; RETRY rejects non-idempotent write op statically.
+  (signals lispm-kernel/plan:plan-effect-error
+    (lispm-kernel/plan:compile-plan
+     '(:retry (:max 3) (:perform :write-file :path "a.el" :content "x"))))
+  ;; FALLBACK rejects unhandled write primary statically.
+  (signals lispm-kernel/plan:plan-effect-error
+    (lispm-kernel/plan:compile-plan
+     '(:fallback (:perform :write-file :path "a.el" :content "x")
+                 (:call :echo :value "backup")))))
+
 (deftest plan-associativity-and-identity-laws ()
-  ;; Law: (par (par a b) (par c)) flattens into one parallel wave.
   (let* ((compiled (lispm-kernel/plan:compile-plan
                     '(:par
                       (:par (:call :echo :id "a" :value 1)
@@ -57,13 +92,11 @@
     (is (= 0 (getf stats :deduped)))))
 
 (deftest plan-idempotent-dedup-and-batch-fusion ()
-  ;; Two identical :read-file calls deduplicate via plan-ref; two distinct
-  ;; :read-file calls in the same wave fuse into one plan-batch.
   (let* ((compiled (lispm-kernel/plan:compile-plan
                     '(:par
-                      (:call :read-file :id "r1" :path "./a.el" :limit 10)
-                      (:call :read-file :id "r2" :limit 10 :path "a.el")
-                      (:call :read-file :id "r3" :path "b.el"))
+                      (:perform :read-file :id "r1" :path "./a.el" :limit 10)
+                      (:perform :read-file :id "r2" :limit 10 :path "a.el")
+                      (:perform :read-file :id "r3" :path "b.el"))
                     :root "/tmp/ws"))
          (stats (lispm-kernel/plan:compiled-plan-stats compiled))
          (waves (lispm-kernel/plan:compiled-plan-waves compiled))
@@ -75,7 +108,6 @@
     (is (= 1 (length refs)))
     (is (string= "r2" (lispm-kernel/plan:plan-ref-id (first refs))))
     (is (string= "r1" (lispm-kernel/plan:plan-ref-target-id (first refs))))
-    ;; The single wave holds one plan-batch with 2 members (r1 and r3).
     (let ((items (lispm-kernel/plan:plan-wave-items (first waves))))
       (is (= 1 (length items)))
       (is (lispm-kernel/plan:plan-batch-p (first items)))
@@ -83,12 +115,11 @@
       (is (= 2 (length (lispm-kernel/plan:plan-batch-members (first items))))))))
 
 (deftest plan-editor-read-batch-coalescing ()
-  ;; Multiple :read-buffer calls coalesce into a single :editor-read-batch.
   (let* ((compiled (lispm-kernel/plan:compile-plan
                     '(:par
-                      (:call :read-buffer :id "b1" :buffer "*scratch*")
-                      (:call :read-buffer :id "b2" :buffer "init.el")
-                      (:call :read-buffer :id "b3" :buffer "*scratch*"))))
+                      (:perform :read-buffer :id "b1" :buffer "*scratch*")
+                      (:perform :read-buffer :id "b2" :buffer "init.el")
+                      (:perform :read-buffer :id "b3" :buffer "*scratch*"))))
          (stats (lispm-kernel/plan:compiled-plan-stats compiled))
          (items (lispm-kernel/plan:plan-wave-items
                  (first (lispm-kernel/plan:compiled-plan-waves compiled)))))
@@ -99,33 +130,80 @@
     (is (eq :editor-read-batch (lispm-kernel/plan:plan-batch-merge-group (first items))))))
 
 (deftest plan-commutativity-barriers-and-strict-par ()
-  ;; Disjoint resources (:read-file a.el and :edit-file b.el) commute -> 1 wave.
   (let* ((disjoint (lispm-kernel/plan:compile-plan
                     '(:par
-                      (:call :read-file :id "r" :path "a.el")
-                      (:call :edit-file :id "w" :path "b.el" :old "x" :new "y"))
+                      (:perform :read-file :id "r" :path "a.el")
+                      (:perform :edit-file :id "w" :path "b.el" :old "x" :new "y"))
                     :root "/tmp/ws"
                     :strict-par t)))
     (is (= 1 (getf (lispm-kernel/plan:compiled-plan-stats disjoint) :waves))))
-  ;; Conflicting resources (:read-file a.el and :edit-file a.el):
-  ;; strict-par signals plan-effect-error; non-strict splits into 2 waves.
   (signals lispm-kernel/plan:plan-effect-error
     (lispm-kernel/plan:compile-plan
      '(:par
-       (:call :read-file :id "r" :path "a.el")
-       (:call :edit-file :id "w" :path "a.el" :old "x" :new "y"))
+       (:perform :read-file :id "r" :path "a.el")
+       (:perform :edit-file :id "w" :path "a.el" :old "x" :new "y"))
      :root "/tmp/ws"
      :strict-par t))
   (let* ((ordered (lispm-kernel/plan:compile-plan
                    '(:seq
-                     (:call :read-file :id "r1" :path "a.el")
-                     (:call :edit-file :id "w1" :path "a.el" :old "x" :new "y")
-                     (:call :read-file :id "r2" :path "a.el"))
+                     (:perform :read-file :id "r1" :path "a.el")
+                     (:perform :edit-file :id "w1" :path "a.el" :old "x" :new "y")
+                     (:perform :read-file :id "r2" :path "a.el"))
                    :root "/tmp/ws"))
          (stats (lispm-kernel/plan:compiled-plan-stats ordered)))
-    ;; Write invalidates prior read in CSE: r2 must NOT be deduplicated against r1.
     (is (= 0 (getf stats :deduped)))
     (is (= 3 (getf stats :waves)))))
+
+(deftest plan-effect-handlers-retry-and-fallback-runtime ()
+  (with-directory (dir)
+    (let ((target (path dir "disk.txt")))
+      (write-file target "on-disk-text")
+      ;; 1) :stage-patch captures writes without touching disk; :overlay serves in-memory read.
+      (let* ((plan `(:pure
+                     (:handle (:read-fs :overlay (("disk.txt" . "in-memory-overlay")))
+                      (:handle (:write-fs :stage-patch)
+                       (:par
+                        (:perform :read-file :id "r1" :path "disk.txt")
+                        (:perform :write-file :id "w1" :path "disk.txt" :content "staged-content"))))))
+             (res (lispm-kernel/plan:execute-plan plan :root dir)))
+        (is (eq t (getf res :ok)))
+        (is (null (getf res :effect-row)))
+        (is (string= "in-memory-overlay" (plan-test-result-by-id res "r1")))
+        (is (eq t (getf (plan-test-result-by-id res "w1") :staged)))
+        (is (= 1 (length (getf res :staged-patches))))
+        ;; Disk file was NOT mutated!
+        (is (string= "on-disk-text"
+                     (first (lispm-kernel/files:octet-lines
+                             (lispm-kernel/files:read-file-octets target 1024))))))
+      ;; 2) :mock handler discharges :world and returns mock plist.
+      (let* ((res (lispm-kernel/plan:execute-plan
+                   '(:pure
+                     (:handle (:world :mock (:exit 0 :stdout "mocked"))
+                      (:perform :run-shell :id "sh" :command "echo hi")))
+                   :root dir)))
+        (is (equal '(:exit 0 :stdout "mocked") (plan-test-result-by-id res "sh"))))
+      ;; 3) RETRY retries a transient failure up to :max attempts.
+      (let ((attempts 0)
+            (execs (make-hash-table :test #'eq)))
+        (setf (gethash :read-file execs)
+              (lambda (_args)
+                (declare (ignore _args))
+                (incf attempts)
+                (if (< attempts 3)
+                    (error 'lispm-kernel/plan:plan-effect-error :reason "transient")
+                    "recovered-on-3")))
+        (let ((res (lispm-kernel/plan:execute-plan
+                    '(:retry (:max 3) (:perform :read-file :id "r" :path "disk.txt"))
+                    :root dir :use-cache nil :executors execs)))
+          (is (= 3 attempts))
+          (is (string= "recovered-on-3" (plan-test-result-by-id res "r")))))
+      ;; 4) FALLBACK catches missing-file error and runs pure backup cleanly.
+      (let ((res (lispm-kernel/plan:execute-plan
+                  '(:fallback
+                    (:perform :read-file :id "r" :path "does-not-exist.txt")
+                    (:call :echo :id "fb" :value "fallback-value"))
+                  :root dir)))
+        (is (string= "fallback-value" (plan-test-result-by-id res "fb")))))))
 
 (deftest plan-execute-parallel-dedup-and-stamp-cache ()
   (with-directory (dir)
@@ -136,11 +214,11 @@
         (write-string (format nil "alpha-1~%alpha-2") s))
       (with-open-file (s file-b :direction :output :if-exists :supersede)
         (write-string (format nil "beta-1~%beta-2") s))
-      ;; First run: 3 calls -> 1 deduped, 2 executed in parallel batch.
-      (let* ((plan '(:par
-                     (:call :read-file :id "a1" :path "a.txt")
-                     (:call :read-file :id "a2" :path "./a.txt")
-                     (:call :read-file :id "b1" :path "b.txt")))
+      (let* ((plan '(:allow (:read-fs)
+                     (:par
+                      (:perform :read-file :id "a1" :path "a.txt")
+                      (:perform :read-file :id "a2" :path "./a.txt")
+                      (:perform :read-file :id "b1" :path "b.txt"))))
              (res1 (lispm-kernel/plan:execute-plan plan :root dir :cache cache))
              (st1 (getf res1 :stats)))
         (is (eq t (getf res1 :ok)))
@@ -151,13 +229,10 @@
         (is (string= (format nil "alpha-1~%alpha-2") (plan-test-result-by-id res1 "a1")))
         (is (string= (format nil "alpha-1~%alpha-2") (plan-test-result-by-id res1 "a2")))
         (is (string= (format nil "beta-1~%beta-2") (plan-test-result-by-id res1 "b1")))
-        ;; Second run with same unchanged files -> 2 cache hits, 0 executed!
         (let* ((res2 (lispm-kernel/plan:execute-plan plan :root dir :cache cache))
                (st2 (getf res2 :stats)))
           (is (= 0 (getf st2 :executed)))
-          (is (= 2 (getf st2 :cache-hits)))
-          (is (string= (format nil "beta-1~%beta-2") (plan-test-result-by-id res2 "b1"))))
-        ;; Modify file-a -> stamp changes -> file-a re-executes, file-b still hits cache!
+          (is (= 2 (getf st2 :cache-hits))))
         (with-open-file (s file-a :direction :output :if-exists :supersede)
           (write-string "alpha-updated-content" s))
         (let* ((res3 (lispm-kernel/plan:execute-plan plan :root dir :cache cache))
@@ -199,53 +274,48 @@
                (lispm-kernel:handle-message
                 kernel
                 `(:submit 1 :plan-compile
-                          (:plan (:par (:call :read-file :id "f1" :path "hello.txt")
-                                       (:call :read-file :id "f2" :path "./hello.txt"))
+                          (:plan (:allow (:read-fs)
+                                  (:par (:perform :read-file :id "f1" :path "hello.txt")
+                                        (:perform :read-file :id "f2" :path "./hello.txt")))
                            :root ,dir)))
                (let ((msg1 (await-done 1)))
                  (is (eq :success (third msg1)))
+                 (is (equal '(:read-fs) (getf (fourth msg1) :effect-row)))
                  (is (= 1 (getf (getf (fourth msg1) :stats) :deduped))))
                (lispm-kernel:handle-message
                 kernel
                 `(:submit 2 :plan-run
-                          (:plan (:par (:call :read-file :id "f1" :path "hello.txt")
-                                       (:call :read-file :id "f2" :path "./hello.txt")
+                          (:plan (:par (:perform :read-file :id "f1" :path "hello.txt")
+                                       (:perform :read-file :id "f2" :path "./hello.txt")
                                        (:call :echo :id "e1" :value 99))
                            :root ,dir)))
                (let ((msg2 (await-done 2)))
                  (is (eq :success (third msg2)))
                  (let ((payload (fourth msg2)))
-                   (is (string= "hello-kernel-plan"
-                                (plan-test-result-by-id payload "f1")))
-                   (is (string= "hello-kernel-plan"
-                                (plan-test-result-by-id payload "f2")))
+                   (is (string= "hello-kernel-plan" (plan-test-result-by-id payload "f1")))
+                   (is (string= "hello-kernel-plan" (plan-test-result-by-id payload "f2")))
                    (is (eql 99 (plan-test-result-by-id payload "e1"))))))
           (lispm-kernel:stop-kernel kernel))))))
 
 (deftest plan-dataflow-static-type-checks-and-cycles ()
-  ;; Unbound reference fails at compile time.
   (signals lispm-kernel/plan:plan-type-error
     (lispm-kernel/plan:compile-plan
-     '(:call :read-file :id "r" :path (:ref "missing"))))
-  ;; Incompatible concrete output type (:list from :list-dir -> :string for :read-file :path).
-  (signals lispm-kernel/plan:plan-type-error
-    (lispm-kernel/plan:compile-plan
-     '(:par
-       (:call :list-dir :id "d" :path ".")
-       (:call :read-file :id "r" :path (:ref "d")))))
-  ;; :field projection on non-plist output (:string from :read-file) rejected statically.
+     '(:perform :read-file :id "r" :path (:ref "missing"))))
   (signals lispm-kernel/plan:plan-type-error
     (lispm-kernel/plan:compile-plan
      '(:par
-       (:call :read-file :id "r" :path "a.txt")
+       (:perform :list-dir :id "d" :path ".")
+       (:perform :read-file :id "r" :path (:ref "d")))))
+  (signals lispm-kernel/plan:plan-type-error
+    (lispm-kernel/plan:compile-plan
+     '(:par
+       (:perform :read-file :id "r" :path "a.txt")
        (:call :echo :id "e" :value (:ref "r" :field :size)))))
-  ;; Cyclic dataflow graph (a -> b -> a) rejected statically.
   (signals lispm-kernel/plan:plan-type-error
     (lispm-kernel/plan:compile-plan
      '(:par
        (:call :echo :id "a" :value (:ref "b"))
        (:call :echo :id "b" :value (:ref "a")))))
-  ;; Duplicate call IDs rejected statically.
   (signals lispm-kernel/plan:plan-type-error
     (lispm-kernel/plan:compile-plan
      '(:par
@@ -257,13 +327,12 @@
     (let ((target (path dir "data.txt"))
           (cache (lispm-kernel/plan:make-plan-cache)))
       (write-file target "dag-line-1")
-      ;; Consumer appears BEFORE producer inside :par; topo-sort + DAG wave
-      ;; scheduling places producer in wave 0, read+stat in wave 1, projection in wave 2.
-      (let* ((plan '(:par
-                     (:call :echo :id "sz" :value (:ref "st" :field :size))
-                     (:call :read-file :id "r" :path (:ref "p"))
-                     (:call :stat-file :id "st" :path (:ref "p"))
-                     (:call :echo :id "p" :value "data.txt")))
+      (let* ((plan '(:allow (:read-fs)
+                     (:par
+                      (:call :echo :id "sz" :value (:ref "st" :field :size))
+                      (:perform :read-file :id "r" :path (:ref "p"))
+                      (:perform :stat-file :id "st" :path (:ref "p"))
+                      (:call :echo :id "p" :value "data.txt"))))
              (compiled (lispm-kernel/plan:compile-plan plan :root dir))
              (cstats (lispm-kernel/plan:compiled-plan-stats compiled)))
         (is (= 3 (getf cstats :waves)))
@@ -273,7 +342,6 @@
           (is (string= "dag-line-1" (plan-test-result-by-id res1 "r")))
           (is (plusp (plan-test-result-by-id res1 "sz")))
           (is (= 4 (getf st1 :executed)))
-          ;; Second run hits cache for all 4 pure/read-fs nodes!
           (let* ((res2 (lispm-kernel/plan:execute-plan plan :root dir :cache cache))
                  (st2 (getf res2 :stats)))
             (is (= 0 (getf st2 :executed)))

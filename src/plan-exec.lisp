@@ -1,4 +1,4 @@
-;;;; plan-exec.lisp --- Stamp/epoch cache, parallel wave executor, and wire jobs
+;;;; plan-exec.lisp --- Stamp/epoch cache, effect handlers, parallel wave executor, and wire jobs
 
 ;; Copyright (C) 2026  Ryan.K
 ;; SPDX-License-Identifier: AGPL-3.0-or-later
@@ -18,8 +18,9 @@
 
 ;;; Stateful side-effect boundary for `lispm-kernel/plan':
 ;;;   - Thread-safe file-stamp / filesystem-epoch cache (`plan-cache')
+;;;   - Algebraic effect handlers (`:stage-patch', `:overlay', `:mock')
 ;;;   - Built-in kernel I/O executors (`:echo', `:read-file', `:stat-file', `:list-dir')
-;;;   - Native-thread wave execution via `lispm-kernel:parallel-map'
+;;;   - Recovery combinators (`retry', `fallback') and `parallel-map' wave execution
 ;;;   - Kernel wire jobs (`:plan-compile', `:plan-run')
 
 (in-package #:lispm-kernel/plan)
@@ -50,12 +51,22 @@
   (sb-thread:with-mutex ((plan-cache-lock cache))
     (incf (plan-cache-epoch cache))))
 
+(defun cache-key-matches-path-p (key path)
+  "Return true when cache KEY references filesystem PATH."
+  (and (consp key)
+       (or (equal (second key) path)
+           (and (valid-plist-p (cdr key))
+                (equal (getf (cdr key) :path) path))
+           (and (consp (second key))
+                (valid-plist-p (second key))
+                (equal (getf (second key) :path) path)))))
+
 (defun plan-cache-invalidate-path (cache path)
   "Remove cached entries referencing PATH from CACHE and bump epoch."
   (sb-thread:with-mutex ((plan-cache-lock cache))
     (maphash (lambda (k v)
                (declare (ignore v))
-               (when (and (consp k) (equal (getf (cdr k) :path) path))
+               (when (cache-key-matches-path-p k path)
                  (remhash k (plan-cache-entries cache))))
              (plan-cache-entries cache))
     (incf (plan-cache-epoch cache)))
@@ -137,6 +148,53 @@ Returns (values VALUE HIT-P)."
 
 (pushnew 'clear-plan-caches *cache-clearers*)
 
+;;;; Execution context & algebraic effect handlers
+
+(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx ()) (:copier nil))
+  "Thread-safe execution context collecting staged patches for `:stage-patch' handlers."
+  (lock (sb-thread:make-mutex :name "plan-exec-ctx") :read-only t)
+  (staged-patches '() :type list))
+
+(defun record-staged-patch (ctx patch)
+  "Append PATCH to CTX's staged patches safely."
+  (when ctx
+    (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+      (push patch (plan-exec-ctx-staged-patches ctx)))))
+
+(defun overlay-lookup (config path root)
+  "Look up PATH in an `:overlay' handler CONFIG alist of `(KEY . TEXT)' or `(KEY TEXT)'."
+  (let ((norm-target (and (stringp path) (normalize-plan-path root path))))
+    (dolist (entry config (values nil nil))
+      (when (consp entry)
+        (let* ((k (car entry))
+               (v (if (consp (cdr entry)) (cadr entry) (cdr entry)))
+               (norm-k (and (stringp k) (normalize-plan-path root k))))
+          (when (and norm-target (or (equal k path) (equal norm-k norm-target)))
+            (return (values v t))))))))
+
+(defun try-apply-effect-handler (call spec ctx root)
+  "Attempt to handle CALL via its lexical handler stack.
+Returns (values VALUE HANDLED-P)."
+  (let ((eff (op-spec-effect spec)))
+    (dolist (frame (plan-call-handlers call) (values nil nil))
+      (destructuring-bind (h-eff strategy config) frame
+        (when (eq h-eff eff)
+          (ecase strategy
+            (:mock
+             (return (values config t)))
+            (:stage-patch
+             (let ((patch (list :id (plan-call-id call)
+                                :op (plan-call-op call)
+                                :path (plan-call-resource call)
+                                :args (plan-call-args call))))
+               (record-staged-patch ctx patch)
+               (return (values (list :staged t :path (plan-call-resource call)) t))))
+            (:overlay
+             (multiple-value-bind (val found-p)
+                 (overlay-lookup config (getf (plan-call-args call) :path) root)
+               (when found-p
+                 (return (values val t)))))))))))
+
 ;;;; Built-in kernel executors & parallel wave execution
 
 (defun exec-read-file-op (args)
@@ -216,21 +274,32 @@ Returns (values VALUE HIT-P)."
                (canon-args (canonicalize-call-args resolved-raw root))
                (res-fn (and spec (op-spec-resource-fn spec)))
                (resource (if res-fn (funcall res-fn canon-args root) :all))
+               (handlers (plan-call-handlers call))
                (resolved (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
-                                         :canonical-key (cons (plan-call-op call) canon-args)
-                                         :resource resource)))
+                                         :canonical-key (list* (plan-call-op call) canon-args
+                                                               (when handlers (list :handlers handlers)))
+                                         :resource resource
+                                         :effectful (plan-call-effectful call)
+                                         :handlers handlers)))
           (check-call-schema resolved spec)
           resolved))))
 
-(defun execute-single-call (call registry cache executors use-cache &optional by-id (root "."))
-  "Execute CALL with optional CACHE lookup; return (values ID VALUE CACHED-P)."
+(defun execute-single-call (call registry cache executors use-cache &optional by-id (root ".") ctx)
+  "Execute CALL through handlers, cache, or executor; return (values ID VALUE CACHED-P)."
   (let* ((effective (if by-id (resolve-plan-call call by-id root registry) call))
          (spec (find-op-spec (plan-call-op effective) registry))
          (custom (and executors (gethash (plan-call-op effective) executors))))
+    ;; 1) Check lexical algebraic effect handlers first.
+    (multiple-value-bind (hval handled-p)
+        (try-apply-effect-handler effective spec ctx root)
+      (when handled-p
+        (return-from execute-single-call (values (plan-call-id effective) hval nil))))
+    ;; 2) Check stamp/epoch cache for unhandled cacheable ops.
     (when (and use-cache cache)
       (multiple-value-bind (cached hit-p) (plan-cache-lookup cache effective spec)
         (when hit-p
           (return-from execute-single-call (values (plan-call-id effective) cached t)))))
+    ;; 3) Execute real op.
     (let ((value (if custom
                      (funcall custom (plan-call-args effective))
                      (run-builtin-op (plan-call-op effective) (plan-call-args effective)))))
@@ -242,12 +311,12 @@ Returns (values VALUE HIT-P)."
             (plan-cache-store cache effective spec value)))
       (values (plan-call-id effective) value nil))))
 
-(defun execute-wave-item (item registry cache executors use-cache threads by-id root)
-  "Execute one wave ITEM (`plan-call' or `plan-batch'); return list of (ID VALUE CACHED-P)."
+(defun execute-wave-item (item registry cache executors use-cache threads by-id root ctx)
+  "Execute one wave ITEM; return list of (ID VALUE CACHED-P) triples."
   (etypecase item
     (plan-call
      (multiple-value-bind (id val cached-p)
-         (execute-single-call item registry cache executors use-cache by-id root)
+         (execute-single-call item registry cache executors use-cache by-id root ctx)
        (list (list id val cached-p))))
     (plan-batch
      (let* ((op (plan-batch-op item))
@@ -262,24 +331,52 @@ Returns (values VALUE HIT-P)."
                          (plan-cache-store cache call (find-op-spec op registry) val))
                        (list (plan-call-id call) val nil))
                      members vals))
-           ;; Default batch execution fans out across kernel subworkers via parallel-map.
            (parallel-map
             (lambda (call)
               (multiple-value-bind (id val cached-p)
-                  (execute-single-call call registry cache executors use-cache nil root)
+                  (execute-single-call call registry cache executors use-cache nil root ctx)
                 (list id val cached-p)))
             members
-            :threads threads))))))
+            :threads threads))))
+    (plan-retry
+     (let ((max-n (plan-retry-max-attempts item))
+           (body (plan-retry-body item)))
+       (loop for attempt from 1 to max-n
+             do (handler-case
+                    (return (execute-wave-item body registry cache executors
+                                               use-cache threads by-id root ctx))
+                  (error (e)
+                    (when (= attempt max-n)
+                      (error e)))))))
+    (plan-fallback
+     (handler-case
+         (execute-wave-item (plan-fallback-primary item) registry cache executors
+                            use-cache threads by-id root ctx)
+       (error ()
+         (execute-wave-item (plan-fallback-backup item) registry cache executors
+                            use-cache threads by-id root ctx))))
+    (plan-par
+     (apply #'append
+            (parallel-map
+             (lambda (c)
+               (execute-wave-item c registry cache executors use-cache threads by-id root ctx))
+             (plan-par-children item)
+             :threads threads)))
+    (plan-seq
+     (loop for child in (plan-seq-children item)
+           append (execute-wave-item child registry cache executors
+                                     use-cache threads by-id root ctx)))))
 
 (defun execute-plan (plan-or-sexp &key (root ".") (registry *default-op-registry*)
                                        (cache *kernel-plan-cache*) (use-cache t)
                                        executors (strict-par nil) (threads 4))
   "Compile (if needed) and execute PLAN-OR-SEXP across `lispm-kernel' parallel waves.
-Returns a plist (:ok t :results ((ID . VALUE) ...) :stats PLIST)."
+Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :stats ...)."
   (let* ((compiled (if (compiled-plan-p plan-or-sexp)
                        plan-or-sexp
                        (compile-plan plan-or-sexp :root root :registry registry
                                      :strict-par strict-par)))
+         (ctx (make-plan-exec-ctx))
          (by-id (make-hash-table :test #'equal))
          (ordered-ids '())
          (executed 0)
@@ -292,11 +389,11 @@ Returns a plist (:ok t :results ((ID . VALUE) ...) :stats PLIST)."
                (if (> (length items) 1)
                    (parallel-map
                     (lambda (item)
-                      (execute-wave-item item registry cache executors use-cache threads by-id plan-root))
+                      (execute-wave-item item registry cache executors use-cache threads by-id plan-root ctx))
                     items
                     :threads threads)
                    (mapcar (lambda (item)
-                             (execute-wave-item item registry cache executors use-cache threads by-id plan-root))
+                             (execute-wave-item item registry cache executors use-cache threads by-id plan-root ctx))
                            items))))
         (dolist (group item-results)
           (dolist (triple group)
@@ -306,7 +403,6 @@ Returns a plist (:ok t :results ((ID . VALUE) ...) :stats PLIST)."
               (if cached-p
                   (incf cache-hits)
                   (incf executed)))))))
-    ;; Resolve deduplicated plan-ref results from their canonical target without re-running.
     (dolist (ref (compiled-plan-refs compiled))
       (let ((id (plan-ref-id ref))
             (target (plan-ref-target-id ref)))
@@ -316,6 +412,8 @@ Returns a plist (:ok t :results ((ID . VALUE) ...) :stats PLIST)."
                          collect (list :id id :value (gethash id by-id))))
           (cstats (compiled-plan-stats compiled)))
       (list :ok t
+            :effect-row (compiled-plan-effect-row compiled)
+            :staged-patches (nreverse (copy-list (plan-exec-ctx-staged-patches ctx)))
             :results results
             :stats (list :original-calls (getf cstats :original-calls 0)
                          :executed executed
@@ -327,7 +425,7 @@ Returns a plist (:ok t :results ((ID . VALUE) ...) :stats PLIST)."
 ;;;; Kernel wire jobs (:plan-compile and :plan-run)
 
 (define-job (plan-compile :class :cpu) (input)
-  "Type-check, canonicalize, deduplicate, fuse, and wave-schedule `:plan'."
+  "Type-check, effect-check, canonicalize, deduplicate, fuse, and wave-schedule `:plan'."
   (destructuring-bind (&key plan (root ".") strict-par) input
     (handler-case
         (compiled-plan-to-sexp
@@ -337,7 +435,7 @@ Returns a plist (:ok t :results ((ID . VALUE) ...) :stats PLIST)."
         (job-error "~A" condition)))))
 
 (define-job (plan-run :class :io) (input)
-  "Compile and execute `:plan' in parallel on kernel worker pools with stamp cache."
+  "Compile and execute `:plan' in parallel on kernel worker pools with effect handlers."
   (destructuring-bind (&key plan (root ".") (use-cache t) strict-par (threads 4)) input
     (check-type threads (integer 1 32))
     (handler-case

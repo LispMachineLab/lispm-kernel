@@ -221,6 +221,10 @@
            #:op-batchable-p
            #:calls-commute-p
            #:calls-conflict-p
+           #:effect-row-empty-p
+           #:effect-row-subset-p
+           #:effect-row-union
+           #:effect-row-remove
            ;; Typed Plan AST
            #:plan-node
            #:plan-node-p
@@ -232,6 +236,8 @@
            #:plan-call-args
            #:plan-call-canonical-key
            #:plan-call-resource
+           #:plan-call-effectful
+           #:plan-call-handlers
            #:plan-par
            #:make-plan-par
            #:plan-par-p
@@ -240,6 +246,32 @@
            #:make-plan-seq
            #:plan-seq-p
            #:plan-seq-children
+           #:plan-pure
+           #:make-plan-pure
+           #:plan-pure-p
+           #:plan-pure-body
+           #:plan-allow
+           #:make-plan-allow
+           #:plan-allow-p
+           #:plan-allow-effects
+           #:plan-allow-body
+           #:plan-handle
+           #:make-plan-handle
+           #:plan-handle-p
+           #:plan-handle-effect
+           #:plan-handle-strategy
+           #:plan-handle-config
+           #:plan-handle-body
+           #:plan-retry
+           #:make-plan-retry
+           #:plan-retry-p
+           #:plan-retry-max-attempts
+           #:plan-retry-body
+           #:plan-fallback
+           #:make-plan-fallback
+           #:plan-fallback-p
+           #:plan-fallback-primary
+           #:plan-fallback-backup
            #:plan-batch
            #:make-plan-batch
            #:plan-batch-p
@@ -268,8 +300,10 @@
            #:compiled-plan-refs
            #:compiled-plan-stats
            #:compiled-plan-root
+           #:compiled-plan-effect-row
            ;; Pure compiler passes
            #:parse-plan
+           #:infer-effect-row
            #:type-check-plan
            #:canonicalize-plan
            #:compile-plan

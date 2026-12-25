@@ -39,6 +39,7 @@
                (:file "search")
                (:file "sessions")
                (:file "plan")
+               (:file "plan-compile")
                (:file "plan-exec")
                (:file "agent-tools")
                (:file "agent")

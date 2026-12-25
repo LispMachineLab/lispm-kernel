@@ -43,9 +43,9 @@
 ;;;; Pure surface AST builders
 
 (defun lispm-plan-call (op &rest args)
-  "Construct a typed plan call node for operator OP with keyword ARGS.
-OP must be a keyword symbol such as `:read-file' or `:echo'.  ARGS must
-be a proper keyword-value plist."
+  "Construct a pure plan call node for pure operator OP with keyword ARGS.
+OP must be a keyword symbol such as `:echo'.  Effectful operators must
+use `lispm-plan-perform'.  ARGS must be a proper keyword-value plist."
   (unless (keywordp op)
     (signal 'lispm-kernel-plan-error
             (list (format "Plan operator must be a keyword, got %S" op))))
@@ -53,6 +53,50 @@ be a proper keyword-value plist."
     (signal 'lispm-kernel-plan-error
             (list (format "Plan call arguments must be key-value pairs: %S" args))))
   (cons 'call (cons op (copy-sequence args))))
+
+(defun lispm-plan-perform (op &rest args)
+  "Construct an explicit effectful plan node for operator OP with ARGS.
+OP must be a keyword symbol such as `:read-file' or `:write-file'.
+ARGS must be a proper keyword-value plist."
+  (unless (keywordp op)
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan effect operator must be a keyword, got %S" op))))
+  (unless (cl-evenp (length args))
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan perform arguments must be key-value pairs: %S" args))))
+  (cons 'perform (cons op (copy-sequence args))))
+
+(defun lispm-plan-pure (body)
+  "Wrap BODY in a static purity assertion requiring an empty effect row."
+  (list 'pure body))
+
+(defun lispm-plan-allow (effects body)
+  "Wrap BODY in a static capability boundary permitting only EFFECTS."
+  (unless (and (listp effects) (cl-every #'keywordp effects))
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan allow effects must be a list of keywords: %S" effects))))
+  (list 'allow (copy-sequence effects) body))
+
+(defun lispm-plan-handle (effect strategy body &optional config)
+  "Wrap BODY in an algebraic effect handler for EFFECT using STRATEGY.
+STRATEGY is one of `:stage-patch', `:overlay', or `:mock'.  Optional
+CONFIG supplies strategy data such as an overlay alist or mock value."
+  (unless (and (keywordp effect) (keywordp strategy))
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan handle requires keyword effect and strategy: %S %S"
+                          effect strategy))))
+  (list 'handle
+        (if config (list effect strategy config) (list effect strategy))
+        body))
+
+(defun lispm-plan-retry (max-attempts body)
+  "Wrap idempotent BODY in a retry combinator up to MAX-ATTEMPTS."
+  (cl-check-type max-attempts (integer 1 16))
+  (list 'retry (list :max max-attempts) body))
+
+(defun lispm-plan-fallback (primary backup)
+  "Wrap rollback-safe PRIMARY with a BACKUP plan on failure."
+  (list 'fallback primary backup))
 
 (defun lispm-plan-par (&rest children)
   "Construct an Applicative parallel plan node from CHILDREN."

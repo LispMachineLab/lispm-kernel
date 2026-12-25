@@ -63,10 +63,12 @@
               (file-b (expand-file-name "b.txt" dir)))
           (with-temp-file file-a (insert "hello-from-a"))
           (with-temp-file file-b (insert "hello-from-b"))
-          (let* ((plan (lispm-plan-par
-                        (lispm-plan-call :read-file :id "a1" :path "a.txt")
-                        (lispm-plan-call :read-file :id "a2" :path "./a.txt")
-                        (lispm-plan-call :read-file :id "b1" :path "b.txt")))
+          (let* ((plan (lispm-plan-allow
+                '(:read-fs)
+                (lispm-plan-par
+                 (lispm-plan-perform :read-file :id "a1" :path "a.txt")
+                 (lispm-plan-perform :read-file :id "a2" :path "./a.txt")
+                 (lispm-plan-perform :read-file :id "b1" :path "b.txt"))))
                  (done nil)
                  (status nil)
                  (payload nil))
@@ -101,10 +103,15 @@
             (should (eq status 'success))
             (should (= 0 (plist-get (plist-get payload :stats) :executed)))
             (should (= 2 (plist-get (plist-get payload :stats) :cache-hits)))
-            ;; Dataflow DAG with lispm-plan-ref across waves.
-            (let ((dag (lispm-plan-par
-                        (lispm-plan-call :read-file :id "r" :path (lispm-plan-ref "p"))
-                        (lispm-plan-call :echo :id "p" :value "a.txt"))))
+            ;; Dataflow DAG with lispm-plan-ref and staged write handler across waves.
+            (let ((dag (lispm-plan-allow
+                        '(:read-fs)
+                        (lispm-plan-handle
+                         :write-fs :stage-patch
+                         (lispm-plan-par
+                          (lispm-plan-perform :read-file :id "r" :path (lispm-plan-ref "p"))
+                          (lispm-plan-perform :write-file :id "w" :path "a.txt" :content "staged")
+                          (lispm-plan-call :echo :id "p" :value "a.txt"))))))
               (setq done nil status nil payload nil)
               (lispm-kernel-plan-run
                rt dag :root dir
@@ -113,7 +120,8 @@
                               (setq status kind payload val done t))))
               (should (lispm-kernel-plan-test--wait rt (lambda () done)))
               (should (eq status 'success))
-              (should (equal "hello-from-a" (lispm-plan-result-get payload "r"))))))
+              (should (equal "hello-from-a" (lispm-plan-result-get payload "r")))
+              (should (= 1 (length (plist-get payload :staged-patches)))))))
       (lispm-kernel-stop rt)
       (delete-directory dir t))))
 
