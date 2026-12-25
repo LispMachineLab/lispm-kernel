@@ -39,9 +39,10 @@ always. It fetches the native code LispM's packages download through
 [lispm-prebuilt](https://github.com/LispMachineLab/lispm-ui) (bundled in `lispm-ui`) too.
 
 `lisp/` also provides the shared runtime primitives (`lispm-exec`,
-`lispm-local-http`, and `lispm-websocket`), while `runtime/auth/` and
-`runtime/security/` provide encrypted credential storage and tool-call
-security rules for LispM.
+`lispm-local-http`, and `lispm-websocket`). Encrypted credential storage
+and tool-call security live in their own repositories:
+[lispm-auth](https://github.com/LispMachineLab/lispm-auth) and
+[lispm-security](https://github.com/LispMachineLab/lispm-security).
 
 Its third job runs programs. Emacs that runs one forks itself, a large
 process, and one it waits for, as `call-process` and `process-lines` do,
