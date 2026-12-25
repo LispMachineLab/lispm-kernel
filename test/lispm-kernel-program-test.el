@@ -111,9 +111,51 @@ SHA-256 of what is published."
   (should (equal (lispm-kernel-program--target "arm64-apple-darwin23.1.0") "aarch64-apple-darwin"))
   (should (equal (lispm-kernel-program--target "x86_64-apple-darwin21.6.0") "x86_64-apple-darwin"))
   (should (equal (lispm-kernel-program--target "x86_64-pc-linux-gnu") "x86_64-unknown-linux-gnu"))
+  (should (equal (lispm-kernel-program--target "amd64-portbld-freebsd15.2") "x86_64-unknown-freebsd"))
+  (should (equal (lispm-kernel-program--target "x86_64-unknown-freebsd15.2") "x86_64-unknown-freebsd"))
+  (should (equal (lispm-kernel-program--target "aarch64-portbld-freebsd15.2") "aarch64-unknown-freebsd"))
+  (should (equal (lispm-kernel-program--target "arm64-unknown-freebsd15.2") "aarch64-unknown-freebsd"))
+  (should (equal (lispm-kernel-program-uname-target "FreeBSD" "amd64") "x86_64-unknown-freebsd"))
+  (should (equal (lispm-kernel-program-uname-target "FreeBSD" "arm64") "aarch64-unknown-freebsd"))
   (should-not (lispm-kernel-program--target "aarch64-unknown-linux-gnu"))
   (should-not (lispm-kernel-program--target "x86_64-w64-mingw32"))
-  (should (equal (lispm-kernel-program--asset "x86_64-apple-darwin") "lispm-kernel-x86_64-apple-darwin.gz")))
+  (should (equal (lispm-kernel-program--asset "x86_64-apple-darwin") "lispm-kernel-x86_64-apple-darwin.gz"))
+  (should (equal (lispm-kernel-program--asset "x86_64-unknown-freebsd") "lispm-kernel-x86_64-unknown-freebsd.gz")))
+
+(ert-deftest lispm-kernel-program-freebsd-fallback ()
+  "On FreeBSD without a pinned prebuilt binary, fall back to building with SBCL
+when installed, or explain `pkg install sbcl' when SBCL is missing."
+  (lispm-kernel-program-test--with-sources
+    (let ((system-configuration "amd64-portbld-freebsd15.2"))
+      ;; Without SBCL and without a pin: explain pkg install sbcl.
+      (cl-letf (((symbol-function 'executable-find) #'ignore))
+        (should-not (lispm-kernel-program--plan))
+        (should (string-match-p "pkg install sbcl" (lispm-kernel-program--why-not))))
+      ;; With SBCL and without a pin: fall back to local build.
+      (let* ((bin (lispm-kernel-program-test--fake-sbcl
+                   (expand-file-name "bin" root)
+                   (format "mkdir -p \"$(dirname \"$LISPM_KERNEL_OUTPUT\")\"\nprintf '%%s' %s > \"$LISPM_KERNEL_OUTPUT\"\nchmod +x \"$LISPM_KERNEL_OUTPUT\"\n"
+                           (shell-quote-argument lispm-kernel-program-test--hello))))
+             (exec-path (cons bin exec-path)))
+        ;; Explicit download reports missing pin rather than a build error.
+        (should (string-match-p "none is pinned"
+                                (cadr (should-error (lispm-kernel-program-download) :type 'user-error))))
+        (should (eq (lispm-kernel-program--plan) 'build))
+        (should (eq (lispm-kernel-program-obtain) 'pending))
+        (lispm-kernel-program-test--wait)
+        (should (equal (lispm-kernel-program-file) (expand-file-name "build/lispm-kernel" root)))
+        (should-not (lispm-kernel-program--plan))
+        ;; Stale built binary is not reused on FreeBSD fallback when SBCL is absent.
+        (lispm-kernel-program-test--file (expand-file-name "src/main.lisp" root) "(changed)")
+        (set-file-times (expand-file-name "build/lispm-kernel" root) (time-subtract nil 30))
+        (cl-letf (((symbol-function 'executable-find) #'ignore))
+          (should-not (lispm-kernel-program-file))
+          (should-not (lispm-kernel-program-obtain))
+          (should (string-match-p "pkg install sbcl" lispm-kernel-program-problem))))
+      ;; When a FreeBSD prebuilt is pinned, download takes precedence.
+      (lispm-kernel-program-test--pin `(("x86_64-unknown-freebsd" . ,(make-string 64 ?a))))
+      (cl-letf (((symbol-function 'executable-find) (lambda (&rest _) t)))
+        (should (eq (lispm-kernel-program--plan) 'download))))))
 
 (ert-deftest lispm-kernel-program-source-version ()
   (lispm-kernel-program-test--with-sources
