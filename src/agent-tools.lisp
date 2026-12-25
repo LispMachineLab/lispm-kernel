@@ -110,25 +110,31 @@
           (if (string= s "/") "/" (string-right-trim "/" s))))
     ((or file-error sb-posix:syscall-error sb-int:character-encoding-error) () nil)))
 
-(defun agent-canonicalize-with-ancestor (path)
-  "Resolve existing prefix of PATH through symlinks while keeping non-existent suffix."
-  (let ((norm (agent-lexical-normalize-path path)))
-    (or (agent-native-truename norm)
-        (let ((cur norm)
-              (suffix '()))
-          (loop while (and (plusp (length cur)) (not (string= cur "/")) (not (string= cur ".")))
-                for slash = (position #\/ cur :from-end t)
-                for parent = (if slash (if (zerop slash) "/" (subseq cur 0 slash)) ".")
-                for base = (if slash (subseq cur (1+ slash)) cur)
-                do (push base suffix)
-                   (let ((real-parent (agent-native-truename parent)))
-                     (when real-parent
-                       (return-from agent-canonicalize-with-ancestor
-                         (agent-resolve-path real-parent (format nil "~{~A~^/~}" suffix)))))
-                   (if (or (null slash) (zerop slash))
-                       (return)
-                       (setf cur parent)))
-          norm))))
+(defun agent-canonicalize-with-ancestor (path &optional (max-hops 16))
+  "Resolve existing prefix of PATH through symlinks while keeping non-existent suffix.
+Returns nil when PATH exceeds 4096 characters or requires more than MAX-HOPS ancestor probes."
+  (when (and (stringp path) (<= (length path) 4096))
+    (let ((norm (agent-lexical-normalize-path path)))
+      (or (agent-native-truename norm)
+          (let ((cur norm)
+                (suffix '())
+                (hops 0))
+            (loop while (and (plusp (length cur)) (not (string= cur "/")) (not (string= cur ".")))
+                  for slash = (position #\/ cur :from-end t)
+                  for parent = (if slash (if (zerop slash) "/" (subseq cur 0 slash)) ".")
+                  for base = (if slash (subseq cur (1+ slash)) cur)
+                  do (incf hops)
+                     (when (> hops max-hops)
+                       (return-from agent-canonicalize-with-ancestor nil))
+                     (push base suffix)
+                     (let ((real-parent (agent-native-truename parent)))
+                       (when real-parent
+                         (return-from agent-canonicalize-with-ancestor
+                           (agent-resolve-path real-parent (format nil "~{~A~^/~}" suffix)))))
+                     (if (or (null slash) (zerop slash))
+                         (return)
+                         (setf cur parent)))
+            norm)))))
 
 (defun agent-path-within-root-p (root target)
   "Return true when resolved TARGET lies within resolved ROOT directory."
@@ -683,6 +689,7 @@ editor and unknown tools route to `:editor' with `:ask'."
   (calls-by-id (make-hash-table :test 'equal) :read-only t)
   (effects-by-id (make-hash-table :test 'eql) :read-only t)
   (editor-mutated-p nil :type boolean)
+  (mutation-timed-out-p nil :type boolean)
   (dispatching nil :type boolean))
 
 (defstruct (agent-actor (:constructor %make-agent-actor (session owner-id))
@@ -991,6 +998,7 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
                                              (agent-canonicalize-with-ancestor f)
                                              f))
                                      (st (and resolve-symlinks
+                                              (stringp rf)
                                               (lispm-kernel/files:file-stamp rf :follow t))))
                                 (if (and st (eq (lispm-kernel/files:stamp-kind st) :regular))
                                     rf

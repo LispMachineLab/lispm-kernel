@@ -771,7 +771,13 @@ Returns (values VALUE HANDLED-P)."
         (saw-world initial-world))
     (dolist (wave (compiled-plan-waves compiled))
       (checkpoint)
-      (let* ((items (plan-wave-items wave))
+      (let* ((items (loop for it in (plan-wave-items wave)
+                          if (and (plan-batch-p it)
+                                  (not (and executors
+                                            (gethash (cons :batch (plan-batch-op it)) executors))))
+                            append (plan-batch-members it)
+                          else
+                            collect it))
              (multi (> (length items) 1))
              ;; Avoid nested parallel-map oversubscription when outer wave is already parallel.
              (inner-threads (if multi 1 threads))
@@ -984,7 +990,7 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
   "Operators with built-in kernel executors available to wire `:plan-compile'/`:plan-run' jobs.")
 
 (defun verify-wire-plan-executable (compiled)
-  "Reject unhandled operators in COMPILED that lack a built-in wire executor."
+  "Reject unhandled operators or incompatible effect handlers in COMPILED."
   (let ((reg (or (compiled-plan-registry compiled) *builtin-op-registry*)))
     (dolist (wave (compiled-plan-waves compiled))
       (dolist (item (plan-wave-items wave))
@@ -992,11 +998,31 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
           (let* ((op (plan-call-op leaf))
                  (spec (find-op-spec op reg))
                  (eff (and spec (op-spec-effect spec)))
-                 (handled (and eff (find eff (plan-call-handlers leaf) :key #'first :test #'eq))))
-            (unless (or handled (member op *wire-builtin-ops* :test #'eq))
-              (error 'plan-effect-error
-                     :reason (format nil "Operator ~S is not executable by wire plan jobs without a handler"
-                                     op)))))))))
+                 (frame (and eff (find eff (plan-call-handlers leaf) :key #'first :test #'eq))))
+            (if frame
+                (destructuring-bind (_h-eff strategy config) frame
+                  (declare (ignore _h-eff))
+                  (ecase strategy
+                    (:mock
+                     (unless (value-matches-type-p config (op-spec-out-type spec))
+                       (error 'plan-type-error
+                              :op op
+                              :reason (format nil ":mock value ~S does not match output type ~S of ~S"
+                                              config (op-spec-out-type spec) op))))
+                    (:stage-patch
+                     (unless (value-matches-type-p t (op-spec-out-type spec))
+                       (error 'plan-type-error
+                              :op op
+                              :reason (format nil ":stage-patch returns boolean, incompatible with ~S of ~S"
+                                              (op-spec-out-type spec) op))))
+                    (:overlay
+                     (unless (member op '(:read-file :stat-file) :test #'eq)
+                       (error 'plan-effect-error
+                              :reason (format nil ":overlay handler does not support ~S" op))))))
+                (unless (member op *wire-builtin-ops* :test #'eq)
+                  (error 'plan-effect-error
+                         :reason (format nil "Operator ~S is not executable by wire plan jobs without a handler"
+                                         op))))))))))
 
 (defun validate-wire-root (root supplied-p)
   "Validate optional wire `:root'; return normalized root string or signal `plan-validation-error'."

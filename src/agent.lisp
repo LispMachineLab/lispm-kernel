@@ -221,8 +221,10 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
          (let* ((obj (agent-parse-json-object (agent-call-input-json call)))
                 (raw (lispm-kernel/json:json-get obj "path")))
            (if (stringp raw)
-               (lispm-kernel/plan:plan-cache-invalidate-kernel-path
-                (agent-canonicalize-with-ancestor (agent-resolve-path root raw)))
+               (let ((canon (agent-canonicalize-with-ancestor (agent-resolve-path root raw))))
+                 (if (stringp canon)
+                     (lispm-kernel/plan:plan-cache-invalidate-kernel-path canon)
+                     (lispm-kernel/plan:plan-cache-bump-kernel-epoch)))
                (lispm-kernel/plan:plan-cache-bump-kernel-epoch))))
         ((eq eff :world)
          (lispm-kernel/plan:plan-cache-bump-kernel-epoch))))))
@@ -424,6 +426,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
           (clrhash (agent-turn-calls-by-id turn))
           (clrhash (agent-turn-effects-by-id turn))
           (cond
+            ((agent-turn-mutation-timed-out-p turn)
+             (agent-finish-turn-with-summary
+              mgr actor turn :done :turn-done results :stop-reason "mutation_timeout"))
             ((not (agent-turn-auto-continue turn))
              (agent-finish-turn-with-summary mgr actor turn :done :turn-done results))
             ((>= (agent-turn-step turn) (agent-turn-max-steps turn))
@@ -986,22 +991,26 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                        :effect-id eid
                                        :call-id wire-cid
                                        :tool (agent-effect-tool eff))))
-        ;; If a mutating editor effect times out, Emacs may still be executing it;
-        ;; abort all queued later waves instead of releasing the mutation barrier.
-        (when (and (consp (agent-turn-pending-waves turn))
+        ;; In experimental-plan turns, if a mutating editor effect times out (never
+        ;; read-only editor-read-batch), Emacs may still be executing it: abort
+        ;; queued waves and block auto-continue so the mutation barrier holds.
+        (when (and (agent-turn-experimental-plan turn)
+                   (not (eq (agent-effect-kind eff) :editor-read-batch))
                    (member (lispm-kernel/plan:op-spec-effect
                             (agent-tool-plan-spec (agent-effect-tool eff)))
                            '(:write-fs :write-editor :world)
                            :test #'eq))
-          (let ((queued (agent-turn-pending-waves turn))
-                (abort-msg "ABORTED: prior editor mutation timed out; barrier not confirmed."))
-            (setf (agent-turn-pending-waves turn) '())
-            (dolist (wave queued)
-              (dolist (entry wave)
-                (let ((qcall (car entry)))
-                  (agent-record-call-settlement mgr actor qcall abort-msg t)
-                  (dolist (dep (agent-call-dependents qcall))
-                    (agent-record-call-settlement mgr actor dep abort-msg t)))))))
+          (setf (agent-turn-mutation-timed-out-p turn) t)
+          (when (consp (agent-turn-pending-waves turn))
+            (let ((queued (agent-turn-pending-waves turn))
+                  (abort-msg "ABORTED: prior editor mutation timed out; barrier not confirmed."))
+              (setf (agent-turn-pending-waves turn) '())
+              (dolist (wave queued)
+                (dolist (entry wave)
+                  (let ((qcall (car entry)))
+                    (agent-record-call-settlement mgr actor qcall abort-msg t)
+                    (dolist (dep (agent-call-dependents qcall))
+                      (agent-record-call-settlement mgr actor dep abort-msg t))))))))
         (dolist (cid target-ids)
           (let ((call (gethash cid (agent-turn-calls-by-id turn))))
             (when (and call (eq (agent-call-status call) :awaiting-effect))
