@@ -842,7 +842,7 @@ Returns (values VALUE HANDLED-P)."
               (plan-cache-bump-epoch cache)))))))
 
 (defun execute-scheduled-waves (compiled registry cache executors use-cache threads by-id ctx
-                                &optional (strict-par nil) (initial-world nil))
+                                &optional (strict-par nil) (initial-world nil) (speculative-p nil))
   "Execute all waves of COMPILED into BY-ID and CTX; return list of (ID VALUE CACHED-P)."
   (let ((triples '())
         (plan-root (compiled-plan-root compiled))
@@ -883,13 +883,28 @@ Returns (values VALUE HANDLED-P)."
                                               ((plan-budget-error
                                                  (lambda (e)
                                                    (sb-ext:compare-and-swap (car budget-box) nil e))))
-                                            (execute-wave-item (car pair) registry cache executors
-                                                               use-cache inner-threads by-id plan-root
-                                                               (cdr pair) strict-par saw-world)))
+                                            (if speculative-p
+                                                (handler-case
+                                                    (execute-wave-item (car pair) registry cache executors
+                                                                       use-cache inner-threads by-id plan-root
+                                                                       (cdr pair) strict-par saw-world)
+                                                  (plan-budget-error (e) (error e))
+                                                  (error (e) (list :speculative-error e)))
+                                                (execute-wave-item (car pair) registry cache executors
+                                                                   use-cache inner-threads by-id plan-root
+                                                                   (cdr pair) strict-par saw-world))))
                                         pairs
                                         :threads threads)
                                      (error (e)
                                        (error (or (car budget-box) e))))))
+                             (when speculative-p
+                               (when (car budget-box)
+                                 (error (car budget-box)))
+                               (let ((first-err (find-if (lambda (g)
+                                                           (and (consp g) (eq (car g) :speculative-error)))
+                                                         groups)))
+                                 (when first-err
+                                   (error (second first-err)))))
                              ;; Merge per-item patches and budgets in deterministic item order.
                              (dolist (ictx item-ctxs)
                                (when ictx
@@ -931,7 +946,7 @@ Returns (values VALUE HANDLED-P)."
          (committed nil))
     (unwind-protect
          (let ((triples (execute-scheduled-waves sub-compiled registry cache executors
-                                                 use-cache threads local-by-id local-ctx strict-par saw-world)))
+                                                 use-cache threads local-by-id local-ctx strict-par saw-world t)))
            (dolist (ref (compiled-plan-refs sub-compiled))
              (let* ((id (plan-ref-id ref))
                     (target (plan-ref-target-id ref))

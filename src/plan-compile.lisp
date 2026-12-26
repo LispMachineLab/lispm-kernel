@@ -894,8 +894,8 @@ Returns (values WAVES EARLIEST-BARRIER)."
                          (error 'plan-effect-error
                                 :left item :right other
                                 :reason "Conflicting operations inside strict par"))))))))
-           (find-last-conflict (item)
-             (loop for widx from (1- (length waves)) downto 0
+           (find-last-conflict (item min-wave)
+             (loop for widx from (1- (length waves)) downto min-wave
                    for wave-items = (aref waves widx)
                    when (item-conflicts-with-wave-barrier-p
                          item wave-items registry after-world)
@@ -931,13 +931,13 @@ Returns (values WAVES EARLIEST-BARRIER)."
                            (and barrier-floor (> min-wave barrier-floor)))
                    (setf (gethash item after-world) t))
                  (check-strict-conflicts item idx)
-                 (let* ((last-conflict (find-last-conflict item))
+                 (let* ((last-conflict (find-last-conflict item min-wave))
                         (target-wave (max min-wave (if last-conflict (1+ last-conflict) 0))))
                    (when (and barrier-floor (> target-wave barrier-floor)
                               (not (gethash item after-world)))
                      (setf (gethash item after-world) t)
                      (check-strict-conflicts item idx)
-                     (setf last-conflict (find-last-conflict item)
+                     (setf last-conflict (find-last-conflict item min-wave)
                            target-wave (max min-wave (if last-conflict (1+ last-conflict) 0))))
                    (when (item-has-unhandled-world-p item registry)
                      (setf earliest-barrier
