@@ -571,13 +571,16 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
       (and (consp ia) (consp ib) (equal ia ib)))))
 
 (defun probe-file-dev-inode (path)
-  "Return `(DEV . INO)' or `:missing' for PATH without inserting missing prefixes into `*plan-fs-id-cache*'."
+  "Return `(DEV . INO)' or `:missing' for PATH, caching existing identities without caching missing prefixes."
   (if *plan-fs-id-cache*
       (multiple-value-bind (val found-p) (gethash path *plan-fs-id-cache*)
         (if found-p
             val
             (let ((st (file-stamp path :follow t)))
-              (if st (cons (stamp-device st) (stamp-inode st)) :missing))))
+              (if st
+                  (setf (gethash path *plan-fs-id-cache*)
+                        (cons (stamp-device st) (stamp-inode st)))
+                  :missing))))
       (let ((st (file-stamp path :follow t)))
         (if st (cons (stamp-device st) (stamp-inode st)) :missing))))
 

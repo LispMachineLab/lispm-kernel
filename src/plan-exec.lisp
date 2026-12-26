@@ -80,7 +80,14 @@
            (tail (third key)))
        (or (and (stringp tail) (path-prefix-p tail path))
            (and (consp head) (consp (cdr head))
-                (stringp (second head)) (path-prefix-p (second head) path)))))
+                (stringp (second head)) (path-prefix-p (second head) path))
+           (and (valid-plist-p head)
+                (let ((kp (getf head :path)))
+                  (and (stringp kp) (path-prefix-p kp path))))
+           (and (consp head) (consp (cdr head))
+                (valid-plist-p (cdr head))
+                (let ((kp (getf (cdr head) :path)))
+                  (and (stringp kp) (path-prefix-p kp path)))))))
     (t
      (let ((k (unwrap-canonical-list-key key)))
        (and (consp k)
@@ -929,9 +936,12 @@ Returns (values VALUE HANDLED-P)."
                                        (eq res-fn #'dir-resource)
                                        (eq res-fn #'buffer-resource)))
                  (resource (if res-fn
-                               (funcall res-fn
-                                        (if builtin-res-fn-p canon-args (clone-plan-value canon-args))
-                                        (if builtin-res-fn-p "." (clone-plan-value root)))
+                               (let ((root-arg (if builtin-res-fn-p "." (clone-plan-value root))))
+                                 (unless builtin-res-fn-p
+                                   (record-exec-bytes ctx root-arg))
+                                 (funcall res-fn
+                                          (if builtin-res-fn-p canon-args (clone-plan-value canon-args))
+                                          root-arg))
                                :all)))
             (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
                             :canonical-key nil
@@ -1313,12 +1323,13 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                        (par-memo (make-hash-table :test #'equal))
                        (sdeps-memo (make-hash-table :test #'equal))
                        (stamp-memo (make-hash-table :test #'equal))
-                       (anc-memo (make-hash-table :test #'equal)))
+                       (anc-memo (make-hash-table :test #'equal))
+                       (anc-set-memo (make-hash-table :test #'equal)))
                    (dolist (assumption (compiled-plan-fs-assumptions compiled))
                      (unless (gethash assumption checked)
                        (setf (gethash assumption checked) t)
                        (destructuring-bind (raw-path raw-res expected-res expected-dev-ino
-                                            expected-par expected-sdeps expected-anc)
+                                            expected-par expected-sdeps expected-anc expected-anc-set)
                            assumption
                          (let* ((cur-res
                                   (multiple-value-bind (hit found-p) (gethash raw-res res-memo)
@@ -1350,12 +1361,19 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                                     (if found-p
                                         hit
                                         (setf (gethash raw-path anc-memo)
-                                              (nearest-existing-ancestor-identity raw-path))))))
+                                              (nearest-existing-ancestor-identity raw-path)))))
+                                (cur-anc-set
+                                  (multiple-value-bind (hit found-p) (gethash raw-path anc-set-memo)
+                                    (if found-p
+                                        hit
+                                        (setf (gethash raw-path anc-set-memo)
+                                              (existing-ancestor-dev-inodes raw-path))))))
                            (unless (and (equal cur-res expected-res)
                                         (equal cur-par expected-par)
                                         (equal cur-sdeps expected-sdeps)
                                         (equal cur-dev-ino expected-dev-ino)
-                                        (equal cur-anc expected-anc))
+                                        (equal cur-anc expected-anc)
+                                        (equal cur-anc-set expected-anc-set))
                              (error 'plan-effect-error
                                     :reason (format nil "Compiled plan filesystem alias/inode changed for ~S; recompile plan"
                                                     raw-path))))))))

@@ -372,6 +372,25 @@ GENERATION, PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
                          :on-result on-result
                          :timeout timeout)))
 
+(defun lispm-kernel-plan--batch-wire-safe-p (datum &optional depth)
+  "Return non-nil when DATUM at DEPTH is safe in a batch effect reply.
+Enforces `lispm-kernel--wire-p' and the 256-char kernel symbol limit."
+  (let ((depth (or depth 0)))
+    (and (<= depth 63)
+         (cond
+          ((or (null datum) (eq datum t) (integerp datum) (stringp datum)) t)
+          ((symbolp datum)
+           (and (fboundp 'lispm-kernel--wire-symbol-p)
+                (lispm-kernel--wire-symbol-p datum)
+                (<= (length (symbol-name datum)) 256)))
+          ((consp datum)
+           (and (proper-list-p datum)
+                (cl-every (lambda (el) (lispm-kernel-plan--batch-wire-safe-p el (1+ depth)))
+                          datum)))
+          ((vectorp datum)
+           (cl-every (lambda (el) (lispm-kernel-plan--batch-wire-safe-p el (1+ depth)))
+                     datum))))))
+
 (defun lispm-kernel-plan-handle-editor-read-batch (runtime session effect-id payload
                                                            &optional dispatch-fn)
   "Handle a coalesced `:editor-read-batch' PAYLOAD for SESSION's EFFECT-ID.
@@ -412,9 +431,10 @@ RUNTIME with `lispm-kernel-agent-effect-reply'."
                                       (error (cons :error (error-message-string err)))))
                                    (status (if (consp raw) (car raw) :error))
                                    (val (let ((raw-v (if (consp raw) (cdr raw) raw)))
-                                          (if (and (fboundp 'lispm-kernel--wire-p)
-                                                   (lispm-kernel--wire-p raw-v 5))
-                                              raw-v
+                                          (if (lispm-kernel-plan--batch-wire-safe-p raw-v 5)
+                                              (if (fboundp 'lispm-kernel--plain)
+                                                  (lispm-kernel--plain raw-v)
+                                                (copy-tree raw-v t))
                                             (format "%s" raw-v))))
                                    (val-len
                                     (cond ((stringp val) (length val))

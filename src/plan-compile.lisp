@@ -1293,8 +1293,9 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                      (dev-ino (and (consp cached-id) cached-id))
                      (parent-res (resolve-parent-lexical-resource raw-res))
                      (sdeps (collect-symlink-traversal-deps raw-path))
-                     (anc-id (nearest-existing-ancestor-identity raw-path)))
-                (push (list raw-path raw-res (plan-call-resource leaf) dev-ino parent-res sdeps anc-id)
+                     (anc-id (nearest-existing-ancestor-identity raw-path))
+                     (anc-set (existing-ancestor-dev-inodes raw-path)))
+                (push (list raw-path raw-res (plan-call-resource leaf) dev-ino parent-res sdeps anc-id anc-set)
                       fs-assumptions))))))
       (make-compiled-plan
        waves
@@ -1319,6 +1320,9 @@ Returns (values WAVES NEW-BARRIER-INFO)."
     (error 'plan-validation-error
            :reason (format nil "Plan :root must be a non-empty string, got ~A"
                            (format-diagnostic-value root))))
+  (when (> (length root) 4096)
+    (error 'plan-validation-error
+           :reason (format nil "Plan :root exceeds 4096 characters (got ~D)" (length root))))
   (let* ((*plan-fs-id-cache* (or *plan-fs-id-cache* (make-hash-table :test #'equal)))
          (*compile-overlay-key-bytes* (list 0))
          (*plan-clone-budget-nodes* (or *plan-clone-budget-nodes* (list *plan-max-clone-nodes*)))
