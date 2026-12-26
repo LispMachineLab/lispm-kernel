@@ -337,9 +337,16 @@ if no router is registered."
 
 ;;;; Path Checking & Compile-time Verification
 
+(defun algebraic-sandbox-path-constrained-p (policy)
+  "Return T when POLICY enforces any `:allowed-roots' or `:deny-paths' constraint."
+  (and policy
+       (or (algebraic-sandbox-policy-allowed-roots policy)
+           (algebraic-sandbox-policy-deny-paths policy))
+       t))
+
 (defun algebraic-sandbox-path-allowed-p (path policy &optional root (expand-home nil))
   "Return T when PATH satisfies POLICY's `:allowed-roots' and `:deny-paths'."
-  (if (null policy)
+  (if (not (algebraic-sandbox-path-constrained-p policy))
       t
       (handler-case
           (let* ((resolved (resolve-sandbox-path path root expand-home))
@@ -353,7 +360,7 @@ if no router is registered."
 (defun check-algebraic-sandbox-path (path policy &optional root op (expand-home nil))
   "Validate PATH against POLICY, signaling `algebraic-sandbox-error' on denial.
 Returns the symlink-resolved canonical path string."
-  (if (null policy)
+  (if (not (algebraic-sandbox-path-constrained-p policy))
       path
       (let* ((resolved (resolve-sandbox-path path root expand-home))
              (roots (algebraic-sandbox-policy-allowed-roots policy))
@@ -381,7 +388,7 @@ Returns the symlink-resolved canonical path string."
   "Validate all filesystem paths/resources declared on CALL against POLICY.
 Checks both `:path' and `plan-call-resource' (for custom `resource-fn' operators),
 and fails closed under path-restricted policies when no resource can be determined."
-  (when (and policy spec)
+  (when (and (algebraic-sandbox-path-constrained-p policy) spec)
     (let* ((op (plan-call-op call))
            (eff (op-spec-effect spec))
            (frame (find eff (plan-call-handlers call) :key #'first :test #'eq))
@@ -401,9 +408,10 @@ and fails closed under path-restricted policies when no resource can be determin
           (dolist (p paths)
             (check-algebraic-sandbox-path p policy nil op nil))
           (when (and (null paths)
-                     (or (algebraic-sandbox-policy-allowed-roots policy)
-                         (algebraic-sandbox-policy-deny-paths policy))
-                     (or runtime-p (not (args-contain-ref-p args))))
+                     (or runtime-p
+                         (not (or (plan-arg-ref-p raw-path)
+                                  (and (op-spec-resource-fn spec)
+                                       (args-contain-ref-p args))))))
             (error 'algebraic-sandbox-error
                    :reason (format nil "Filesystem operator ~S has no verifiable path or resource under path-restricted sandbox"
                                    op))))))))

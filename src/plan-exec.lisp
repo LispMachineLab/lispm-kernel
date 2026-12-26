@@ -863,7 +863,7 @@ Returns (values VALUE HANDLED-P)."
                                              pattern err)))))
          (glob-pred (lispm-kernel::make-glob-predicate
                      glob (if (lispm-kernel::searchable-directory-p path) path nil)))
-         (dir-pred (when sandbox
+         (dir-pred (when (algebraic-sandbox-path-constrained-p sandbox)
                      (lambda (d) (algebraic-sandbox-path-allowed-p d sandbox nil))))
          (all-files (lispm-kernel::expand-search-entries (list path) glob-pred dir-pred))
          (items '())
@@ -873,7 +873,8 @@ Returns (values VALUE HANDLED-P)."
       (when (zerop (logand count 15))
         (checkpoint))
       (incf count)
-      (when (or (null sandbox) (algebraic-sandbox-path-allowed-p file sandbox nil))
+      (when (or (not (algebraic-sandbox-path-constrained-p sandbox))
+                (algebraic-sandbox-path-allowed-p file sandbox nil))
         (let ((entry (lispm-kernel::scan-one-file file matcher (* 1024 1024) 200)))
           (when (consp entry)
             (push entry items)))))
