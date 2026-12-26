@@ -401,6 +401,8 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
           nil)
          ((string-match-p "=" tok)
           nil)
+         ((equal (file-name-nondirectory tok) "env")
+          (setq opts-done nil))
          (t
           (setq insert-pos pos)))))
     (cond
@@ -519,6 +521,9 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
           (push a out))
          ((string-match-p "=" a)
           (push a out))
+         ((equal (file-name-nondirectory a) "env")
+          (setq opts-done nil)
+          (push a out))
          (t
           (push "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" out)
           (setq inserted t)
@@ -564,6 +569,8 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
           (pop rest))
          ((and (not opts-done) (string-prefix-p "-" a)) nil)
          ((string-match-p "=" a) nil)
+         ((equal (file-name-nondirectory a) "env")
+          (setq opts-done nil))
          (t (setq rest nil)))))
     clears))
 

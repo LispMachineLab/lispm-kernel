@@ -586,6 +586,15 @@
                 (list child)))
           children))
 
+(defun contains-plan-arg-ref-p (val)
+  "Return T when VAL is or contains a `plan-arg-ref' node."
+  (cond
+    ((plan-arg-ref-p val) t)
+    ((consp val)
+     (or (contains-plan-arg-ref-p (car val))
+         (contains-plan-arg-ref-p (cdr val))))
+    (t nil)))
+
 (defun canonicalize-with-handlers (node root registry handlers)
   "Normalize NODE, pushing lexical effect HANDLERS onto leaf `plan-call' nodes."
   (etypecase node
@@ -596,9 +605,14 @@
             (canon-args (canonicalize-call-args (plan-call-args node) root
                                                 :normalize-paths fs-domain-p))
             (all-handlers (append (plan-call-handlers node) handlers))
+            (has-dynamic-arg (contains-plan-arg-ref-p canon-args))
             (res-fn (and spec (op-spec-resource-fn spec)))
             ;; `canon-args' already normalized `:path' against ROOT; pass "." to avoid double-rooting.
-            (extracted-res (if res-fn (funcall res-fn canon-args ".") :all))
+            ;; Never invoke `res-fn' on unresolved `plan-arg-ref' structs, which could stringify into
+            ;; a bogus resource key instead of conservatively falling back to `:all'.
+            (extracted-res (if (and res-fn (not has-dynamic-arg))
+                               (funcall res-fn canon-args ".")
+                               :all))
             (raw-resource (if (and fs-domain-p
                                    (not (eq extracted-res :all))
                                    (not (stringp extracted-res))
