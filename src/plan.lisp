@@ -245,9 +245,17 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
             (when found-p
               (return-from resolve-disk-path-with-ancestor hit))))
         (let ((result
-                (let ((cur (string-right-trim "/" path))
-                      (suffix '())
-                      (hops 0))
+                (let* ((trimmed (string-right-trim "/" path))
+                       (cur (if (or (zerop (length trimmed)) (char= (char trimmed 0) #\/))
+                                (if (zerop (length trimmed)) "/" trimmed)
+                                (let ((cwd (ignore-errors (sb-posix:getcwd))))
+                                  (if (and (stringp cwd) (plusp (length cwd)))
+                                      (cond ((string= trimmed ".") (string-right-trim "/" cwd))
+                                            ((string= cwd "/") (concatenate 'string "/" trimmed))
+                                            (t (concatenate 'string (string-right-trim "/" cwd) "/" trimmed)))
+                                      trimmed))))
+                       (suffix '())
+                       (hops 0))
                   (when (string= cur "") (setf cur "/"))
                   (loop
                     (checkpoint)
@@ -311,12 +319,13 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
          (ftype (function (t) t) strip-trailing-slash))
 
 (defun anchor-path-to-cwd (path)
-  "Convert relative PATH to an absolute path anchored at resolved cwd, or nil."
+  "Convert relative PATH to an absolute path anchored at resolved process cwd, or nil."
   (when (stringp path)
     (let ((trimmed (strip-trailing-slash path)))
       (if (path-absolute-p trimmed)
           trimmed
-          (let ((cwd (resolve-disk-path-with-ancestor ".")))
+          (let* ((raw-cwd (ignore-errors (sb-posix:getcwd)))
+                 (cwd (and (stringp raw-cwd) (resolve-disk-path-with-ancestor raw-cwd))))
             (when (and (stringp cwd) (path-absolute-p cwd))
               (cond ((string= trimmed ".") cwd)
                     ((string= cwd "/") (concatenate 'string "/" trimmed))
@@ -373,6 +382,8 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
                            ((string= seg ".") nil)
                            ((string= seg "..")
                             (when (cdr path-stack)
+                              ;; Record the traversed directory discarded by `..' so removing/renaming it conflicts.
+                              (pushnew (car path-stack) deps :test #'string=)
                               (pop path-stack)))
                            (t
                             (let* ((parent (car path-stack))
@@ -784,9 +795,20 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
                      (symlink-deps-overlap-resource-p sdeps-b res-a)
                      (symlink-deps-overlap-resource-p sdeps-b lex-a)
                      (symlink-deps-overlap-resource-p sdeps-b par-a)))
-               (resources-overlap-p lex-a lex-b
-                                    :check-disk nil
-                                    :fs-p is-fs)))))))
+               (flet ((collapse-lex-res (res)
+                        (cond
+                          ((not is-fs) res)
+                          ((stringp res)
+                           (strip-trailing-slash (normalize-plan-path "." res :collapse-dotdot t)))
+                          ((and (consp res) (eq (car res) :prefix) (stringp (cadr res)))
+                           (list :prefix
+                                 (strip-trailing-slash
+                                  (normalize-plan-path "." (cadr res) :collapse-dotdot t))))
+                          (t res))))
+                 (resources-overlap-p (collapse-lex-res lex-a)
+                                      (collapse-lex-res lex-b)
+                                      :check-disk nil
+                                      :fs-p is-fs))))))))
 
 (defun calls-commute-p (call-a spec-a call-b spec-b)
   "Return true when CALL-A and CALL-B commute and may run concurrently."

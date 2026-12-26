@@ -150,31 +150,55 @@ When FIELD is non-nil, it must be a keyword projecting a field from a
 
 ;;;; Kernel wire client functions
 
+(defun lispm-kernel-plan--expand-tilde-preserving-dotdot (path &optional remote-prefix)
+  "Expand a leading `~' in PATH against REMOTE-PREFIX without collapsing `..'."
+  (if (and (stringp path) (string-match "\\`\\(~[^/]*\\)\\(.*\\)\\'" path))
+      (let* ((head (match-string 1 path))
+             (tail (match-string 2 path))
+             (home (lispm-kernel-local-path
+                    (if remote-prefix
+                        (expand-file-name head remote-prefix)
+                      (expand-file-name head)))))
+        (concat (directory-file-name home) tail))
+    path))
+
 (defun lispm-kernel-plan--local-root (runtime root)
-  "Validate ROOT against RUNTIME's host and return its host-local path."
+  "Validate ROOT against RUNTIME's host and return its host-local path.
+Preserves `..' segments so the kernel resolves symlink traversals on disk."
   (let ((raw (or root ".")))
-    (when (and (stringp raw) (file-remote-p raw)
-               (not (lispm-kernel-same-host-p runtime raw)))
-      (signal 'lispm-kernel-state-error
-              (list (format "Plan root %S does not match kernel host" raw))))
-    (let ((expanded (expand-file-name raw)))
-      (unless (lispm-kernel-same-host-p runtime expanded)
-        (signal 'lispm-kernel-state-error
-                (list (format "Plan root %S does not match kernel host" expanded))))
-      (lispm-kernel-local-path expanded))))
+    (unless (stringp raw)
+      (signal 'lispm-kernel-wire-error
+              (list (format "Plan root must be a string: %S" raw))))
+    (if-let* ((remote (file-remote-p raw)))
+        (progn
+          (unless (lispm-kernel-same-host-p runtime raw)
+            (signal 'lispm-kernel-state-error
+                    (list (format "Plan root %S does not match kernel host" raw))))
+          (lispm-kernel-plan--expand-tilde-preserving-dotdot
+           (lispm-kernel-local-path raw) remote))
+      (let ((base-dir (or default-directory ".")))
+        (unless (lispm-kernel-same-host-p runtime base-dir)
+          (signal 'lispm-kernel-state-error
+                  (list (format "Plan root %S does not match kernel host" base-dir))))
+        (cond
+         ((file-name-absolute-p raw) raw)
+         ((string-prefix-p "~" raw)
+          (lispm-kernel-plan--expand-tilde-preserving-dotdot raw (file-remote-p base-dir)))
+         ((equal raw ".")
+          (lispm-kernel-local-path base-dir))
+         (t
+          (concat (file-name-as-directory (lispm-kernel-local-path base-dir)) raw)))))))
 
 (defun lispm-kernel-plan--local-path (runtime path)
-  "Validate PATH against RUNTIME's host when remote and return host-local path."
-  (if (and (stringp path) (file-remote-p path))
+  "Validate PATH against RUNTIME's host when remote and return host-local path.
+Preserves `..' segments so the kernel resolves symlink traversals on disk."
+  (if-let* ((remote (and (stringp path) (file-remote-p path))))
       (progn
         (unless (lispm-kernel-same-host-p runtime path)
           (signal 'lispm-kernel-state-error
                   (list (format "Plan path %S does not match kernel host" path))))
-        (let ((expanded (expand-file-name path)))
-          (unless (lispm-kernel-same-host-p runtime expanded)
-            (signal 'lispm-kernel-state-error
-                    (list (format "Plan path %S does not match kernel host" expanded))))
-          (lispm-kernel-local-path expanded)))
+        (lispm-kernel-plan--expand-tilde-preserving-dotdot
+         (lispm-kernel-local-path path) remote))
     path))
 
 (defun lispm-kernel-plan--normalize-plist (runtime plist)
