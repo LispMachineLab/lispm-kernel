@@ -637,12 +637,10 @@
             (builtin-res-fn-p (or (eq res-fn #'path-resource)
                                   (eq res-fn #'dir-resource)
                                   (eq res-fn #'buffer-resource)))
-            ;; `canon-args' already normalized `:path' against ROOT; pass "." to avoid double-rooting.
-            ;; Built-in extractors check `stringp' on their target key and return `:all' if that key
-            ;; is a `plan-arg-ref', preserving known paths when sibling args (e.g. `:content') are
-            ;; dynamic. For custom extractors with any unresolved ref, conservatively fall back to `:all'.
+            ;; Built-in extractors read `:path' (already normalized against ROOT), so pass "." to
+            ;; avoid double-rooting. Custom extractors may resolve non-`:path' fields against ROOT.
             (extracted-res (if (and res-fn (or builtin-res-fn-p (not has-dynamic-arg)))
-                               (funcall res-fn canon-args ".")
+                               (funcall res-fn canon-args (if builtin-res-fn-p "." root))
                                :all))
             (raw-resource (if (and fs-domain-p
                                    (not (eq extracted-res :all))
@@ -680,9 +678,18 @@
     (plan-pure (canonicalize-with-handlers (plan-pure-body node) root registry handlers))
     (plan-allow (canonicalize-with-handlers (plan-allow-body node) root registry handlers))
     (plan-handle
-     (let ((frame (list (plan-handle-effect node)
-                        (plan-handle-strategy node)
-                        (clone-plan-value (plan-handle-config node)))))
+     (let* ((strat (plan-handle-strategy node))
+            (raw-cfg (plan-handle-config node))
+            (snap-cfg (if (and (eq strat :overlay) (listp raw-cfg))
+                          (mapcar (lambda (entry)
+                                    (if (and (consp entry) (stringp (car entry)))
+                                        (let ((k (normalize-plan-path root (car entry) :expand-home t))
+                                              (v (if (consp (cdr entry)) (cadr entry) (cdr entry))))
+                                          (cons k (clone-plan-value v)))
+                                        (clone-plan-value entry)))
+                                  raw-cfg)
+                          (clone-plan-value raw-cfg)))
+            (frame (list (plan-handle-effect node) strat snap-cfg)))
        (canonicalize-with-handlers (plan-handle-body node) root registry (cons frame handlers))))
     (plan-retry
      (make-plan-retry (plan-retry-max-attempts node)
@@ -878,15 +885,21 @@ Signals `plan-type-error' if the combined graph contains a cycle."
     (maphash (lambda (k v) (setf (gethash k copy) v)) registry)
     copy))
 
-(defun schedule-items-pass (sorted seq-edges registry strict-par initial-world barrier-floor)
-  "Run one topological wave-scheduling pass over SORTED using BARRIER-FLOOR.
-Returns (values WAVES EARLIEST-BARRIER)."
+(defun schedule-items-pass (sorted seq-edges registry strict-par initial-world barrier-info)
+  "Run one topological wave-scheduling pass over SORTED using BARRIER-INFO.
+BARRIER-INFO is NIL or `(EARLIEST-WAVE EARLIEST-OWNER SECOND-WAVE)'.
+Returns (values WAVES NEW-BARRIER-INFO)."
   (let* ((n (length sorted))
          (id->item (make-hash-table :test #'equal))
          (item->idx (when strict-par (make-hash-table :test #'eq)))
          (anc-bits (when strict-par (make-array n)))
          (after-world (make-hash-table :test #'eq))
-         (earliest-barrier (when initial-world -1))
+         (earliest-wave (when initial-world -1))
+         (earliest-owner (when initial-world :multiple))
+         (second-wave nil)
+         (prev-earliest (first barrier-info))
+         (prev-owner (second barrier-info))
+         (prev-second (third barrier-info))
          (waves (make-array 0 :adjustable t :fill-pointer 0))
          (wave-has-writer (make-array 0 :adjustable t :fill-pointer 0))
          (wave-of-item (make-hash-table :test #'eq))
@@ -898,7 +911,22 @@ Returns (values WAVES EARLIEST-BARRIER)."
                      (aref anc-bits i) (make-array n :element-type 'bit :initial-element 0)))
              (dolist (id (item-produced-ids it))
                (setf (gethash id id->item) it)))
-    (labels ((item-pure-call-p (item)
+    (labels ((effective-barrier-floor (item)
+               (if (and prev-owner (not (eq prev-owner :multiple)) (eq item prev-owner))
+                   prev-second
+                   prev-earliest))
+             (record-barrier (item widx)
+               (cond
+                 ((or (null earliest-wave) (< widx earliest-wave))
+                  (setf second-wave earliest-wave
+                        earliest-wave widx
+                        earliest-owner item))
+                 ((= widx earliest-wave)
+                  (unless (eq earliest-owner item)
+                    (setf earliest-owner :multiple)))
+                 ((or (null second-wave) (< widx second-wave))
+                  (setf second-wave widx))))
+             (item-pure-call-p (item)
                (and (plan-call-p item)
                     (let ((s (find-op-spec (plan-call-op item) registry)))
                       (and s (op-pure-p s)))))
@@ -910,10 +938,11 @@ Returns (values WAVES EARLIEST-BARRIER)."
              (check-strict-conflicts (item idx)
                (when (and strict-par (not (item-pure-call-p item)))
                  (let ((my-anc (aref anc-bits idx))
-                       (ro-p (item-read-only-call-p item)))
+                       (ro-p (item-read-only-call-p item))
+                       (eff-floor (effective-barrier-floor item)))
                    (loop for widx from 0 below (length waves)
                          for barrier-before-p = (or initial-world
-                                                    (and barrier-floor (< barrier-floor widx)))
+                                                    (and eff-floor (< eff-floor widx)))
                          when (or (not ro-p) (aref wave-has-writer widx))
                            do (dolist (other (aref waves widx))
                                 (let ((oi (gethash other item->idx)))
@@ -925,10 +954,11 @@ Returns (values WAVES EARLIEST-BARRIER)."
                                            :reason "Conflicting operations inside strict par"))))))))
              (find-last-conflict (item min-wave)
                (unless (item-pure-call-p item)
-                 (let ((ro-p (item-read-only-call-p item)))
+                 (let ((ro-p (item-read-only-call-p item))
+                       (eff-floor (effective-barrier-floor item)))
                    (loop for widx from (1- (length waves)) downto min-wave
                          for barrier-before-p = (or initial-world
-                                                    (and barrier-floor (< barrier-floor widx)))
+                                                    (and eff-floor (< eff-floor widx)))
                          when (or (not ro-p) (aref wave-has-writer widx))
                            when (item-conflicts-with-wave-barrier-p
                                  item (aref waves widx) registry after-world barrier-before-p)
@@ -967,8 +997,7 @@ Returns (values WAVES EARLIEST-BARRIER)."
                  (let* ((last-conflict (find-last-conflict item min-wave))
                         (target-wave (max min-wave (if last-conflict (1+ last-conflict) 0))))
                    (when (item-has-unhandled-world-p item registry)
-                     (setf earliest-barrier
-                           (if earliest-barrier (min earliest-barrier target-wave) target-wave)))
+                     (record-barrier item target-wave))
                    (let ((is-writer (not (item-read-only-call-p item))))
                      (if (< target-wave (length waves))
                          (progn
@@ -982,7 +1011,8 @@ Returns (values WAVES EARLIEST-BARRIER)."
                    (setf (gethash item wave-of-item) target-wave)
                    (dolist (id (item-produced-ids item))
                      (setf (gethash id wave-of-id) target-wave))))))
-    (values (map 'list #'nreverse waves) earliest-barrier)))
+    (values (map 'list #'nreverse waves)
+            (when earliest-wave (list earliest-wave earliest-owner second-wave)))))
 
 (defun schedule-items (items seq-edges registry strict-par &optional initial-world)
   "Partition ITEMS into ordered waves honoring `seq' barriers, dataflow deps, and conflicts."
@@ -990,14 +1020,13 @@ Returns (values WAVES EARLIEST-BARRIER)."
     (error 'plan-effect-error
            :reason (format nil "Plan exceeds maximum of ~D scheduled items" *plan-max-items*)))
   (let ((sorted (topo-sort-items items seq-edges))
-        (barrier-floor (when initial-world -1)))
+        (barrier-info (when initial-world (list -1 :multiple nil))))
     (loop
-      (multiple-value-bind (waves earliest-barrier)
-          (schedule-items-pass sorted seq-edges registry strict-par initial-world barrier-floor)
-        (if (and earliest-barrier
-                 (or (null barrier-floor) (< earliest-barrier barrier-floor)))
-            (setf barrier-floor earliest-barrier)
-            (return waves))))))
+      (multiple-value-bind (waves next-info)
+          (schedule-items-pass sorted seq-edges registry strict-par initial-world barrier-info)
+        (if (equal next-info barrier-info)
+            (return waves)
+            (setf barrier-info next-info))))))
 
 (defun rewrite-item-aliases (item alias-map)
   "Rewrite any `plan-arg-ref' inside ITEM whose target was deduplicated via ALIAS-MAP."

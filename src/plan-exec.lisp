@@ -410,7 +410,8 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
         (record-staged-patch parent p)))))
 
 (defun build-overlay-index (config root &optional ctx)
-  "Build a bounded normalized hash-table index for `:overlay' CONFIG under ROOT (first-match wins)."
+  "Build a bounded normalized hash-table index for `:overlay' CONFIG (first-match wins)."
+  (declare (ignore root))
   (let ((tbl (make-hash-table :test #'equal))
         (count 0)
         (key-bytes (if ctx (plan-exec-ctx-overlay-key-bytes ctx) 0)))
@@ -425,21 +426,21 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
       (when (consp entry)
         (let* ((k (car entry))
                (v (if (consp (cdr entry)) (cadr entry) (cdr entry)))
-               (norm-k (and (stringp k) (normalize-plan-path root k :expand-home t))))
+               (norm-k (and (stringp k) (normalize-plan-path "." k))))
           (when (and norm-k (not (nth-value 1 (gethash norm-k tbl))))
             (incf key-bytes (utf8-byte-length norm-k *plan-max-overlay-key-bytes*))
             (when (> key-bytes *plan-max-overlay-key-bytes*)
               (error 'plan-budget-error
                      :reason (format nil "Aggregate overlay normalized keys exceed ~D-byte limit"
                                      *plan-max-overlay-key-bytes*)))
-            (setf (gethash norm-k tbl) (cons v nil))))))
+            (setf (gethash norm-k tbl) (vector v nil nil))))))
     (when ctx
       (setf (plan-exec-ctx-overlay-key-bytes ctx) key-bytes))
     tbl))
 
 (defun overlay-lookup (config path root &optional ctx)
   "Look up already-normalized PATH in `:overlay' CONFIG, caching the normalized index in CTX.
-Returns (values VALUE FOUND-P CELL) where CELL caches lazy UTF-8 byte length."
+Returns (values VALUE FOUND-P CELL) where CELL is `[VAL UTF8-BYTES LINE-STARTS]'."
   (let ((norm-target (and (stringp path) (normalize-plan-path "." path)))
         (ov-ctx (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx))))
     (if (not norm-target)
@@ -452,25 +453,49 @@ Returns (values VALUE FOUND-P CELL) where CELL caches lazy UTF-8 byte length."
                        (build-overlay-index config root))))
           (multiple-value-bind (cell found-p) (gethash norm-target idx)
             (if found-p
-                (values (car cell) t cell)
+                (values (svref cell 0) t cell)
                 (values nil nil nil)))))))
 
-(defun slice-string-lines (text offset limit max-bytes)
+(defun overlay-line-starts (text &optional cell)
+  "Return a simple-vector of 0-based line start character indices in TEXT, cached in CELL."
+  (or (and cell (svref cell 2))
+      (let* ((len (length text))
+             (starts (make-array 16 :adjustable t :fill-pointer 0))
+             (pos 0)
+             (count 0))
+        (loop while (< pos len)
+              do (when (zerop (logand (incf count) 1023))
+                   (checkpoint))
+                 (vector-push-extend pos starts)
+                 (let ((nl (position #\Newline text :start pos)))
+                   (if nl
+                       (setf pos (1+ nl))
+                       (return))))
+        (let ((vec (coerce starts 'simple-vector)))
+          (when cell
+            (setf (svref cell 2) vec))
+          vec))))
+
+(defun slice-string-lines (text offset limit max-bytes &optional cell)
   "Slice TEXT by 1-based OFFSET, LIMIT, and exact UTF-8 MAX-BYTES matching `read-forward-lines'."
-  (let ((len (length text))
-        (pos 0)
-        (line-no 0)
-        (kept '())
-        (kept-count 0)
-        (kept-bytes 0))
-    (loop while (and (< pos len) (< kept-count limit))
-          for nl = (position #\Newline text :start pos)
-          for end = (or nl len)
-          for trim-end = (if (and (> end pos) (char= (char text (1- end)) #\Return))
-                             (1- end)
-                             end)
-          do (incf line-no)
-             (when (>= line-no offset)
+  (let* ((len (length text))
+         (starts (overlay-line-starts text cell))
+         (total-lines (length starts))
+         (start-idx (1- offset))
+         (kept '())
+         (kept-bytes 0))
+    (when (< start-idx total-lines)
+      (loop for li from start-idx below (min total-lines (+ start-idx limit))
+            for pos = (svref starts li)
+            for next-pos = (if (< (1+ li) total-lines) (svref starts (1+ li)) len)
+            for end = (if (and (> next-pos pos) (char= (char text (1- next-pos)) #\Newline))
+                          (1- next-pos)
+                          next-pos)
+            for trim-end = (if (and (> end pos) (char= (char text (1- end)) #\Return))
+                               (1- end)
+                               end)
+            do (when (zerop (logand (- li start-idx) 255))
+                 (checkpoint))
                (let* ((sep-bytes (if kept 1 0))
                       (rem (- max-bytes kept-bytes sep-bytes))
                       (seg-bytes 0))
@@ -487,11 +512,7 @@ Returns (values VALUE FOUND-P CELL) where CELL caches lazy UTF-8 byte length."
                             (error 'plan-budget-error
                                    :reason (format nil "Overlay read exceeds ~D-byte line/read budget" max-bytes))))
                  (push (subseq text pos trim-end) kept)
-                 (incf kept-count)
-                 (incf kept-bytes (+ seg-bytes sep-bytes))))
-             (if nl
-                 (setf pos (1+ nl))
-                 (return)))
+                 (incf kept-bytes (+ seg-bytes sep-bytes)))))
     (format nil "~{~A~^~%~}" (nreverse kept))))
 
 (defun try-apply-effect-handler (call spec ctx root)
@@ -537,14 +558,14 @@ Returns (values VALUE HANDLED-P)."
                                    :reason (format nil "read-file :limit ~D exceeds maximum supported limit (2000)"
                                                    raw-lim)))
                           (let ((lim (max 1 (or raw-lim 2000))))
-                            (return (values (slice-string-lines val off lim (* 2 1024 1024)) t))))
+                            (return (values (slice-string-lines val off lim (* 2 1024 1024) cell) t))))
                         (error 'plan-effect-error
                                :reason (format nil "Overlay miss for ~A (isolated from disk)" path))))
                    (:stat-file
                     (if (and found-p (stringp val))
-                        (let ((byte-len (or (and cell (cdr cell))
+                        (let ((byte-len (or (and cell (svref cell 1))
                                             (let ((n (utf8-byte-length val)))
-                                              (when cell (setf (cdr cell) n))
+                                              (when cell (setf (svref cell 1) n))
                                               n))))
                           (return (values (list :exists t :kind :regular
                                                 :size byte-len :mtime 0 :ctime 0 :inode 0)
@@ -793,7 +814,10 @@ Returns (values VALUE HANDLED-P)."
                                          :handlers handlers)))
           (check-call-schema pre-call spec)
           (let* ((res-fn (and spec (op-spec-resource-fn spec)))
-                 (resource (if res-fn (funcall res-fn canon-args ".") :all)))
+                 (builtin-res-fn-p (or (eq res-fn #'path-resource)
+                                       (eq res-fn #'dir-resource)
+                                       (eq res-fn #'buffer-resource)))
+                 (resource (if res-fn (funcall res-fn canon-args (if builtin-res-fn-p "." root)) :all)))
             (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
                             :canonical-key (list* (plan-call-op call) (canonical-key-args canon-args)
                                                   (when handlers (list :handlers handlers)))
