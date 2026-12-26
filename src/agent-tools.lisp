@@ -1053,7 +1053,8 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
              (agent-call-id call) (lispm-kernel/plan:op-spec-name spec) '()
              :canonical-key ckey :resource resource
              :lexical-resource (or lexical-path single-search-lex))
-            spec)))))
+            spec
+            has-bracket-ref)))))
 
 (defparameter *agent-max-dedup-dependents* 8
   "Maximum deduplicated dependents attached to a single primary agent call.")
@@ -1070,8 +1071,9 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
   (let ((invalid-set (make-hash-table :test #'equal)))
     (dolist (id invalid)
       (setf (gethash id invalid-set) t))
-    (when (> (length calls) *agent-max-planned-calls*)
-      ;; Fall back to sequential single-call waves so ordering barriers are preserved in O(N).
+    (when (or (<= (length calls) 1)
+              (> (length calls) *agent-max-planned-calls*))
+      ;; Bypass algebraic planning for singleton or oversized steps (no parallelism or dedup possible).
       (return-from agent-plan-tool-waves
         (mapcar (lambda (c)
                   (list (cons c (and (gethash (agent-call-wire-id c) invalid-set) t))))
@@ -1093,7 +1095,7 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
               (if (plusp (length waves))
                   (push (list call nil nil inv-p) (aref waves 0))
                   (vector-push-extend (list (list call nil nil inv-p)) waves))
-              (multiple-value-bind (proxy spec)
+              (multiple-value-bind (proxy spec has-bracket)
                   (if (eq (agent-call-approval call) :ask)
                       ;; Defer filesystem inspection until user approves the call.
                       (values (lispm-kernel/plan:make-plan-call
@@ -1102,11 +1104,11 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
                                '()
                                :canonical-key (list :ask (agent-call-id call))
                                :resource :all)
-                              *agent-opaque-op-spec*)
+                              *agent-opaque-op-spec*
+                              nil)
                       (agent-call-algebra-proxy call root unsaved-files (not saw-barrier) editor-mutated-p))
                 (let* ((eff (lispm-kernel/plan:op-spec-effect spec))
                        (ckey (lispm-kernel/plan:plan-call-canonical-key proxy))
-                       (has-bracket (search "[[" (agent-call-input-json call)))
                        (volatile-read
                          (and (eq eff :read-fs)
                               (let ((res (lispm-kernel/plan:plan-call-resource proxy))

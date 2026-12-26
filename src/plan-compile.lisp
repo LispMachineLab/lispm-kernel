@@ -303,7 +303,7 @@
       (when (gethash id table)
         (error 'plan-type-error
                :op (plan-call-op call)
-               :reason (format nil "Duplicate call id ~S" id)))
+               :reason (format nil "Duplicate call id ~A" (format-diagnostic-value id))))
       (setf (gethash id table) (cons call spec)))))
 
 (defun check-dataflow-cycles (table)
@@ -313,7 +313,8 @@
                (case (gethash id state)
                  (:visiting
                   (error 'plan-type-error
-                         :reason (format nil "Cyclic dataflow dependency involving ~S" id)))
+                         :reason (format nil "Cyclic dataflow dependency involving ~A"
+                                         (format-diagnostic-value id))))
                  (:visited nil)
                  (otherwise
                   (setf (gethash id state) :visiting)
@@ -443,19 +444,21 @@
                 (unless target
                   (error 'plan-type-error
                          :op op :field key
-                         :reason (format nil "Unbound dataflow reference ~S" tid)))
+                         :reason (format nil "Unbound dataflow reference ~A"
+                                         (format-diagnostic-value tid))))
                 (let ((src-type (op-spec-out-type (cdr target))))
                   (if tfield
                       (unless (member src-type '(:plist :any) :test #'eq)
                         (error 'plan-type-error
                                :op op :field key
-                               :reason (format nil "Cannot project :field ~S from non-plist output ~S of ~S"
-                                               tfield src-type tid)))
+                               :reason (format nil "Cannot project :field ~S from non-plist output ~S of ~A"
+                                               tfield src-type (format-diagnostic-value tid))))
                       (unless (type-assignable-p src-type (arg-spec-type field))
                         (error 'plan-type-error
                                :op op :field key
-                               :reason (format nil "Output type ~S of ~S is not assignable to ~S (~S)"
-                                               src-type tid key (arg-spec-type field)))))))
+                               :reason (format nil "Output type ~S of ~A is not assignable to ~S (~S)"
+                                               src-type (format-diagnostic-value tid)
+                                               key (arg-spec-type field)))))))
               (progn
                 (unless (value-matches-type-p val (arg-spec-type field))
                   (error 'plan-type-error
@@ -713,6 +716,10 @@
 
 (defun items-conflict-p (item-a item-b registry)
   "Return true when any leaf call in ITEM-A conflicts with any leaf call in ITEM-B."
+  (when (and (plan-call-p item-a) (plan-call-p item-b))
+    (return-from items-conflict-p
+      (calls-conflict-p item-a (find-op-spec (plan-call-op item-a) registry)
+                        item-b (find-op-spec (plan-call-op item-b) registry))))
   (let ((calls-a (item-leaf-calls item-a))
         (calls-b (item-leaf-calls item-b))
         (checks 0))
@@ -875,6 +882,7 @@ Returns (values WAVES EARLIEST-BARRIER)."
          (after-world (make-hash-table :test #'eq))
          (earliest-barrier (when initial-world -1))
          (waves (make-array 0 :adjustable t :fill-pointer 0))
+         (wave-has-writer (make-array 0 :adjustable t :fill-pointer 0))
          (wave-of-item (make-hash-table :test #'eq))
          (wave-of-id (make-hash-table :test #'equal)))
     (loop for it in sorted
@@ -884,28 +892,36 @@ Returns (values WAVES EARLIEST-BARRIER)."
                      (aref anc-bits i) (make-array n :element-type 'bit :initial-element 0)))
              (dolist (id (item-produced-ids it))
                (setf (gethash id id->item) it)))
-    (labels ((check-strict-conflicts (item idx)
-             (when strict-par
-               (let ((my-anc (aref anc-bits idx)))
-                 (loop for w across waves do
-                   (dolist (other w)
-                     (let ((oi (gethash other item->idx)))
-                       (when (and (or (null oi) (zerop (sbit my-anc oi)))
-                                  (items-conflict-with-barrier-p item other registry after-world))
-                         (error 'plan-effect-error
-                                :left item :right other
-                                :reason "Conflicting operations inside strict par"))))))))
-           (item-pure-call-p (item)
-             (and (plan-call-p item)
-                  (let ((s (find-op-spec (plan-call-op item) registry)))
-                    (and s (op-pure-p s)))))
-           (find-last-conflict (item min-wave)
-             (unless (item-pure-call-p item)
-               (loop for widx from (1- (length waves)) downto min-wave
-                     for wave-items = (aref waves widx)
-                     when (item-conflicts-with-wave-barrier-p
-                           item wave-items registry after-world)
-                       return widx))))
+    (labels ((item-pure-call-p (item)
+               (and (plan-call-p item)
+                    (let ((s (find-op-spec (plan-call-op item) registry)))
+                      (and s (op-pure-p s)))))
+             (item-read-only-call-p (item)
+               (and (plan-call-p item)
+                    (let ((s (find-op-spec (plan-call-op item) registry)))
+                      (and s (or (op-pure-p s)
+                                 (member (op-spec-effect s) '(:read-fs :read-editor) :test #'eq))))))
+             (check-strict-conflicts (item idx)
+               (when (and strict-par (not (item-pure-call-p item)))
+                 (let ((my-anc (aref anc-bits idx))
+                       (ro-p (item-read-only-call-p item)))
+                   (loop for widx from 0 below (length waves)
+                         when (or (not ro-p) (aref wave-has-writer widx))
+                           do (dolist (other (aref waves widx))
+                                (let ((oi (gethash other item->idx)))
+                                  (when (and (or (null oi) (zerop (sbit my-anc oi)))
+                                             (items-conflict-with-barrier-p item other registry after-world))
+                                    (error 'plan-effect-error
+                                           :left item :right other
+                                           :reason "Conflicting operations inside strict par"))))))))
+             (find-last-conflict (item min-wave)
+               (unless (item-pure-call-p item)
+                 (let ((ro-p (item-read-only-call-p item)))
+                   (loop for widx from (1- (length waves)) downto min-wave
+                         when (or (not ro-p) (aref wave-has-writer widx))
+                           when (item-conflicts-with-wave-barrier-p
+                                 item (aref waves widx) registry after-world)
+                             return widx)))))
       (loop for item in sorted
             for idx from 0
             do (checkpoint)
@@ -950,11 +966,16 @@ Returns (values WAVES EARLIEST-BARRIER)."
                    (when (item-has-unhandled-world-p item registry)
                      (setf earliest-barrier
                            (if earliest-barrier (min earliest-barrier target-wave) target-wave)))
-                   (if (< target-wave (length waves))
-                       (push item (aref waves target-wave))
-                       (progn
-                         (setf target-wave (length waves))
-                         (vector-push-extend (list item) waves)))
+                   (let ((is-writer (not (item-read-only-call-p item))))
+                     (if (< target-wave (length waves))
+                         (progn
+                           (push item (aref waves target-wave))
+                           (when is-writer
+                             (setf (aref wave-has-writer target-wave) t)))
+                         (progn
+                           (setf target-wave (length waves))
+                           (vector-push-extend (list item) waves)
+                           (vector-push-extend is-writer wave-has-writer))))
                    (setf (gethash item wave-of-item) target-wave)
                    (dolist (id (item-produced-ids item))
                      (setf (gethash id wave-of-id) target-wave))))))
