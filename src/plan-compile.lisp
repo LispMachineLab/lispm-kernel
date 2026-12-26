@@ -573,8 +573,12 @@
     ((symbolp val)
      (when charge-fn (funcall charge-fn (+ 2 (length (symbol-name val)))))
      val)
+    ((integerp val)
+     (when charge-fn
+       (funcall charge-fn (+ 2 (ceiling (max 1 (integer-length val)) 3))))
+     val)
     (t
-     (when charge-fn (funcall charge-fn 8))
+     (when charge-fn (funcall charge-fn 24))
      val)))
 
 (defun wire-safe-args (args &optional charge-fn)
@@ -1168,7 +1172,10 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                               :reason (format nil "Compiled plan response exceeds ~D-byte wire budget"
                                               max-bytes)))))))
     (when charge
-      (funcall charge (+ 64 (wire-string-byte-length (compiled-plan-root plan)))))
+      (funcall charge (+ 64
+                         (wire-string-byte-length (compiled-plan-root plan))
+                         (* 16 (length (compiled-plan-effect-row plan)))
+                         (* 16 (length (compiled-plan-stats plan))))))
     (list :root (copy-seq (compiled-plan-root plan))
           :effect-row (copy-list (compiled-plan-effect-row plan))
           :stats (copy-list (compiled-plan-stats plan))

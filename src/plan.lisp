@@ -877,7 +877,7 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
           (error 'plan-syntax-error
                  :form val
                  :reason "REF requires a non-empty string target ID"))
-        (let ((target (first rest))
+        (let ((target (copy-seq (first rest)))
               (tail (rest rest)))
           (cond
             ((null tail) (make-plan-arg-ref target))
