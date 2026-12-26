@@ -1314,13 +1314,19 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
              :reason (format nil "Unknown effect kind ~S" kw)))
     kw))
 
+(defun proper-list-p (x)
+  "Return true when X is a finite proper list (nil or cons chain ending in nil)."
+  (loop for cur = x then (cdr cur)
+        while (consp cur)
+        finally (return (null cur))))
+
 (defun parse-handle-node (sexp tail next-id-fn)
   "Parse `(handle (EFFECT STRATEGY [CONFIG]) BODY)'."
   (unless (= (length tail) 2)
     (error 'plan-syntax-error :form sexp :reason "HANDLE expects (SPEC BODY)"))
   (let ((spec (first tail))
         (body (second tail)))
-    (unless (and (consp spec) (<= 2 (length spec) 3))
+    (unless (and (consp spec) (proper-list-p spec) (<= 2 (length spec) 3))
       (error 'plan-syntax-error
              :form sexp
              :reason "HANDLE spec must be (EFFECT STRATEGY [CONFIG])"))
@@ -1401,8 +1407,8 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
 (defun parse-plan-node (sexp next-id-fn)
   "Parse surface SEXP into a typed `plan-node' using NEXT-ID-FN for call IDs."
   (check-parse-node-budget)
-  (unless (consp sexp)
-    (error 'plan-syntax-error :form sexp :reason "Plan node must be a non-empty list"))
+  (unless (and (consp sexp) (proper-list-p sexp))
+    (error 'plan-syntax-error :form sexp :reason "Plan node must be a non-empty proper list"))
   (let ((head (first sexp))
         (tail (rest sexp)))
     (cond
@@ -1419,7 +1425,7 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
          (error 'plan-syntax-error :form sexp :reason "PURE expects exactly one body form"))
        (make-plan-pure (parse-plan-node (first tail) next-id-fn)))
       ((form-tag-p head "ALLOW")
-       (unless (and (= (length tail) 2) (listp (first tail)))
+       (unless (and (= (length tail) 2) (proper-list-p (first tail)))
          (error 'plan-syntax-error :form sexp :reason "ALLOW expects ((EFFECTS...) BODY)"))
        (let ((effs (canonical-effect-row
                     (mapcar (lambda (e) (parse-effect-keyword e sexp)) (first tail)))))

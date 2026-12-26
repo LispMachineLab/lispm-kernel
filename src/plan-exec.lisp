@@ -1255,7 +1255,6 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
       (let* ((id (plan-ref-id ref))
              (target (plan-ref-target-id ref))
              (val (gethash target by-id)))
-        (record-exec-bytes ctx val)
         (setf (gethash id by-id) val)
         (push id ordered-ids)))
     (let* ((results (loop for id in (nreverse ordered-ids)
