@@ -325,7 +325,9 @@ Preserves `..' segments and defers `~' expansion to the target kernel."
         (and (lispm-kernel-same-host-p runtime base-dir)
              (file-remote-p base-dir)))))
 
-(cl-defun lispm-algebraic-sandbox (&key preset allowed-roots deny-paths
+(cl-defun lispm-algebraic-sandbox (&key preset
+                                        (allowed-roots :unspecified)
+                                        deny-paths
                                         (allow-effects :unspecified)
                                         (stage-writes :unspecified)
                                         world-policy)
@@ -363,10 +365,10 @@ WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
                 (list (format "Sandbox :deny-paths must be a list of strings: %S"
                               deny-paths))))
       (setq out (append out (list :deny-paths (copy-sequence deny-paths)))))
-    (when allowed-roots
-      (unless (and (listp allowed-roots) (cl-every #'stringp allowed-roots))
+    (unless (eq allowed-roots :unspecified)
+      (unless (and (consp allowed-roots) (cl-every #'stringp allowed-roots))
         (signal 'lispm-kernel-plan-error
-                (list (format "Sandbox :allowed-roots must be a list of strings: %S"
+                (list (format "Sandbox :allowed-roots must be a non-empty list of strings: %S"
                               allowed-roots))))
       (setq out (append out (list :allowed-roots (copy-sequence allowed-roots)))))
     out))

@@ -852,7 +852,7 @@ Returns (values VALUE HANDLED-P)."
                    raw-path
                    plan-root))
          (_ (when sandbox
-              (check-algebraic-sandbox-path path sandbox plan-root :search-files)))
+              (check-algebraic-sandbox-path path sandbox nil :search-files)))
          (pattern (getf args :pattern))
          (glob (getf args :glob))
          (case-fold (and (getf args :case-fold) t))
@@ -863,16 +863,17 @@ Returns (values VALUE HANDLED-P)."
                                              pattern err)))))
          (glob-pred (lispm-kernel::make-glob-predicate
                      glob (if (lispm-kernel::searchable-directory-p path) path nil)))
-         (all-files (lispm-kernel::expand-search-entries (list path) glob-pred))
+         (dir-pred (when sandbox
+                     (lambda (d) (algebraic-sandbox-path-allowed-p d sandbox nil))))
+         (all-files (lispm-kernel::expand-search-entries (list path) glob-pred dir-pred))
          (items '())
          (count 0))
-    (declare (ignore _))
     (declare (ignore _) (type fixnum count))
     (dolist (file all-files)
       (when (zerop (logand count 15))
         (checkpoint))
       (incf count)
-      (when (or (null sandbox) (algebraic-sandbox-path-allowed-p file sandbox plan-root))
+      (when (or (null sandbox) (algebraic-sandbox-path-allowed-p file sandbox nil))
         (let ((entry (lispm-kernel::scan-one-file file matcher (* 1024 1024) 200)))
           (when (consp entry)
             (push entry items)))))
@@ -880,12 +881,11 @@ Returns (values VALUE HANDLED-P)."
 
 (defun run-builtin-op (op args &optional ctx)
   "Execute built-in kernel OP on ARGS; return (values VALUE OBSERVED-STAMP)."
-  (let ((sandbox (and ctx (plan-exec-ctx-sandbox ctx)))
-        (plan-root (or (and ctx (plan-exec-ctx-root ctx)) ".")))
+  (let ((sandbox (and ctx (plan-exec-ctx-sandbox ctx))))
     (when (and sandbox (member op '(:read-file :stat-file :list-dir) :test #'eq))
       (let ((p (getf args :path)))
         (when (stringp p)
-          (check-algebraic-sandbox-path p sandbox plan-root op))))
+          (check-algebraic-sandbox-path p sandbox nil op))))
     (case op
       (:echo (values (clone-plan-value (getf args :value)) nil))
       (:read-file (exec-read-file-op args))
@@ -1041,18 +1041,30 @@ Returns (values VALUE HANDLED-P)."
                                (schemas-compatible-p (op-spec-in-schema spec)
                                                      (op-spec-in-schema builtin-spec))))
          (cache-read-active (and use-cache cache (null custom) matches-builtin)))
-    (multiple-value-bind (hval handled-p)
-        (try-apply-effect-handler effective spec ctx root)
-      (when handled-p
-        (unless (value-matches-type-p hval (op-spec-out-type spec))
-          (error 'plan-type-error
-                 :op op
-                 :reason (format nil "Handler result ~A does not match output type ~S of ~S"
-                                 (format-diagnostic-value hval) (op-spec-out-type spec) op)))
-        (record-exec-bytes ctx hval)
-        (return-from execute-single-call (values (plan-call-id effective) hval nil))))
-    (let ((sandbox (and ctx (plan-exec-ctx-sandbox ctx))))
-      (when (and sandbox (eq (op-spec-effect spec) :world))
+    (let* ((sandbox (and ctx (plan-exec-ctx-sandbox ctx)))
+           (eff (op-spec-effect spec))
+           (eff-frame (find eff (plan-call-handlers effective) :key #'first :test #'eq))
+           (mocked-p (and eff-frame (eq (second eff-frame) :mock))))
+      ;; Enforce filesystem path bounds BEFORE applying non-mock handlers (e.g. :stage-patch / :overlay)
+      ;; so dynamic `:ref' paths cannot bypass `:allowed-roots' or `:deny-paths'.
+      (when (and sandbox (member eff '(:read-fs :write-fs) :test #'eq) (not mocked-p))
+        (let* ((raw-p (getf (plan-call-args effective) :path))
+               (p (cond ((stringp raw-p) raw-p)
+                        ((and (null raw-p) (eq op :search-files)) root)
+                        (t nil))))
+          (when (stringp p)
+            (check-algebraic-sandbox-path p sandbox nil op))))
+      (multiple-value-bind (hval handled-p)
+          (try-apply-effect-handler effective spec ctx root)
+        (when handled-p
+          (unless (value-matches-type-p hval (op-spec-out-type spec))
+            (error 'plan-type-error
+                   :op op
+                   :reason (format nil "Handler result ~A does not match output type ~S of ~S"
+                                   (format-diagnostic-value hval) (op-spec-out-type spec) op)))
+          (record-exec-bytes ctx hval)
+          (return-from execute-single-call (values (plan-call-id effective) hval nil))))
+      (when (and sandbox (eq eff :world))
         (ecase (algebraic-sandbox-policy-world-policy sandbox)
           (:deny
            (error 'algebraic-sandbox-error
@@ -1063,20 +1075,19 @@ Returns (values VALUE HANDLED-P)."
                (error 'algebraic-sandbox-error
                       :reason (format nil "World operator ~S requires a sandbox :world-router (fail-closed)" op)))
              (record-exec-attempt ctx)
-             (let ((val (funcall router op (clone-plan-value-for-ctx ctx (plan-call-args effective)) sandbox)))
-               (unless (value-matches-type-p val (op-spec-out-type spec))
-                 (error 'plan-type-error
-                        :op op
-                        :reason (format nil "World router result ~A does not match output type ~S of ~S"
-                                        (format-diagnostic-value val) (op-spec-out-type spec) op)))
-               (record-exec-bytes ctx val)
-               (return-from execute-single-call
-                 (values (plan-call-id effective) (clone-plan-value-for-ctx ctx val) nil)))))
-          (:allow nil)))
-      (when (and sandbox (member (op-spec-effect spec) '(:read-fs :write-fs) :test #'eq))
-        (let ((p (getf (plan-call-args effective) :path)))
-          (when (stringp p)
-            (check-algebraic-sandbox-path p sandbox root op)))))
+             (unwind-protect
+                  (let ((val (funcall router op (clone-plan-value-for-ctx ctx (plan-call-args effective)) sandbox)))
+                    (unless (value-matches-type-p val (op-spec-out-type spec))
+                      (error 'plan-type-error
+                             :op op
+                             :reason (format nil "World router result ~A does not match output type ~S of ~S"
+                                             (format-diagnostic-value val) (op-spec-out-type spec) op)))
+                    (record-exec-bytes ctx val)
+                    (return-from execute-single-call
+                      (values (plan-call-id effective) (clone-plan-value-for-ctx ctx val) nil)))
+               (when cache
+                 (plan-cache-bump-epoch cache)))))
+          (:allow nil))))
     (unless custom
       (unless matches-builtin
         (error 'plan-effect-error
