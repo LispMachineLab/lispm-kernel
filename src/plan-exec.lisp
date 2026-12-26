@@ -729,11 +729,14 @@ Returns (values VALUE HANDLED-P)."
          (st (file-stamp path :follow t)))
     (unless (and st (eq (stamp-kind st) :directory))
       (error 'plan-effect-error :reason (format nil "Cannot list directory: ~A" path)))
-    (let* ((cap (if (and ctx (plan-exec-ctx-max-bytes ctx))
-                    (max 0 (- (plan-exec-ctx-max-bytes ctx)
-                              (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
-                                (plan-exec-ctx-acc-bytes ctx))))
+    (let* ((budget-target (and ctx (or (plan-exec-ctx-budget-owner ctx) ctx)))
+           (shared-cap (and budget-target (plan-exec-ctx-max-bytes budget-target)))
+           (cap (if shared-cap
+                    (max 0 (- shared-cap
+                              (sb-thread:with-mutex ((plan-exec-ctx-lock budget-target))
+                                (plan-exec-ctx-acc-bytes budget-target))))
                     *plan-max-wire-bytes*))
+           (reserved 0)
            (directory (handler-case (sb-posix:opendir path)
                         ((or sb-posix:syscall-error file-error sb-int:character-encoding-error)
                          () nil))))
@@ -744,28 +747,45 @@ Returns (values VALUE HANDLED-P)."
                  (count 0)
                  (est-bytes 2))
              (declare (type fixnum count))
-             (loop
-               (when (zerop (logand count 255))
-                 (checkpoint))
-               (let ((entry (handler-case (sb-posix:readdir directory)
-                              (sb-posix:syscall-error (err)
-                                (error 'plan-effect-error
-                                       :reason (format nil "Failed reading directory ~A: ~A" path err))))))
-                 (when (or (null entry) (sb-alien:null-alien entry))
-                   (return))
-                 (incf count)
-                 (let ((name (handler-case (sb-posix:dirent-name entry)
-                               ((or sb-int:character-decoding-error sb-posix:syscall-error) (err)
-                                 (error 'plan-effect-error
-                                        :reason (format nil "Undecodable entry in directory ~A: ~A"
-                                                        path err))))))
-                   (when (and name (string/= name ".") (string/= name ".."))
-                     (incf est-bytes (+ 1 (estimate-string-wire-bytes name cap)))
-                     (when (> est-bytes cap)
-                       (error 'plan-budget-error
-                              :reason (format nil "Directory listing exceeds ~D-byte wire budget" cap)))
-                     (push name names)))))
-             (values (sort names #'string<) st))
+             (flet ((reserve-delta (delta)
+                      (when (and shared-cap (plusp delta))
+                        (sb-thread:with-mutex ((plan-exec-ctx-lock budget-target))
+                          (when (> (+ (plan-exec-ctx-acc-bytes budget-target) delta) shared-cap)
+                            (error 'plan-budget-error
+                                   :reason (format nil "Directory listing exceeds ~D-byte wire budget" shared-cap)))
+                          (incf (plan-exec-ctx-acc-bytes budget-target) delta)
+                          (incf reserved delta)))))
+               (loop
+                 (when (zerop (logand count 255))
+                   (checkpoint))
+                 (let ((entry (handler-case (sb-posix:readdir directory)
+                                (sb-posix:syscall-error (err)
+                                  (error 'plan-effect-error
+                                         :reason (format nil "Failed reading directory ~A: ~A" path err))))))
+                   (when (or (null entry) (sb-alien:null-alien entry))
+                     (return))
+                   (incf count)
+                   (let ((name (handler-case (sb-posix:dirent-name entry)
+                                 ((or sb-int:character-decoding-error sb-posix:syscall-error) (err)
+                                   (error 'plan-effect-error
+                                          :reason (format nil "Undecodable entry in directory ~A: ~A"
+                                                          path err))))))
+                     (when (and name (string/= name ".") (string/= name ".."))
+                       (incf est-bytes (+ 1 (estimate-string-wire-bytes name (or shared-cap cap))))
+                       (when (> est-bytes cap)
+                         (error 'plan-budget-error
+                                :reason (format nil "Directory listing exceeds ~D-byte wire budget"
+                                                (or shared-cap cap))))
+                       (when (>= (- est-bytes reserved) 4096)
+                         (reserve-delta (- est-bytes reserved)))
+                       (push name names)))))
+               (when (> est-bytes reserved)
+                 (reserve-delta (- est-bytes reserved)))
+               (values (sort names #'string<) st)))
+        (when (and budget-target (plusp reserved))
+          (sb-thread:with-mutex ((plan-exec-ctx-lock budget-target))
+            (setf (plan-exec-ctx-acc-bytes budget-target)
+                  (max 0 (- (plan-exec-ctx-acc-bytes budget-target) reserved)))))
         (sb-posix:closedir directory)))))
 
 (defun run-builtin-op (op args &optional ctx)

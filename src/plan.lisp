@@ -900,6 +900,10 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
 (defparameter *plan-max-clone-depth* 64
   "Maximum nesting depth allowed in `clone-plan-value' (aligned with wire depth limit).")
 
+(defun string-storage-bytes (s)
+  "Return approximate heap byte size of string S (1 byte/char for base-string, 4 for general string)."
+  (* (length s) (if (typep s 'base-string) 1 4)))
+
 (defun clone-plan-value (datum &key (max-nodes *plan-max-clone-nodes*)
                                     (max-bytes *plan-max-clone-bytes*)
                                     (max-depth *plan-max-clone-depth*))
@@ -909,7 +913,7 @@ when expanding shared structure exceeds MAX-NODES, MAX-BYTES, or MAX-DEPTH.
 Traverses list tails iteratively so flat lists do not consume stack proportional to length."
   (cond
     ((stringp datum)
-     (when (and max-bytes (> (length datum) max-bytes))
+     (when (and max-bytes (> (string-storage-bytes datum) max-bytes))
        (error 'plan-budget-error
               :reason (format nil "Plan value string exceeds ~D-byte clone budget" max-bytes)))
      (copy-seq datum))
@@ -931,7 +935,7 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                            :reason (format nil "Plan value nesting exceeds maximum depth ~D" max-depth)))
                   (cond
                     ((stringp x)
-                     (charge 1 (+ 16 (length x)))
+                     (charge 1 (+ 16 (string-storage-bytes x)))
                      (copy-seq x))
                     ((vectorp x)
                      (when (gethash x active)
