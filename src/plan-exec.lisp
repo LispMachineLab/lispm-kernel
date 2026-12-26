@@ -348,6 +348,7 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
   (lock (sb-thread:make-mutex :name "plan-exec-ctx") :read-only t)
   (staged-patches '() :type list)
   (max-bytes nil :type (or null (integer 1)) :read-only t)
+  (max-clone-bytes *plan-max-clone-bytes* :type (integer 1) :read-only t)
   (budget-owner nil :type (or null plan-exec-ctx) :read-only t)
   (overlay-owner nil :type (or null plan-exec-ctx) :read-only t)
   (plist-indexes (make-hash-table :test #'eq) :type hash-table :read-only t)
@@ -886,8 +887,8 @@ Returns (values VALUE HANDLED-P)."
   "Clone DATUM while atomically charging copied bytes against CTX's execution-wide clone budget."
   (if (null ctx)
       (clone-plan-value datum)
-      (let ((target (or (plan-exec-ctx-overlay-owner ctx) ctx))
-            (cap *plan-max-clone-bytes*))
+      (let* ((target (or (plan-exec-ctx-overlay-owner ctx) ctx))
+             (cap (plan-exec-ctx-max-clone-bytes target)))
         (sb-thread:with-mutex ((plan-exec-ctx-lock target))
           (let* ((remaining (max 0 (- cap (plan-exec-ctx-clone-bytes target))))
                  (*plan-clone-budget-bytes* (list remaining)))
