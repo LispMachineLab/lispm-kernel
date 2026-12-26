@@ -883,27 +883,19 @@ Returns (values VALUE HANDLED-P)."
           (values v found-p t)))))
 
 (defun clone-plan-value-for-ctx (ctx datum)
-  "Clone DATUM while charging only bytes actually copied against CTX's execution-wide clone budget."
+  "Clone DATUM while atomically charging copied bytes against CTX's execution-wide clone budget."
   (if (null ctx)
       (clone-plan-value datum)
-      (let* ((target (or (plan-exec-ctx-overlay-owner ctx) ctx))
-             (cap *plan-max-clone-bytes*)
-             (remaining (sb-thread:with-mutex ((plan-exec-ctx-lock target))
-                          (max 0 (- cap (plan-exec-ctx-clone-bytes target))))))
-        (when (zerop remaining)
-          (error 'plan-budget-error
-                 :reason (format nil "Plan execution clone budget (~D bytes) exceeded" cap)))
-        (let* ((*plan-clone-budget-bytes* (list remaining))
-               (cloned (clone-plan-value datum :max-bytes remaining))
-               (used (max 0 (- remaining (car *plan-clone-budget-bytes*)))))
-          (when (plusp used)
-            (sb-thread:with-mutex ((plan-exec-ctx-lock target))
-              (let ((next (+ (plan-exec-ctx-clone-bytes target) used)))
-                (when (> next cap)
-                  (error 'plan-budget-error
-                         :reason (format nil "Plan execution clone budget (~D bytes) exceeded" cap)))
-                (setf (plan-exec-ctx-clone-bytes target) next))))
-          cloned))))
+      (let ((target (or (plan-exec-ctx-overlay-owner ctx) ctx))
+            (cap *plan-max-clone-bytes*))
+        (sb-thread:with-mutex ((plan-exec-ctx-lock target))
+          (let* ((remaining (max 0 (- cap (plan-exec-ctx-clone-bytes target))))
+                 (*plan-clone-budget-bytes* (list remaining)))
+            (unwind-protect
+                 (clone-plan-value datum :max-bytes remaining)
+              (let ((used (max 0 (- remaining (car *plan-clone-budget-bytes*)))))
+                (when (plusp used)
+                  (incf (plan-exec-ctx-clone-bytes target) used)))))))))
 
 (defun resolve-plan-call (call by-id root registry &optional ctx)
   "Resolve `plan-arg-ref' values in CALL from BY-ID, validate types, and normalize new paths."
