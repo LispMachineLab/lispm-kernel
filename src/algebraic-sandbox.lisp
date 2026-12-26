@@ -1,0 +1,354 @@
+;;;; algebraic-sandbox.lisp --- Algebraic Sandbox: capability & path isolation
+
+;; Copyright (C) 2026  Ryan.K
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU Affero General Public License as published
+;; by the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+;;
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU Affero General Public License for more details.
+;;
+;; You should have received a copy of the GNU Affero General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+;;;
+;;; First-class algebraic sandbox policy for `lispm-kernel/plan':
+;;;   - `:allow-effects'  static capability ceiling against the compiled effect row
+;;;   - `:allowed-roots'  symlink-aware directory containment for all FS ops
+;;;   - `:deny-paths'     symlink-aware denylist checked at compile & runtime
+;;;   - `:stage-writes'   auto-wraps `:write-fs' in `:stage-patch' (zero disk writes)
+;;;
+;;; Violations signal `plan-sandbox-error' (a non-recoverable subclass of
+;;; `plan-effect-error') before execution and again at runtime for TOCTOU
+;;; and dynamic-argument safety.
+
+(in-package #:lispm-kernel/plan)
+
+;;;; Condition & Policy Struct
+
+(define-condition algebraic-sandbox-error (plan-effect-error)
+  ()
+  (:report (lambda (c stream)
+             (format stream "Algebraic sandbox error: ~A" (plan-error-reason c))))
+  (:documentation "Signaled when an execution violates its algebraic sandbox policy."))
+
+(defstruct (algebraic-sandbox-policy
+            (:constructor %make-algebraic-sandbox-policy
+                          (&key allowed-roots deny-paths allow-effects allow-effects-p
+                                stage-writes (world-policy :route) world-router))
+            (:copier nil))
+  "Immutable normalized Algebraic Sandbox policy for compilation and execution."
+  (allowed-roots nil :type list :read-only t)
+  (deny-paths nil :type list :read-only t)
+  (allow-effects nil :type list :read-only t)
+  (allow-effects-p nil :type boolean :read-only t)
+  (stage-writes nil :type boolean :read-only t)
+  (world-policy :route :type keyword :read-only t)
+  (world-router nil :type (or null function) :read-only t))
+
+(defun sandbox-proper-list-p (obj)
+  "Return T when OBJ is a finite proper list (non-circular, NIL-terminated)."
+  (loop for slow = obj then (cdr slow)
+        for fast = obj then (cddr fast)
+        do (cond
+             ((null fast) (return t))
+             ((not (consp fast)) (return nil))
+             ((null (cdr fast)) (return t))
+             ((not (consp (cdr fast))) (return nil))
+             ((eq slow (cddr fast)) (return nil)))))
+
+;;;; Symlink-aware Canonical Path Resolution
+
+(defun strip-trailing-slashes (path)
+  "Remove redundant trailing slashes from PATH while preserving \"/\"."
+  (let ((end (length path)))
+    (loop while (and (> end 1) (char= (char path (1- end)) #\/))
+          do (decf end))
+    (if (= end (length path)) path (subseq path 0 end))))
+
+(defun split-path-parent (path)
+  "Return (values PARENT BASE) for absolute PATH, or (values NIL PATH) for \"/\"."
+  (let* ((clean (strip-trailing-slashes path))
+         (slash (position #\/ clean :from-end t)))
+    (cond
+      ((or (null slash) (string= clean "/")) (values nil "/"))
+      ((zerop slash) (values "/" (subseq clean 1)))
+      (t (values (subseq clean 0 slash) (subseq clean (1+ slash)))))))
+
+(defun try-realpath (path)
+  "Return symlink-resolved POSIX realpath for existing PATH, or NIL."
+  (handler-case
+      (let ((resolved (probe-file path)))
+        (when resolved
+          (strip-trailing-slashes (namestring resolved))))
+    ((or file-error sb-posix:syscall-error sb-int:character-encoding-error) () nil)))
+
+(defun resolve-sandbox-path (path &optional (root "."))
+  "Resolve PATH against ROOT with `..', `~', and existing symlink ancestors resolved."
+  (let* ((norm (strip-trailing-slashes
+                (normalize-plan-path (or root ".") path :collapse-dotdot t :expand-home t)))
+         (direct (try-realpath norm)))
+    (if direct
+        direct
+        ;; Walk up to deepest existing ancestor so non-existent targets cannot
+        ;; escape via a symlinked parent directory.
+        (let ((cur norm)
+              (suffix '()))
+          (loop
+            (multiple-value-bind (parent base) (split-path-parent cur)
+              (unless parent
+                (return norm))
+              (push base suffix)
+              (let ((ancestor (try-realpath parent)))
+                (when ancestor
+                  (return
+                    (strip-trailing-slashes
+                     (reduce (lambda (acc seg)
+                               (if (string= acc "/")
+                                   (concatenate 'string "/" seg)
+                                   (concatenate 'string acc "/" seg)))
+                             suffix
+                             :initial-value ancestor)))))
+              (setf cur parent)))))))
+
+(defun path-within-prefix-p (path prefix)
+  "Return T when canonical PATH equals PREFIX or lies strictly under directory PREFIX."
+  (let ((plen (length prefix))
+        (len (length path)))
+    (cond
+      ((string= prefix "/") (and (> len 0) (char= (char path 0) #\/)))
+      ((= len plen) (string= path prefix))
+      ((> len plen)
+       (and (string= path prefix :end1 plen)
+            (char= (char path plen) #\/)))
+      (t nil))))
+
+;;;; Policy Parsing & Surface Wrapping
+
+(defun validate-sandbox-path-list (field value root)
+  "Validate FIELD as a proper list of non-empty path strings and resolve each against ROOT."
+  (unless (and (listp value) (sandbox-proper-list-p value))
+    (error 'plan-validation-error
+           :reason (format nil "Sandbox ~S must be a proper list of path strings, got ~A"
+                           field (format-diagnostic-value value))))
+  (mapcar (lambda (entry)
+            (unless (and (stringp entry) (plusp (length entry)))
+              (error 'plan-validation-error
+                     :reason (format nil "Sandbox ~S entry must be a non-empty string, got ~A"
+                                     field (format-diagnostic-value entry))))
+            (resolve-sandbox-path entry root))
+          value))
+
+(defun validate-sandbox-effects (value)
+  "Validate `:allow-effects' as a proper list of `effect-kind' keywords."
+  (unless (and (listp value) (sandbox-proper-list-p value))
+    (error 'plan-validation-error
+           :reason (format nil "Sandbox :allow-effects must be a proper list of effect keywords, got ~A"
+                           (format-diagnostic-value value))))
+  (dolist (eff value)
+    (unless (typep eff 'effect-kind)
+      (error 'plan-validation-error
+             :reason (format nil "Unknown sandbox effect keyword ~A"
+                             (format-diagnostic-value eff)))))
+  (copy-list value))
+
+(defun validate-world-policy (value)
+  "Validate `:world-policy' as one of `:route', `:deny', or `:allow'."
+  (unless (member value '(:route :deny :allow) :test #'eq)
+    (error 'plan-validation-error
+           :reason (format nil "Sandbox :world-policy must be :route, :deny, or :allow, got ~A"
+                           (format-diagnostic-value value))))
+  value)
+
+(defun make-algebraic-sandbox (&key (root ".") preset allowed-roots deny-paths
+                                    (allow-effects nil allow-effects-p)
+                                    (stage-writes nil stage-writes-p)
+                                    (world-policy :route world-policy-p)
+                                    world-router)
+  "Construct an immutable normalized `algebraic-sandbox-policy' relative to ROOT.
+Optional PRESET is one of `:read-only', `:staged', or `:workspace':
+  `:read-only'  - `:allow-effects' (:read-fs), `:allowed-roots' (ROOT), `:world-policy' :deny
+  `:staged'     - `:allow-effects' (:read-fs), `:stage-writes' T, `:allowed-roots' (ROOT), `:world-policy' :deny
+  `:workspace'  - `:allow-effects' (:read-fs :write-fs :world), `:allowed-roots' (ROOT), `:world-policy' :route
+Explicit keyword arguments override preset defaults.  When `:world-policy' is
+`:route' (the default), `:world' calls are routed through WORLD-ROUTER (e.g.
+an OS sandbox such as `lispm-sandbox'), failing closed with `algebraic-sandbox-error'
+if no router is registered."
+  (let ((eff-roots allowed-roots)
+        (eff-denies deny-paths)
+        (eff-effects allow-effects)
+        (eff-effects-p allow-effects-p)
+        (eff-stage stage-writes)
+        (eff-world (if world-policy-p (validate-world-policy world-policy) :route)))
+    (when preset
+      (case preset
+        (:read-only
+         (unless eff-roots (setf eff-roots (list root)))
+         (unless eff-effects-p (setf eff-effects '(:read-fs) eff-effects-p t))
+         (unless world-policy-p (setf eff-world :deny)))
+        (:staged
+         (unless eff-roots (setf eff-roots (list root)))
+         (unless eff-effects-p (setf eff-effects '(:read-fs) eff-effects-p t))
+         (unless stage-writes-p (setf eff-stage t))
+         (unless world-policy-p (setf eff-world :deny)))
+        (:workspace
+         (unless eff-roots (setf eff-roots (list root)))
+         (unless eff-effects-p (setf eff-effects '(:read-fs :write-fs :world) eff-effects-p t))
+         (unless world-policy-p (setf eff-world :route)))
+        (otherwise
+         (error 'plan-validation-error
+                :reason (format nil "Unknown sandbox :preset ~A (expected :read-only, :staged, or :workspace)"
+                                (format-diagnostic-value preset))))))
+    (when (and world-router (not (functionp world-router)))
+      (error 'plan-validation-error
+             :reason "Sandbox :world-router must be a function or NIL"))
+    (let ((roots (when eff-roots
+                   (validate-sandbox-path-list :allowed-roots eff-roots root)))
+          (denies (when eff-denies
+                    (validate-sandbox-path-list :deny-paths eff-denies root)))
+          (effs (when eff-effects-p
+                  (validate-sandbox-effects eff-effects))))
+      (%make-algebraic-sandbox-policy :allowed-roots roots
+                                      :deny-paths denies
+                                      :allow-effects effs
+                                      :allow-effects-p (and eff-effects-p t)
+                                      :stage-writes (and eff-stage t)
+                                      :world-policy eff-world
+                                      :world-router world-router))))
+
+(defun parse-algebraic-sandbox (spec &optional (root "."))
+  "Parse wire plist SPEC, preset keyword, or existing `algebraic-sandbox-policy', or NIL."
+  (cond
+    ((null spec) nil)
+    ((algebraic-sandbox-policy-p spec) spec)
+    ((keywordp spec)
+     (make-algebraic-sandbox :root root :preset spec))
+    (t
+     (unless (valid-plist-p spec)
+       (error 'plan-validation-error
+              :reason (format nil "Invalid :sandbox specification: ~A"
+                              (format-diagnostic-value spec))))
+     (let ((preset nil)
+           (allowed-roots nil)
+           (allowed-roots-p nil)
+           (deny-paths nil)
+           (allow-effects nil)
+           (allow-effects-p nil)
+           (stage-writes nil)
+           (stage-writes-p nil)
+           (world-policy :route)
+           (world-policy-p nil))
+       (loop for (k v) on spec by #'cddr do
+         (case k
+           (:preset (setf preset v))
+           (:allowed-roots (setf allowed-roots v allowed-roots-p t))
+           (:deny-paths (setf deny-paths v))
+           (:allow-effects (setf allow-effects v allow-effects-p t))
+           (:stage-writes (setf stage-writes (and v t) stage-writes-p t))
+           (:world-policy (setf world-policy v world-policy-p t))
+           (otherwise
+            (error 'plan-validation-error
+                   :reason (format nil "Unknown :sandbox option ~S" k)))))
+       (when (and allowed-roots-p (null allowed-roots))
+         (error 'plan-validation-error
+                :reason "Sandbox :allowed-roots must not be empty when specified"))
+       (apply #'make-algebraic-sandbox
+              :root root
+              (append (when preset (list :preset preset))
+                      (when allowed-roots-p (list :allowed-roots allowed-roots))
+                      (when deny-paths (list :deny-paths deny-paths))
+                      (when allow-effects-p (list :allow-effects allow-effects))
+                      (when stage-writes-p (list :stage-writes stage-writes))
+                      (when world-policy-p (list :world-policy world-policy))))))))
+
+(defun apply-algebraic-sandbox-wrapper (plan policy)
+  "When POLICY sets `:stage-writes', wrap surface PLAN in `(handle (:write-fs :stage-patch) PLAN)'."
+  (if (and policy (algebraic-sandbox-policy-stage-writes policy))
+      (list 'handle '(:write-fs :stage-patch) plan)
+      plan))
+
+;;;; Path Checking & Compile-time Verification
+
+(defun algebraic-sandbox-path-allowed-p (path policy &optional (root "."))
+  "Return T when PATH satisfies POLICY's `:allowed-roots' and `:deny-paths'."
+  (if (null policy)
+      t
+      (let* ((resolved (resolve-sandbox-path path root))
+             (roots (algebraic-sandbox-policy-allowed-roots policy))
+             (denies (algebraic-sandbox-policy-deny-paths policy)))
+        (and (or (null roots)
+                 (some (lambda (r) (path-within-prefix-p resolved r)) roots))
+             (not (some (lambda (d) (path-within-prefix-p resolved d)) denies))))))
+
+(defun check-algebraic-sandbox-path (path policy &optional (root ".") op)
+  "Validate PATH against POLICY, signaling `algebraic-sandbox-error' on denial.
+Returns the symlink-resolved canonical path string."
+  (if (null policy)
+      path
+      (let* ((resolved (resolve-sandbox-path path root))
+             (roots (algebraic-sandbox-policy-allowed-roots policy))
+             (denies (algebraic-sandbox-policy-deny-paths policy)))
+        (when (and roots (not (some (lambda (r) (path-within-prefix-p resolved r)) roots)))
+          (error 'algebraic-sandbox-error
+                 :reason (format nil "Path ~S~@[ in ~S~] escapes sandbox :allowed-roots ~S"
+                                 resolved op roots)))
+        (when (some (lambda (d) (path-within-prefix-p resolved d)) denies)
+          (error 'algebraic-sandbox-error
+                 :reason (format nil "Path ~S~@[ in ~S~] is denied by sandbox :deny-paths"
+                                 resolved op)))
+        resolved)))
+
+(defun verify-algebraic-sandbox (compiled policy)
+  "Statically verify COMPILED plan against POLICY's effect ceiling and filesystem bounds."
+  (when policy
+    (let ((reg (or (compiled-plan-registry compiled) *builtin-op-registry*))
+          (plan-root (compiled-plan-root compiled)))
+      (when (algebraic-sandbox-policy-allow-effects-p policy)
+        (let* ((row (compiled-plan-effect-row compiled))
+               (allowed (algebraic-sandbox-policy-allow-effects policy))
+               (excess (remove-if (lambda (e) (member e allowed :test #'eq)) row)))
+          (when excess
+            (error 'algebraic-sandbox-error
+                   :reason (format nil "Plan effects ~S exceed sandbox :allow-effects ~S"
+                                   excess allowed)))))
+      (when (and (member :world (compiled-plan-effect-row compiled) :test #'eq)
+                 (eq (algebraic-sandbox-policy-world-policy policy) :deny))
+        (error 'algebraic-sandbox-error
+               :reason "Plan uses :world effect which is denied by sandbox :world-policy :deny"))
+      (labels ((check-compiled (cp)
+                 (dolist (wave (compiled-plan-waves cp))
+                   (dolist (item (plan-wave-items wave))
+                     (cond
+                       ((plan-retry-p item)
+                        (when (plan-retry-compiled-body item)
+                          (check-compiled (plan-retry-compiled-body item))))
+                       ((plan-fallback-p item)
+                        (when (plan-fallback-compiled-primary item)
+                          (check-compiled (plan-fallback-compiled-primary item)))
+                        (when (plan-fallback-compiled-backup item)
+                          (check-compiled (plan-fallback-compiled-backup item))))
+                       (t
+                        (dolist (leaf (item-leaf-calls item))
+                          (let* ((op (plan-call-op leaf))
+                                 (spec (find-op-spec op reg))
+                                 (eff (and spec (op-spec-effect spec)))
+                                 (frame (and eff (find eff (plan-call-handlers leaf)
+                                                       :key #'first :test #'eq)))
+                                 (mocked-p (and frame (eq (second frame) :mock))))
+                            (when (and (member eff '(:read-fs :write-fs) :test #'eq)
+                                       (not mocked-p))
+                              (let* ((raw-path (getf (plan-call-args leaf) :path))
+                                     (eff-path (cond
+                                                 ((stringp raw-path) raw-path)
+                                                 ((eq op :search-files) plan-root)
+                                                 (t nil))))
+                                (when eff-path
+                                  (check-algebraic-sandbox-path eff-path policy plan-root op))))))))))))
+        (check-compiled compiled))))
+  compiled)
