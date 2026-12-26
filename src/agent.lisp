@@ -819,9 +819,15 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
   "Find uniquely matching validated reply plist in ITEMS for call CID.
 Rejects inconsistent `(:key :call-id)' pairs and ambiguous duplicate replies."
   (flet ((complete-reply-p (e)
-           (and (agent-valid-plist-p e)
-                (agent-plist-member-p e :status)
-                (agent-plist-member-p e :result))))
+           (when (agent-valid-plist-p e)
+             (let ((key-n 0) (cid-n 0) (status-n 0) (res-n 0))
+               (loop for (k nil) on e by #'cddr
+                     do (case k
+                          (:key (incf key-n))
+                          (:call-id (incf cid-n))
+                          (:status (incf status-n))
+                          (:result (incf res-n))))
+               (and (<= key-n 1) (<= cid-n 1) (= status-n 1) (= res-n 1))))))
     (let ((by-key '())
           (by-wire '()))
       (dolist (e items)

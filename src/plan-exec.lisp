@@ -98,21 +98,23 @@
 When EXPECTED-EPOCH is non-nil, skip insertion if CACHE's epoch advanced during the read."
   (let ((ebytes (cache-entry-bytes entry)))
     (unless (> ebytes *plan-cache-max-item-bytes*)
-      (let ((stored-key (clone-cache-value key)))
-        (sb-thread:with-mutex ((plan-cache-lock cache))
-          (when (or (null expected-epoch)
-                    (eql (plan-cache-epoch cache) expected-epoch))
-            (let* ((tbl (plan-cache-entries cache))
-                   (old (gethash stored-key tbl)))
-              (when old
-                (setf (plan-cache-bytes cache)
-                      (max 0 (- (plan-cache-bytes cache) (cache-entry-bytes old)))))
-              (when (or (and (>= (hash-table-count tbl) *plan-cache-max-entries*) (null old))
-                        (> (+ (plan-cache-bytes cache) ebytes) *plan-cache-max-bytes*))
-                (clrhash tbl)
-                (setf (plan-cache-bytes cache) 0))
-              (setf (gethash stored-key tbl) entry)
-              (incf (plan-cache-bytes cache) ebytes))))))))
+      (let ((stored-key (handler-case (clone-cache-value key)
+                          (plan-budget-error () nil))))
+        (when (or stored-key (null key))
+          (sb-thread:with-mutex ((plan-cache-lock cache))
+            (when (or (null expected-epoch)
+                      (eql (plan-cache-epoch cache) expected-epoch))
+              (let* ((tbl (plan-cache-entries cache))
+                     (old (gethash stored-key tbl)))
+                (when old
+                  (setf (plan-cache-bytes cache)
+                        (max 0 (- (plan-cache-bytes cache) (cache-entry-bytes old)))))
+                (when (or (and (>= (hash-table-count tbl) *plan-cache-max-entries*) (null old))
+                          (> (+ (plan-cache-bytes cache) ebytes) *plan-cache-max-bytes*))
+                  (clrhash tbl)
+                  (setf (plan-cache-bytes cache) 0))
+                (setf (gethash stored-key tbl) entry)
+                (incf (plan-cache-bytes cache) ebytes)))))))))
 
 (defun plan-cache-evict-if-same (cache key entry)
   "Remove KEY from CACHE only if it still maps to ENTRY."
@@ -214,14 +216,16 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
         (let ((ebytes (+ (estimate-datum-bytes ckey *plan-cache-max-item-bytes*)
                          (estimate-datum-bytes value *plan-cache-max-item-bytes*))))
           (unless (> ebytes *plan-cache-max-item-bytes*)
-            (let ((ep (or read-epoch
-                          (sb-thread:with-mutex ((plan-cache-lock cache))
-                            (plan-cache-epoch cache))))
-                  (stored (clone-cache-value value)))
-              (plan-cache-store-entry
-               cache ckey
-               (make-cache-entry stored st ep ebytes)
-               read-epoch)))))))
+            (handler-case
+                (let ((ep (or read-epoch
+                              (sb-thread:with-mutex ((plan-cache-lock cache))
+                                (plan-cache-epoch cache))))
+                      (stored (clone-cache-value value)))
+                  (plan-cache-store-entry
+                   cache ckey
+                   (make-cache-entry stored st ep ebytes)
+                   read-epoch))
+              (plan-budget-error () nil)))))))
   value)
 
 (defvar *kernel-plan-cache* (make-plan-cache)
@@ -259,14 +263,16 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
       (let ((ebytes (+ (estimate-datum-bytes key *plan-cache-max-item-bytes*)
                        (estimate-datum-bytes value *plan-cache-max-item-bytes*))))
         (unless (> ebytes *plan-cache-max-item-bytes*)
-          (let ((ep (or read-epoch
-                        (sb-thread:with-mutex ((plan-cache-lock cache))
-                          (plan-cache-epoch cache))))
-                (stored (clone-cache-value value)))
-            (plan-cache-store-entry
-             cache key
-             (make-cache-entry stored stamp ep ebytes)
-             read-epoch))))))
+          (handler-case
+              (let ((ep (or read-epoch
+                            (sb-thread:with-mutex ((plan-cache-lock cache))
+                              (plan-cache-epoch cache))))
+                    (stored (clone-cache-value value)))
+                (plan-cache-store-entry
+                 cache key
+                 (make-cache-entry stored stamp ep ebytes)
+                 read-epoch))
+            (plan-budget-error () nil))))))
   value)
 
 (defun plan-cache-invalidate-kernel-path (path)
@@ -788,17 +794,16 @@ Returns (values VALUE HANDLED-P)."
         tbl)))
 
 (defun lookup-plist-field (ctx val fld)
-  "Return (values VALUE FOUND-P VALID-PLIST-P) for FLD in VAL, caching per-producer index on CTX."
-  (let* ((owner (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx)))
-         (idx (if owner
-                  (sb-thread:with-mutex ((plan-exec-ctx-lock owner))
-                    (multiple-value-bind (hit found-p)
-                        (gethash val (plan-exec-ctx-plist-indexes owner))
-                      (if found-p
-                          hit
-                          (setf (gethash val (plan-exec-ctx-plist-indexes owner))
-                                (build-plist-field-index val)))))
-                  (build-plist-field-index val))))
+  "Return (values VALUE FOUND-P VALID-PLIST-P) for FLD in VAL, caching per-branch index on CTX."
+  (let ((idx (if ctx
+                 (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+                   (multiple-value-bind (hit found-p)
+                       (gethash val (plan-exec-ctx-plist-indexes ctx))
+                     (if found-p
+                         hit
+                         (setf (gethash val (plan-exec-ctx-plist-indexes ctx))
+                               (build-plist-field-index val)))))
+                 (build-plist-field-index val))))
     (if (eq idx :invalid)
         (values nil nil nil)
         (multiple-value-bind (v found-p) (gethash fld idx)
