@@ -247,10 +247,11 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
 (defun plan-cache-get-file (key path &optional (cache *kernel-plan-cache*))
   "Look up KEY in CACHE validated against PATH's current `file-stamp' and epoch outside lock.
 Returns (values VALUE HIT-P)."
-  (let ((entry nil)
+  (let ((ckey (canonical-key-value key))
+        (entry nil)
         (cur-epoch 0))
     (sb-thread:with-mutex ((plan-cache-lock cache))
-      (setf entry (gethash key (plan-cache-entries cache))
+      (setf entry (gethash ckey (plan-cache-entries cache))
             cur-epoch (plan-cache-epoch cache)))
     (when (and entry (cache-entry-stamp entry))
       (let ((cur (and (eql (cache-entry-epoch entry) cur-epoch)
@@ -260,15 +261,16 @@ Returns (values VALUE HIT-P)."
                  (stamp-safe-for-reuse-p cur path (cache-entry-value entry)))
             (values (clone-cache-value (cache-entry-value entry)) t)
             (progn
-              (plan-cache-evict-if-same cache key entry)
+              (plan-cache-evict-if-same cache ckey entry)
               (values nil nil)))))))
 
 (defun plan-cache-put-file (key path stamp value &optional cache (read-epoch nil))
   "Store VALUE for KEY in CACHE validated by file STAMP of PATH.
 When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the read started."
-  (let ((cache (or cache *kernel-plan-cache*)))
+  (let ((cache (or cache *kernel-plan-cache*))
+        (ckey (canonical-key-value key)))
     (when (stamp-safe-for-reuse-p stamp path value)
-      (let ((ebytes (+ (estimate-datum-storage-bytes key *plan-cache-max-item-bytes*)
+      (let ((ebytes (+ (estimate-datum-storage-bytes ckey *plan-cache-max-item-bytes*)
                        (estimate-datum-storage-bytes value *plan-cache-max-item-bytes*))))
         (unless (> ebytes *plan-cache-max-item-bytes*)
           (handler-case
@@ -277,7 +279,7 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
                               (plan-cache-epoch cache))))
                     (stored (clone-cache-value value)))
                 (plan-cache-store-entry
-                 cache key
+                 cache ckey
                  (make-cache-entry stored stamp ep ebytes)
                  read-epoch))
             (plan-budget-error () nil))))))
@@ -892,7 +894,11 @@ Returns (values VALUE HANDLED-P)."
                  (builtin-res-fn-p (or (eq res-fn #'path-resource)
                                        (eq res-fn #'dir-resource)
                                        (eq res-fn #'buffer-resource)))
-                 (resource (if res-fn (funcall res-fn canon-args (if builtin-res-fn-p "." root)) :all)))
+                 (resource (if res-fn
+                               (funcall res-fn
+                                        (if builtin-res-fn-p canon-args (clone-plan-value canon-args))
+                                        (if builtin-res-fn-p "." root))
+                               :all)))
             (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
                             :canonical-key nil
                             :resource resource
