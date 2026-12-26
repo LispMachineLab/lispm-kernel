@@ -63,6 +63,10 @@
   "Functions that free what jobs keep between requests, called when Emacs
 sends (clear-caches).")
 
+(defparameter *experimental-plan* nil
+  "When non-nil, enable experimental algebraic Plan IR jobs, stamp-cached
+`read-file-range', and opt-in `P_agents' algebraic wave scheduling.")
+
 (defvar *background-stoppers* '()
   "Functions that stop lazy process-wide helper threads before image save or REPL teardown.")
 

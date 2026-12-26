@@ -77,6 +77,16 @@ It gives way to typing after them; one callback can take longer."
 The kernel is asked to cancel it.  Nil waits for ever."
   :type '(choice (const :tag "Never" nil) number))
 
+(defcustom lispm-kernel-experimental-plan nil
+  "When non-nil, enable experimental Plan IR via environment for local kernels.
+This opts into experimental algebraic Plan IR jobs (`plan-compile',
+`plan-run'), stamp-cached `read-file-range', and opt-in `P_agents'
+algebraic wave scheduling without breaking older kernel executables."
+  :type 'boolean)
+
+(defconst lispm-kernel-experimental-plan-wrapper-safe t
+  "Non-nil when `lispm-kernel-start' activates Plan IR via environment.")
+
 (defvar lispm-kernel-scheduler nil
   "Nil, or a function that schedules the taking in of a runtime's messages.
 It is called with the runtime and returns non-nil when it took it; else a
@@ -163,13 +173,625 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
 
 ;;;; Starting and stopping
 
+(defun lispm-kernel--env-program-p (arg)
+  "Return non-nil when ARG invokes `env' or GNU `genv'."
+  (and (stringp arg)
+       (member (file-name-nondirectory arg) '("env" "genv"))))
+
+(defun lispm-kernel--env-state-make ()
+  "Create mutable env vector `[INH-CLR INH-OVR NXT-CLR NXT-OVR INH-UNK NXT-UNK]'."
+  (vector nil nil nil nil nil nil))
+
+(defun lispm-kernel--env-state-note-unknown (state)
+  "Mark STATE as having unknown file-provided vars (e.g. `--env0-from')."
+  (when state
+    (aset state 5 t)))
+
+(defun lispm-kernel--env-state-unknown-p (state)
+  "Return non-nil when STATE's inherited env has unknown file-provided vars."
+  (and state (aref state 4)))
+
+(defun lispm-kernel--env-state-lookup (state var)
+  "Resolve VAR against inherited env STATE, falling back to `getenv'."
+  (if (null state)
+      (getenv var)
+    (let ((entry (assoc var (aref state 1))))
+      (cond
+       (entry (cdr entry))
+       ((aref state 0) nil)
+       (t (getenv var))))))
+
+(defun lispm-kernel--env-state-note-clear (state)
+  "Record `-i' / `--ignore-environment' in env STATE."
+  (when state
+    (aset state 2 t)
+    (aset state 3 nil)))
+
+(defun lispm-kernel--env-state-note-unset (state var)
+  "Record `-u VAR' / `--unset=VAR' in env STATE."
+  (when (and state (stringp var))
+    (aset state 3 (cons (cons var nil) (aref state 3)))))
+
+(defun lispm-kernel--env-state-note-assign (state arg)
+  "Record `NAME=VAL' assignment ARG in env STATE."
+  (when (and state (stringp arg))
+    (when-let* ((eq-pos (string-match "=" arg)))
+      (aset state 3 (cons (cons (substring arg 0 eq-pos) (substring arg (1+ eq-pos)))
+                          (aref state 3))))))
+
+(defun lispm-kernel--env-state-enter-nested (state)
+  "Promote accumulated child env into inherited env for a nested `env' in STATE."
+  (when state
+    (aset state 0 (aref state 2))
+    (aset state 1 (copy-alist (aref state 3)))
+    (aset state 4 (or (aref state 4) (aref state 5)))))
+
+(defun lispm-kernel--env-opt-is-unset-p (tok)
+  "Return non-nil when `env' option TOK takes an unset variable operand."
+  (or (member tok '("-u" "--unset"))
+      (and (string-prefix-p "-" tok)
+           (not (string-prefix-p "--" tok))
+           (> (length tok) 1)
+           (eq (aref tok (1- (length tok))) ?u)
+           (let ((k 1) (n (1- (length tok))) (ok t))
+             (while (and ok (< k n))
+               (unless (memq (aref tok k) '(?i ?v ?0))
+                 (setq ok nil))
+               (setq k (1+ k)))
+             ok))))
+
+(defun lispm-kernel--env-opt-note-short (state tok)
+  "Apply short option cluster TOK flags (`-i', attached `-uVAR') to env STATE."
+  (when (and state (string-prefix-p "-" tok) (not (string-prefix-p "--" tok)))
+    (let ((k 1) (n (length tok)) (done nil))
+      (while (and (< k n) (not done))
+        (let ((ch (aref tok k)))
+          (cond
+           ((eq ch ?i)
+            (lispm-kernel--env-state-note-clear state)
+            (setq k (1+ k)))
+           ((memq ch '(?v ?0))
+            (setq k (1+ k)))
+           ((eq ch ?u)
+            (when (< (1+ k) n)
+              (lispm-kernel--env-state-note-unset state (substring tok (1+ k))))
+            (setq done t))
+           (t (setq done t))))))))
+
+(defun lispm-kernel--tokenize-env-s-spans (spec &optional env-state)
+  "Tokenize `env -S' SPEC into `((START END . EXPANDED-TOKEN) ...)'."
+  (let ((i 0)
+        (len (length spec))
+        (stop nil)
+        (tokens '()))
+    (while (and (< i len) (not stop))
+      (while (and (< i len) (memq (aref spec i) '(?\s ?\t ?\n ?\r ?\v ?\f)))
+        (setq i (1+ i)))
+      (cond
+       ((>= i len) nil)
+       ((eq (aref spec i) ?#)
+        (setq stop t))
+       (t
+        (let ((start i)
+              (end i)
+              (buf '())
+              (quote-ch nil)
+              (quoted-seen nil)
+              (tok-done nil))
+          (while (and (< i len) (not stop) (not tok-done)
+                      (or quote-ch (not (memq (aref spec i) '(?\s ?\t ?\n ?\r ?\v ?\f)))))
+            (let ((ch (aref spec i)))
+              (cond
+               ((and (eq quote-ch ?') (eq ch ?\\) (< (1+ i) len)
+                     (memq (aref spec (1+ i)) '(?' ?\\)))
+                (push (aref spec (1+ i)) buf) (setq i (+ i 2) end i))
+               ((and (eq quote-ch ?') (eq ch ?'))
+                (setq quote-ch nil i (1+ i) end i))
+               ((eq quote-ch ?')
+                (push ch buf) (setq i (1+ i) end i))
+               ((and (not (eq quote-ch ?'))
+                     (eq ch ?$)
+                     (< (1+ i) len)
+                     (eq (aref spec (1+ i)) ?{)
+                     (let ((sub (substring spec (1+ i))))
+                       (string-match "\\`{\\([A-Za-z_][A-Za-z0-9_]*\\)}" sub)))
+                (let* ((sub (substring spec (1+ i)))
+                       (var (and (string-match "\\`{\\([A-Za-z_][A-Za-z0-9_]*\\)}" sub)
+                                 (match-string 1 sub)))
+                       (adv (match-end 0))
+                       (val (or (and var (lispm-kernel--env-state-lookup env-state var)) "")))
+                  (dotimes (j (length val))
+                    (push (aref val j) buf))
+                  (setq i (+ i 1 adv) end i)))
+               ((and (eq ch ?\\) (< (1+ i) len))
+                (let ((next (aref spec (1+ i))))
+                  (setq i (+ i 2))
+                  (cond
+                   ((eq next ?c) (setq stop t))
+                   ((and (eq next ?_) (null quote-ch)) (setq tok-done t))
+                   ((eq next ?_) (push ?\s buf) (setq end i))
+                   ((eq next ?t) (push ?\t buf) (setq end i))
+                   ((eq next ?n) (push ?\n buf) (setq end i))
+                   ((eq next ?r) (push ?\r buf) (setq end i))
+                   (t (push next buf) (setq end i)))))
+               ((and (eq quote-ch ?\") (eq ch ?\"))
+                (setq quote-ch nil i (1+ i) end i))
+               ((and (null quote-ch) (memq ch '(?' ?\")))
+                (setq quote-ch ch quoted-seen t i (1+ i) end i))
+               (t
+                (push ch buf) (setq i (1+ i) end i)))))
+          (when (or buf quoted-seen)
+            (push (cons start (cons end (apply #'string (nreverse buf)))) tokens))))))
+    (nreverse tokens)))
+
+(defun lispm-kernel--env-opt-takes-arg-p (tok)
+  "Return non-nil when `env' option TOK consumes the following argument."
+  (or (member tok '("-u" "--unset" "-C" "--chdir" "-P" "-a" "--argv0" "--env0-from" "-L" "-U"))
+      (and (string-prefix-p "-" tok)
+           (not (string-prefix-p "--" tok))
+           (> (length tok) 1)
+           (let ((k 1) (n (length tok)) (takes-arg nil))
+             (while (< k n)
+               (let ((ch (aref tok k)))
+                 (cond
+                  ((memq ch '(?i ?v ?0)) (setq k (1+ k)))
+                  ((and (= k (1- n)) (memq ch '(?u ?C ?P ?a ?L ?U)))
+                   (setq takes-arg t k n))
+                  (t (setq k n)))))
+             takes-arg))))
+
+(defun lispm-kernel--env-token-is-split-p (tok)
+  "Return non-nil when `env' option TOK invokes `-S' or `--split-string'."
+  (or (member tok '("-S" "--split-string"))
+      (string-prefix-p "--split-string=" tok)
+      (and (string-prefix-p "-" tok)
+           (not (string-prefix-p "--" tok))
+           (> (length tok) 1)
+           (let ((k 1) (n (length tok)) (hit nil))
+             (while (< k n)
+               (let ((ch (aref tok k)))
+                 (cond
+                  ((memq ch '(?i ?v ?0)) (setq k (1+ k)))
+                  ((eq ch ?S) (setq hit t k n))
+                  (t (setq k n)))))
+             hit))))
+
+(defun lispm-kernel--env-known-noarg-opt-p (tok)
+  "Return non-nil when `env' option TOK is known not to consume the next arg."
+  (or (member tok '("-" "-i" "-v" "-0" "--ignore-environment" "--debug" "--null"
+                    "--block-signal" "--default-signal" "--ignore-signal"
+                    "--list-signal-handling"))
+      (cl-some (lambda (prefix) (string-prefix-p prefix tok))
+               '("--unset=" "--chdir=" "--argv0=" "--env0-from="
+                 "--block-signal=" "--default-signal=" "--ignore-signal="))
+      (and (string-prefix-p "-" tok)
+           (not (string-prefix-p "--" tok))
+           (> (length tok) 1)
+           (let ((k 1) (n (length tok)) (ok t))
+             (while (and ok (< k n))
+               (let ((ch (aref tok k)))
+                 (cond
+                  ((memq ch '(?i ?v ?0)) (setq k (1+ k)))
+                  ((and (memq ch '(?u ?C ?P ?a ?L ?U)) (< (1+ k) n))
+                   (setq k n))
+                  (t (setq ok nil)))))
+             ok))))
+
+(defun lispm-kernel--splice-nested-raw (spec raw-start raw-end opts-done depth &optional env-state)
+  "Splice Plan IR env into nested `-S' raw slice [RAW-START, RAW-END) of SPEC."
+  (let ((raw (substring spec raw-start raw-end)))
+    (cond
+     ((and (>= (length raw) 2)
+           (memq (aref raw 0) '(?' ?\"))
+           (eq (aref raw (1- (length raw))) (aref raw 0)))
+      (let ((inner (substring raw 1 (1- (length raw)))))
+        (if (or (string-match-p "\\\\" inner)
+                (and (eq (aref raw 0) ?\")
+                     (string-match-p "\\${[A-Za-z_][A-Za-z0-9_]*}" inner)))
+            (list spec 'nested-s opts-done nil)
+          (let ((sub (lispm-kernel--splice-env-s-plan inner opts-done nil (1+ depth) env-state)))
+            (if (eq (nth 1 sub) t)
+                (if (or (and (eq (aref raw 0) ?') (string-match-p "'" (nth 0 sub)))
+                        (and (eq (aref raw 0) ?\") (string-match-p "\"" (nth 0 sub))))
+                    (list spec 'nested-s opts-done nil)
+                  (list (concat (substring spec 0 (1+ raw-start))
+                                (nth 0 sub)
+                                (substring spec (1- raw-end)))
+                        t (nth 2 sub) (nth 3 sub)))
+              (list spec (nth 1 sub) (nth 2 sub) (nth 3 sub)))))))
+     ((string-match-p "\\${[A-Za-z_][A-Za-z0-9_]*}" raw)
+      (list spec 'nested-s opts-done nil))
+     ((not (string-match-p "['\"\\\\]" raw))
+      (let ((sub (lispm-kernel--splice-env-s-plan raw opts-done nil (1+ depth) env-state)))
+        (if (eq (nth 1 sub) t)
+            (list (concat (substring spec 0 raw-start)
+                          "'" (nth 0 sub) "'"
+                          (substring spec raw-end))
+                  t (nth 2 sub) (nth 3 sub))
+          (list spec (nth 1 sub) (nth 2 sub) (nth 3 sub)))))
+     (t (list spec 'nested-s opts-done nil)))))
+
+(defun lispm-kernel--splice-env-s-plan (spec opts-done need-operand &optional depth env-state)
+  "Splice Plan IR env into `env -S' SPEC; return (SPEC STATUS OPTS-DONE NEED-OP)."
+  (if (lispm-kernel--env-state-unknown-p env-state)
+      (list spec 'nested-s opts-done need-operand)
+    (let ((spans (lispm-kernel--tokenize-env-s-spans spec env-state))
+        (d (or depth 0))
+        (insert-pos nil)
+        (spliced-spec nil)
+        (need-split nil)
+        (nested-s nil))
+    (while (and spans (null insert-pos) (null spliced-spec) (not nested-s))
+      (let* ((entry (pop spans))
+             (pos (car entry))
+             (end (cadr entry))
+             (tok (cddr entry)))
+        (cond
+         (need-split
+          (setq need-split nil)
+          (if (< d 8)
+              (let ((res (lispm-kernel--splice-nested-raw spec pos end opts-done d env-state)))
+                (pcase (nth 1 res)
+                  ('t (setq spliced-spec (nth 0 res)))
+                  ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
+                  ('nested-s (setq nested-s t))
+                  (_ (setq opts-done (nth 2 res) need-operand (nth 3 res)))))
+            (setq nested-s t)))
+         (need-operand
+          (when (eq need-operand 'unset)
+            (lispm-kernel--env-state-note-unset env-state tok))
+          (setq need-operand nil))
+         ((and (not opts-done) (equal tok "--"))
+          (setq opts-done t))
+         ((and (not opts-done) (lispm-kernel--env-token-is-split-p tok))
+          (lispm-kernel--env-opt-note-short env-state tok)
+          (if (< d 8)
+              (let* ((raw-tok (substring spec pos end))
+                     (quoted-tok (and (>= (length raw-tok) 2)
+                                      (memq (aref raw-tok 0) '(?' ?\"))
+                                      (eq (aref raw-tok (1- (length raw-tok))) (aref raw-tok 0))
+                                      (not (string-match-p "\\\\" (substring raw-tok 1 (1- (length raw-tok)))))
+                                      (not (and (eq (aref raw-tok 0) ?\")
+                                                (string-match-p "\\${[A-Za-z_][A-Za-z0-9_]*}"
+                                                                (substring raw-tok 1 (1- (length raw-tok))))))))
+                     (tok-start (if quoted-tok (1+ pos) pos))
+                     (tok-end (if quoted-tok (1- end) end))
+                     (eff-tok (if quoted-tok (substring raw-tok 1 (1- (length raw-tok))) raw-tok)))
+                (cond
+                 ((member tok '("-S" "--split-string"))
+                  (if spans
+                      (let* ((nxt (pop spans))
+                             (res (lispm-kernel--splice-nested-raw
+                                   spec (car nxt) (cadr nxt) opts-done d env-state)))
+                        (pcase (nth 1 res)
+                          ('t (setq spliced-spec (nth 0 res)))
+                          ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
+                          ('nested-s (setq nested-s t))
+                          (_ (setq opts-done (nth 2 res) need-operand (nth 3 res)))))
+                    (setq need-split t)))
+                 ((string-prefix-p "--split-string=" eff-tok)
+                  (let* ((val-start (+ tok-start (length "--split-string=")))
+                         (res (if quoted-tok
+                                  (let ((sub (lispm-kernel--splice-env-s-plan
+                                              (substring spec val-start tok-end) opts-done nil (1+ d) env-state))
+                                        (qch (aref raw-tok 0)))
+                                    (if (eq (nth 1 sub) t)
+                                        (if (or (and (eq qch ?') (string-match-p "'" (nth 0 sub)))
+                                                (and (eq qch ?\") (string-match-p "\"" (nth 0 sub))))
+                                            (list spec 'nested-s opts-done nil)
+                                          (list (concat (substring spec 0 val-start)
+                                                        (nth 0 sub)
+                                                        (substring spec tok-end))
+                                                t (nth 2 sub) (nth 3 sub)))
+                                      (list spec (nth 1 sub) (nth 2 sub) (nth 3 sub))))
+                                (lispm-kernel--splice-nested-raw spec val-start tok-end opts-done d env-state))))
+                    (pcase (nth 1 res)
+                      ('t (setq spliced-spec (nth 0 res)))
+                      ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
+                      ('nested-s (setq nested-s t))
+                      (_ (setq opts-done (nth 2 res) need-operand (nth 3 res))))))
+                 ((string-match "\\`-[iv0]*S" eff-tok)
+                  (let* ((plen (match-end 0))
+                         (val-start (+ tok-start plen))
+                         (res (cond
+                               ((< val-start tok-end)
+                                (if quoted-tok
+                                    (let ((sub (lispm-kernel--splice-env-s-plan
+                                                (substring spec val-start tok-end) opts-done nil (1+ d) env-state))
+                                          (qch (aref raw-tok 0)))
+                                      (if (eq (nth 1 sub) t)
+                                          (if (or (and (eq qch ?') (string-match-p "'" (nth 0 sub)))
+                                                  (and (eq qch ?\") (string-match-p "\"" (nth 0 sub))))
+                                              (list spec 'nested-s opts-done nil)
+                                            (list (concat (substring spec 0 val-start)
+                                                          (nth 0 sub)
+                                                          (substring spec tok-end))
+                                                  t (nth 2 sub) (nth 3 sub)))
+                                        (list spec (nth 1 sub) (nth 2 sub) (nth 3 sub))))
+                                  (lispm-kernel--splice-nested-raw spec val-start tok-end opts-done d env-state)))
+                               (spans
+                                (let ((nxt (pop spans)))
+                                  (lispm-kernel--splice-nested-raw
+                                   spec (car nxt) (cadr nxt) opts-done d env-state)))
+                               (t (list spec 'need-split opts-done nil)))))
+                    (pcase (nth 1 res)
+                      ('t (setq spliced-spec (nth 0 res)))
+                      ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
+                      ('nested-s (setq nested-s t))
+                      (_ (setq opts-done (nth 2 res) need-operand (nth 3 res))))))
+                 (t (setq nested-s t))))
+            (setq nested-s t)))
+         ((and (not opts-done) (lispm-kernel--env-opt-takes-arg-p tok))
+          (lispm-kernel--env-opt-note-short env-state tok)
+          (when (equal tok "--env0-from")
+            (lispm-kernel--env-state-note-unknown env-state))
+          (setq need-operand (if (lispm-kernel--env-opt-is-unset-p tok) 'unset t)))
+         ((or (equal tok "-")
+              (and (not opts-done) (member tok '("-i" "--ignore-environment"))))
+          (lispm-kernel--env-state-note-clear env-state))
+         ((and (not opts-done) (string-prefix-p "--unset=" tok))
+          (lispm-kernel--env-state-note-unset env-state (substring tok (length "--unset="))))
+         ((and (not opts-done) (string-prefix-p "--env0-from=" tok))
+          (lispm-kernel--env-state-note-unknown env-state))
+         ((and (not opts-done) (string-prefix-p "-" tok))
+          (if (lispm-kernel--env-known-noarg-opt-p tok)
+              (lispm-kernel--env-opt-note-short env-state tok)
+            (setq nested-s t)))
+         ((string-match-p "=" tok)
+          (lispm-kernel--env-state-note-assign env-state tok))
+         ((lispm-kernel--env-program-p tok)
+          (setq opts-done nil)
+          (lispm-kernel--env-state-enter-nested env-state))
+         (t
+          (setq insert-pos pos)))))
+    (cond
+     (spliced-spec
+      (list spliced-spec t opts-done nil))
+     (need-split
+      (list spec 'need-split opts-done need-operand))
+     (nested-s
+      (list spec 'nested-s opts-done need-operand))
+     (insert-pos
+      (list (concat (substring spec 0 insert-pos)
+                    "LISPM_KERNEL_EXPERIMENTAL_PLAN=1 "
+                    (substring spec insert-pos))
+            t opts-done nil))
+     (t
+      (list spec nil opts-done need-operand))))))
+
+(defun lispm-kernel--inject-env-plan (command)
+  "Insert `LISPM_KERNEL_EXPERIMENTAL_PLAN=1' after `env' options in COMMAND."
+  (let ((rest (copy-sequence (cdr command)))
+        (opts-done nil)
+        (need-operand nil)
+        (need-split nil)
+        (inserted nil)
+        (nested-s nil)
+        (env-state (lispm-kernel--env-state-make))
+        (out (list (car command))))
+    (while (and rest (not nested-s))
+      (let ((a (pop rest)))
+        (cond
+         (inserted (push a out))
+         (need-split
+          (setq need-split nil)
+          (if (stringp a)
+              (let ((res (lispm-kernel--splice-env-s-plan a opts-done need-operand 0 env-state)))
+                (pcase (nth 1 res)
+                  ('nested-s (setq nested-s t))
+                  ('need-split
+                   (push (nth 0 res) out)
+                   (setq need-split t
+                         opts-done (nth 2 res)
+                         need-operand (nth 3 res)))
+                  (_
+                   (push (nth 0 res) out)
+                   (when (eq (nth 1 res) t) (setq inserted t))
+                   (setq opts-done (nth 2 res)
+                         need-operand (nth 3 res)))))
+            (setq nested-s t)))
+         (need-operand
+          (when (eq need-operand 'unset)
+            (lispm-kernel--env-state-note-unset env-state a))
+          (setq need-operand nil)
+          (push a out))
+         ((not (stringp a))
+          (push "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" out)
+          (setq inserted t)
+          (push a out))
+         ((and (not opts-done)
+               (string-prefix-p "-" a)
+               (not (string-prefix-p "--" a))
+               (> (length a) 2)
+               (memq (aref a 1) '(?i ?v ?0)))
+          (when (eq (aref a 1) ?i)
+            (lispm-kernel--env-state-note-clear env-state))
+          (push (substring a 0 2) out)
+          (push (concat "-" (substring a 2)) rest))
+         ((and (not opts-done) (equal a "--"))
+          (setq opts-done t)
+          (push a out))
+         ((and (not opts-done) (member a '("-S" "--split-string")) rest (stringp (car rest)))
+          (let ((res (lispm-kernel--splice-env-s-plan (pop rest) opts-done need-operand 0 env-state)))
+            (pcase (nth 1 res)
+              ('nested-s (setq nested-s t))
+              ('need-split
+               (push a out)
+               (push (nth 0 res) out)
+               (setq need-split t
+                     opts-done (nth 2 res)
+                     need-operand (nth 3 res)))
+              (_
+               (push a out)
+               (push (nth 0 res) out)
+               (when (eq (nth 1 res) t) (setq inserted t))
+               (setq opts-done (nth 2 res)
+                     need-operand (nth 3 res))))))
+         ((and (not opts-done) (string-prefix-p "-S" a) (> (length a) 2))
+          (let ((res (lispm-kernel--splice-env-s-plan (substring a 2) opts-done need-operand 0 env-state)))
+            (pcase (nth 1 res)
+              ('nested-s (setq nested-s t))
+              ('need-split
+               (push (concat "-S" (nth 0 res)) out)
+               (setq need-split t
+                     opts-done (nth 2 res)
+                     need-operand (nth 3 res)))
+              (_
+               (push (concat "-S" (nth 0 res)) out)
+               (when (eq (nth 1 res) t) (setq inserted t))
+               (setq opts-done (nth 2 res)
+                     need-operand (nth 3 res))))))
+         ((and (not opts-done) (string-prefix-p "--split-string=" a))
+          (let ((res (lispm-kernel--splice-env-s-plan
+                      (substring a (length "--split-string=")) opts-done need-operand 0 env-state)))
+            (pcase (nth 1 res)
+              ('nested-s (setq nested-s t))
+              ('need-split
+               (push (concat "--split-string=" (nth 0 res)) out)
+               (setq need-split t
+                     opts-done (nth 2 res)
+                     need-operand (nth 3 res)))
+              (_
+               (push (concat "--split-string=" (nth 0 res)) out)
+               (when (eq (nth 1 res) t) (setq inserted t))
+               (setq opts-done (nth 2 res)
+                     need-operand (nth 3 res))))))
+         ((and (not opts-done) (lispm-kernel--env-opt-takes-arg-p a))
+          (lispm-kernel--env-opt-note-short env-state a)
+          (when (equal a "--env0-from")
+            (lispm-kernel--env-state-note-unknown env-state))
+          (push a out)
+          (let ((unset-p (lispm-kernel--env-opt-is-unset-p a)))
+            (if rest
+                (let ((operand (pop rest)))
+                  (when unset-p
+                    (lispm-kernel--env-state-note-unset env-state operand))
+                  (push operand out))
+              (setq need-operand (if unset-p 'unset t)))))
+         ((or (equal a "-")
+              (and (not opts-done) (member a '("-i" "--ignore-environment"))))
+          (lispm-kernel--env-state-note-clear env-state)
+          (push a out))
+         ((and (not opts-done) (string-prefix-p "--unset=" a))
+          (lispm-kernel--env-state-note-unset env-state (substring a (length "--unset=")))
+          (push a out))
+         ((and (not opts-done) (string-prefix-p "--env0-from=" a))
+          (lispm-kernel--env-state-note-unknown env-state)
+          (push a out))
+         ((and (not opts-done) (string-prefix-p "-" a))
+          (if (lispm-kernel--env-known-noarg-opt-p a)
+              (progn
+                (lispm-kernel--env-opt-note-short env-state a)
+                (push a out))
+            (setq nested-s t)))
+         ((string-match-p "=" a)
+          (lispm-kernel--env-state-note-assign env-state a)
+          (push a out))
+         ((lispm-kernel--env-program-p a)
+          (setq opts-done nil)
+          (lispm-kernel--env-state-enter-nested env-state)
+          (push a out))
+         (t
+          (push "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" out)
+          (setq inserted t)
+          (push a out)))))
+    (if (and inserted (not nested-s))
+        (cons (nreverse out) t)
+      (cons command nil))))
+
+(defun lispm-kernel--env-clears-inherited-plan-p (command)
+  "Return non-nil when `env' COMMAND clears or unsets inherited Plan IR env."
+  (let ((rest (copy-sequence (cdr command)))
+        (opts-done nil)
+        (clears nil)
+        (expansions 0)
+        (env-state (lispm-kernel--env-state-make)))
+    (while (and rest (not clears))
+      (let ((a (pop rest)))
+        (cond
+         ((not (stringp a)) (setq rest nil))
+         ((and (not opts-done) (equal a "--")) (setq opts-done t))
+         ((and (not opts-done)
+               (string-prefix-p "-" a)
+               (not (string-prefix-p "--" a))
+               (> (length a) 2)
+               (memq (aref a 1) '(?i ?v ?0)))
+          (when (eq (aref a 1) ?i)
+            (setq clears t))
+          (push (concat "-" (substring a 2)) rest))
+         ((or (equal a "-")
+              (and (not opts-done)
+                   (member a '("-i" "--ignore-environment"
+                               "-uLISPM_KERNEL_EXPERIMENTAL_PLAN"
+                               "--unset=LISPM_KERNEL_EXPERIMENTAL_PLAN"))))
+          (setq clears t))
+         ((and (not opts-done) (member a '("-u" "--unset")))
+          (let ((var (pop rest)))
+            (if (equal var "LISPM_KERNEL_EXPERIMENTAL_PLAN")
+                (setq clears t)
+              (lispm-kernel--env-state-note-unset env-state var))))
+         ((and (not opts-done) (string-prefix-p "-u" a) (> (length a) 2))
+          (lispm-kernel--env-state-note-unset env-state (substring a 2)))
+         ((and (not opts-done) (string-prefix-p "--unset=" a))
+          (lispm-kernel--env-state-note-unset env-state (substring a (length "--unset="))))
+         ((and (not opts-done) (< expansions 16) (member a '("-S" "--split-string"))
+               rest (stringp (car rest)))
+          (setq expansions (1+ expansions)
+                rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans (pop rest) env-state)) rest)))
+         ((and (not opts-done) (< expansions 16) (string-prefix-p "-S" a) (> (length a) 2))
+          (setq expansions (1+ expansions)
+                rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans (substring a 2) env-state)) rest)))
+         ((and (not opts-done) (< expansions 16) (string-prefix-p "--split-string=" a))
+          (setq expansions (1+ expansions)
+                rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans
+                                             (substring a (length "--split-string=")) env-state))
+                             rest)))
+         ((and (not opts-done) (equal a "--env0-from"))
+          (pop rest)
+          (setq clears t))
+         ((and (not opts-done) (string-prefix-p "--env0-from=" a))
+          (setq clears t))
+         ((and (not opts-done) (lispm-kernel--env-opt-takes-arg-p a))
+          (pop rest))
+         ((and (not opts-done) (string-prefix-p "--" a))
+          (unless (lispm-kernel--env-known-noarg-opt-p a)
+            (setq clears t)))
+         ((and (not opts-done) (string-prefix-p "-" a)) nil)
+         ((string-match-p "=" a)
+          (lispm-kernel--env-state-note-assign env-state a)
+          (when (string-prefix-p "LISPM_KERNEL_EXPERIMENTAL_PLAN=" a)
+            (let ((val (substring a (length "LISPM_KERNEL_EXPERIMENTAL_PLAN="))))
+              (when (or (zerop (length val))
+                        (member (downcase val) '("0" "false" "no" "off")))
+                (setq clears t)))))
+         ((lispm-kernel--env-program-p a)
+          (setq opts-done nil)
+          (lispm-kernel--env-state-enter-nested env-state))
+         (t (setq rest nil)))))
+    clears))
+
 (defun lispm-kernel-start (program &optional host)
   "Run the kernel PROGRAM and return its runtime.
 PROGRAM is an executable file, or a command list (EXECUTABLE . ARGS) such
 as an SSH command running the kernel on HOST (a TRAMP remote prefix, or
 nil for this computer).  Its standard error goes to the buffer
 \" *lispm-kernel*\" (or \" *lispm-kernel HOST*\" when HOST is given)."
-  (let ((command (if (consp program) program (and (stringp program) (list program)))))
+  (let* ((base-command (cond
+                        ((consp program) program)
+                        ((stringp program) (list program))
+                        (t nil)))
+         (opt-in-local (and lispm-kernel-experimental-plan (null host)))
+         (env-wrapper (and opt-in-local
+                           (consp base-command)
+                           (lispm-kernel--env-program-p (car base-command))))
+         (env-res (and env-wrapper (lispm-kernel--inject-env-plan base-command)))
+         (env-injected (and env-res (cdr env-res)))
+         (_ (when (and env-wrapper (not env-injected)
+                       (lispm-kernel--env-clears-inherited-plan-p base-command))
+              (signal 'lispm-kernel-state-error
+                      (list (format "Cannot inject LISPM_KERNEL_EXPERIMENTAL_PLAN into env -i command: %S"
+                                    program)))))
+         (command (if env-injected (car env-res) base-command)))
     (unless (and (consp command)
                  (cl-every #'stringp command)
                  (if (consp program)
@@ -181,6 +803,10 @@ nil for this computer).  Its standard error goes to the buffer
               (list (format "No kernel program to run: %S" program))))
     (let* ((runtime (lispm-kernel--make-runtime :program program :host host))
            (default-directory (expand-file-name "~/"))
+           (process-environment
+            (if (and opt-in-local (not env-injected))
+                (cons "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" process-environment)
+              process-environment))
            (buffer (get-buffer-create (if host (format " *lispm-kernel %s*" host) " *lispm-kernel*")))
            (stderr (make-pipe-process :name "lispm-kernel stderr" :buffer buffer :noquery t
                                       :coding 'utf-8-unix
