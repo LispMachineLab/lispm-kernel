@@ -115,16 +115,20 @@ a dangling symlink, or NIL when PATH does not exist."
           ((or (null slash) (zerop slash)) "/")
           (t (subseq cur 0 slash))))))
 
-(defun resolve-sandbox-path (path &optional root)
+(defun resolve-sandbox-path (path &optional root (expand-home t))
   "Resolve PATH in POSIX traversal order (symlinks before `..') using native namestrings.
 When PATH is relative, anchor against ROOT if non-nil, else against current working directory.
+When EXPAND-HOME is non-nil, expand leading `~' before anchoring.
 Signals `algebraic-sandbox-error' on dangling symlinks."
-  (let* ((expanded (normalize-plan-path nil path :collapse-dotdot nil :expand-home t))
+  (checkpoint)
+  (let* ((expanded (if expand-home
+                       (normalize-plan-path nil path :collapse-dotdot nil :expand-home t)
+                       path))
          (anchored
            (if (and (plusp (length expanded)) (char= (char expanded 0) #\/))
                expanded
                (let ((base (if (and (stringp root) (plusp (length root)))
-                               (resolve-sandbox-path root nil)
+                               (resolve-sandbox-path root nil expand-home)
                                (or (ignore-errors (sb-posix:getcwd)) "/"))))
                  (if (string= base "/")
                      (concatenate 'string "/" expanded)
@@ -132,6 +136,7 @@ Signals `algebraic-sandbox-error' on dangling symlinks."
          (cur "/")
          (existing-prefix-p t))
     (dolist (seg (split-slash-segments anchored))
+      (checkpoint)
       (cond
         ((string= seg "."))
         ((string= seg "..")
@@ -183,11 +188,12 @@ Signals `algebraic-sandbox-error' on dangling symlinks."
            :reason (format nil "Sandbox ~S must be a proper list of path strings, got ~A"
                            field (format-diagnostic-value value))))
   (mapcar (lambda (entry)
+            (checkpoint)
             (unless (and (stringp entry) (plusp (length entry)))
               (error 'plan-validation-error
                      :reason (format nil "Sandbox ~S entry must be a non-empty string, got ~A"
                                      field (format-diagnostic-value entry))))
-            (resolve-sandbox-path entry base-root))
+            (resolve-sandbox-path entry base-root t))
           value))
 
 (defun validate-sandbox-effects (value)
@@ -294,8 +300,13 @@ if no router is registered."
            (stage-writes nil)
            (stage-writes-p nil)
            (world-policy :route)
-           (world-policy-p nil))
+           (world-policy-p nil)
+           (seen '()))
        (loop for (k v) on spec by #'cddr do
+         (when (member k seen :test #'eq)
+           (error 'plan-validation-error
+                  :reason (format nil "Duplicate :sandbox option ~S" k)))
+         (push k seen)
          (case k
            (:preset (setf preset v))
            (:allowed-roots (setf allowed-roots v allowed-roots-p t))
@@ -326,12 +337,12 @@ if no router is registered."
 
 ;;;; Path Checking & Compile-time Verification
 
-(defun algebraic-sandbox-path-allowed-p (path policy &optional root)
+(defun algebraic-sandbox-path-allowed-p (path policy &optional root (expand-home nil))
   "Return T when PATH satisfies POLICY's `:allowed-roots' and `:deny-paths'."
   (if (null policy)
       t
       (handler-case
-          (let* ((resolved (resolve-sandbox-path path root))
+          (let* ((resolved (resolve-sandbox-path path root expand-home))
                  (roots (algebraic-sandbox-policy-allowed-roots policy))
                  (denies (algebraic-sandbox-policy-deny-paths policy)))
             (and (or (null roots)
@@ -339,12 +350,12 @@ if no router is registered."
                  (not (some (lambda (d) (path-within-prefix-p resolved d)) denies))))
         (algebraic-sandbox-error () nil))))
 
-(defun check-algebraic-sandbox-path (path policy &optional root op)
+(defun check-algebraic-sandbox-path (path policy &optional root op (expand-home nil))
   "Validate PATH against POLICY, signaling `algebraic-sandbox-error' on denial.
 Returns the symlink-resolved canonical path string."
   (if (null policy)
       path
-      (let* ((resolved (resolve-sandbox-path path root))
+      (let* ((resolved (resolve-sandbox-path path root expand-home))
              (roots (algebraic-sandbox-policy-allowed-roots policy))
              (denies (algebraic-sandbox-policy-deny-paths policy)))
         (when (and roots (not (some (lambda (r) (path-within-prefix-p resolved r)) roots)))
@@ -356,6 +367,46 @@ Returns the symlink-resolved canonical path string."
                  :reason (format nil "Path ~S~@[ in ~S~] is denied by sandbox :deny-paths"
                                  resolved op)))
         resolved)))
+
+(defun args-contain-ref-p (value)
+  "Return T when VALUE recursively contains any `plan-arg-ref'."
+  (cond
+    ((plan-arg-ref-p value) t)
+    ((consp value)
+     (or (args-contain-ref-p (car value))
+         (args-contain-ref-p (cdr value))))
+    (t nil)))
+
+(defun check-algebraic-sandbox-call-paths (call spec policy &optional plan-root runtime-p)
+  "Validate all filesystem paths/resources declared on CALL against POLICY.
+Checks both `:path' and `plan-call-resource' (for custom `resource-fn' operators),
+and fails closed under path-restricted policies when no resource can be determined."
+  (when (and policy spec)
+    (let* ((op (plan-call-op call))
+           (eff (op-spec-effect spec))
+           (frame (find eff (plan-call-handlers call) :key #'first :test #'eq))
+           (mocked-p (and frame (eq (second frame) :mock))))
+      (when (and (member eff '(:read-fs :write-fs) :test #'eq)
+                 (not mocked-p))
+        (let* ((args (plan-call-args call))
+               (raw-path (getf args :path))
+               (res (plan-call-resource call))
+               (paths '()))
+          (cond
+            ((stringp raw-path) (push raw-path paths))
+            ((and (null raw-path) (eq op :search-files) (stringp plan-root))
+             (push plan-root paths)))
+          (when (and (stringp res) (not (member res paths :test #'string=)))
+            (push res paths))
+          (dolist (p paths)
+            (check-algebraic-sandbox-path p policy nil op nil))
+          (when (and (null paths)
+                     (or (algebraic-sandbox-policy-allowed-roots policy)
+                         (algebraic-sandbox-policy-deny-paths policy))
+                     (or runtime-p (not (args-contain-ref-p args))))
+            (error 'algebraic-sandbox-error
+                   :reason (format nil "Filesystem operator ~S has no verifiable path or resource under path-restricted sandbox"
+                                   op))))))))
 
 (defun verify-algebraic-sandbox (compiled policy)
   "Statically verify COMPILED plan against POLICY's effect ceiling, staging, and filesystem bounds."
@@ -392,27 +443,17 @@ Returns the symlink-resolved canonical path string."
                           (check-compiled (plan-fallback-compiled-backup item))))
                        (t
                         (dolist (leaf (item-leaf-calls item))
+                          (checkpoint)
                           (let* ((op (plan-call-op leaf))
                                  (spec (find-op-spec op reg))
                                  (eff (and spec (op-spec-effect spec)))
                                  (frame (and eff (find eff (plan-call-handlers leaf)
-                                                       :key #'first :test #'eq)))
-                                 (mocked-p (and frame (eq (second frame) :mock))))
+                                                       :key #'first :test #'eq))))
                             (when (and (algebraic-sandbox-policy-stage-writes policy)
                                        (eq eff :write-fs)
                                        (not (and frame (member (second frame) '(:stage-patch :mock) :test #'eq))))
                               (error 'algebraic-sandbox-error
                                      :reason (format nil "Write operator ~S is not staged under sandbox :stage-writes t" op)))
-                            (when (and (member eff '(:read-fs :write-fs) :test #'eq)
-                                       (not mocked-p))
-                              (let* ((raw-path (getf (plan-call-args leaf) :path))
-                                     ;; Compiled leaf :path strings are already anchored to plan-root.
-                                     ;; Defer plan-arg-ref values to runtime; only default absent :search-files :path.
-                                     (eff-path (cond
-                                                 ((stringp raw-path) raw-path)
-                                                 ((and (null raw-path) (eq op :search-files)) plan-root)
-                                                 (t nil))))
-                                (when eff-path
-                                  (check-algebraic-sandbox-path eff-path policy nil op))))))))))))
+                            (check-algebraic-sandbox-call-paths leaf spec policy plan-root nil)))))))))
         (check-compiled compiled))))
   compiled)

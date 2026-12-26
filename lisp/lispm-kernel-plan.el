@@ -371,7 +371,7 @@ WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
                 (list (format "Sandbox :allowed-roots must be a non-empty list of strings: %S"
                               allowed-roots))))
       (setq out (append out (list :allowed-roots (copy-sequence allowed-roots)))))
-    out))
+    (or out (list :world-policy :route))))
 
 (defun lispm-kernel-plan--normalize-sandbox (runtime sandbox &optional remote-prefix)
   "Normalize TRAMP and home-relative paths in SANDBOX plist for RUNTIME."

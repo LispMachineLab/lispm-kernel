@@ -1042,18 +1042,10 @@ Returns (values VALUE HANDLED-P)."
                                                      (op-spec-in-schema builtin-spec))))
          (cache-read-active (and use-cache cache (null custom) matches-builtin)))
     (let* ((sandbox (and ctx (plan-exec-ctx-sandbox ctx)))
-           (eff (op-spec-effect spec))
-           (eff-frame (find eff (plan-call-handlers effective) :key #'first :test #'eq))
-           (mocked-p (and eff-frame (eq (second eff-frame) :mock))))
-      ;; Enforce filesystem path bounds BEFORE applying non-mock handlers (e.g. :stage-patch / :overlay)
-      ;; so dynamic `:ref' paths cannot bypass `:allowed-roots' or `:deny-paths'.
-      (when (and sandbox (member eff '(:read-fs :write-fs) :test #'eq) (not mocked-p))
-        (let* ((raw-p (getf (plan-call-args effective) :path))
-               (p (cond ((stringp raw-p) raw-p)
-                        ((and (null raw-p) (eq op :search-files)) root)
-                        (t nil))))
-          (when (stringp p)
-            (check-algebraic-sandbox-path p sandbox nil op))))
+           (eff (op-spec-effect spec)))
+      ;; Enforce filesystem path/resource bounds BEFORE applying non-mock handlers
+      ;; (e.g. :stage-patch / :overlay) so dynamic `:ref' paths cannot bypass policy.
+      (check-algebraic-sandbox-call-paths effective spec sandbox root t)
       (multiple-value-bind (hval handled-p)
           (try-apply-effect-handler effective spec ctx root)
         (when handled-p
@@ -1290,7 +1282,11 @@ Returns (values VALUE HANDLED-P)."
            (let* ((members (mapcar (lambda (c) (resolve-plan-call c by-id root registry ctx))
                                    raw-members))
                   (spec (find-op-spec op registry))
+                  (sandbox (and ctx (plan-exec-ctx-sandbox ctx)))
                   (write-op-p (and spec (effect-write-p (op-spec-effect spec)))))
+             (when sandbox
+               (dolist (m members)
+                 (check-algebraic-sandbox-call-paths m spec sandbox root t)))
              (record-exec-attempt ctx (length members))
              (record-executed-merged-count ctx (max 0 (1- (length members))))
              (unwind-protect
