@@ -542,7 +542,7 @@ Returns (values VALUE HANDLED-P)."
                       :op op
                       :reason (format nil ":mock value ~A does not match output type ~S of ~S"
                                       (format-diagnostic-value config) (op-spec-out-type spec) op)))
-             (return (values (clone-plan-value config) t)))
+             (return (values config t)))
             (:stage-patch
              (let* ((args (plan-call-args call))
                     (patch-path (or (and (stringp (getf args :path)) (getf args :path))

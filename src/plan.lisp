@@ -29,6 +29,10 @@
   "Format VAL into a bounded single-line string without allocating unbounded nested text."
   (labels ((bound-val (x depth)
              (cond
+               ((integerp x)
+                (if (> (integer-length x) 128)
+                    (format nil "#<integer ~D bits>" (integer-length x))
+                    x))
                ((stringp x)
                 (let ((cap (if (zerop depth) max-chars 48)))
                   (if (> (length x) cap)
@@ -444,6 +448,10 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
                               (push cur path-stack)
                               (cond
                                 ((eq entry :missing)
+                                 ;; If subsequent segments include `..`, creating CUR (e.g. via mkdir -p)
+                                 ;; changes whether traversal succeeds; record CUR as a traversal dependency.
+                                 (when (member ".." (cdr tail) :test #'string=)
+                                   (pushnew cur deps :test #'string=))
                                  ;; Ancestor does not exist; stop probing deeper components.
                                  (return-from walk))
                                 ((eq entry :link-err)
@@ -1451,6 +1459,8 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
   "Record all explicit `:id' strings present in child-plan positions of SEXP."
   (check-parse-node-budget)
   (when (consp sexp)
+    (unless (proper-list-p sexp)
+      (error 'plan-syntax-error :form sexp :reason "Plan node must be a non-empty proper list"))
     (let ((head (first sexp))
           (tail (rest sexp)))
       (cond

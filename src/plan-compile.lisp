@@ -478,7 +478,8 @@
                            (> val 2000))
                   (error 'plan-type-error
                          :op op :field key
-                         :reason (format nil ":limit ~D exceeds maximum supported limit 2000" val))))))))
+                         :reason (format nil ":limit ~A exceeds maximum supported limit 2000"
+                                         (format-diagnostic-value val)))))))))
     (loop for (k nil) on args by #'cddr
           unless (find k schema :key #'arg-spec-key :test #'eq)
             do (error 'plan-type-error
