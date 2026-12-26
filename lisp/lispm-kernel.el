@@ -78,11 +78,14 @@ The kernel is asked to cancel it.  Nil waits for ever."
   :type '(choice (const :tag "Never" nil) number))
 
 (defcustom lispm-kernel-experimental-plan nil
-  "When non-nil, pass `--experimental-plan' when starting a local kernel.
+  "When non-nil, enable experimental Plan IR via environment for local kernels.
 This opts into experimental algebraic Plan IR jobs (`plan-compile',
 `plan-run'), stamp-cached `read-file-range', and opt-in `P_agents'
-algebraic wave scheduling."
+algebraic wave scheduling without breaking older kernel executables."
   :type 'boolean)
+
+(defconst lispm-kernel-experimental-plan-wrapper-safe t
+  "Non-nil when `lispm-kernel-start' activates Plan IR via environment.")
 
 (defvar lispm-kernel-scheduler nil
   "Nil, or a function that schedules the taking in of a runtime's messages.
@@ -308,7 +311,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
 
 (defun lispm-kernel--env-opt-takes-arg-p (tok)
   "Return non-nil when `env' option TOK consumes the following argument."
-  (or (member tok '("-u" "--unset" "-C" "--chdir" "-P" "-a" "--argv0" "--env0-from"))
+  (or (member tok '("-u" "--unset" "-C" "--chdir" "-P" "-a" "--argv0" "--env0-from" "-L" "-U"))
       (and (string-prefix-p "-" tok)
            (not (string-prefix-p "--" tok))
            (> (length tok) 1)
@@ -317,7 +320,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                (let ((ch (aref tok k)))
                  (cond
                   ((memq ch '(?i ?v ?0)) (setq k (1+ k)))
-                  ((and (= k (1- n)) (memq ch '(?u ?C ?P ?a)))
+                  ((and (= k (1- n)) (memq ch '(?u ?C ?P ?a ?L ?U)))
                    (setq takes-arg t k n))
                   (t (setq k n)))))
              takes-arg))))
@@ -699,16 +702,8 @@ nil for this computer).  Its standard error goes to the buffer
                         ((consp program) program)
                         ((stringp program) (list program))
                         (t nil)))
-         (direct-kernel
-          (and (consp base-command)
-               (stringp (car base-command))
-               (string-match-p
-                "\\`lispm-kernel\\(?:-\\(?:arm64\\|aarch64\\|x86_64\\|amd64\\)-\\(?:[a-z0-9_]+-\\)?\\(?:darwin\\|linux\\|windows\\)\\(?:-[a-z0-9_]+\\)?\\)?\\(?:\\.exe\\)?\\'"
-                (file-name-nondirectory (car base-command)))))
-         (wrapper-launch (and lispm-kernel-experimental-plan
-                              (null host)
-                              (not direct-kernel)))
-         (env-wrapper (and wrapper-launch
+         (opt-in-local (and lispm-kernel-experimental-plan (null host)))
+         (env-wrapper (and opt-in-local
                            (consp base-command)
                            (stringp (car base-command))
                            (equal (file-name-nondirectory (car base-command)) "env")))
@@ -719,16 +714,7 @@ nil for this computer).  Its standard error goes to the buffer
               (signal 'lispm-kernel-state-error
                       (list (format "Cannot inject LISPM_KERNEL_EXPERIMENTAL_PLAN into env -i command: %S"
                                     program)))))
-         (command (cond
-                   (env-injected (car env-res))
-                   ((and lispm-kernel-experimental-plan
-                         (null host)
-                         (not wrapper-launch)
-                         (consp base-command)
-                         (cl-every #'stringp base-command)
-                         (not (member "--experimental-plan" base-command)))
-                    (append base-command '("--experimental-plan")))
-                   (t base-command))))
+         (command (if env-injected (car env-res) base-command)))
     (unless (and (consp command)
                  (cl-every #'stringp command)
                  (if (consp program)
@@ -741,7 +727,7 @@ nil for this computer).  Its standard error goes to the buffer
     (let* ((runtime (lispm-kernel--make-runtime :program program :host host))
            (default-directory (expand-file-name "~/"))
            (process-environment
-            (if (and wrapper-launch (not env-injected))
+            (if (and opt-in-local (not env-injected))
                 (cons "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" process-environment)
               process-environment))
            (buffer (get-buffer-create (if host (format " *lispm-kernel %s*" host) " *lispm-kernel*")))
