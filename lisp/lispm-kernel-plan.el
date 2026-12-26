@@ -325,21 +325,97 @@ Preserves `..' segments and defers `~' expansion to the target kernel."
         (and (lispm-kernel-same-host-p runtime base-dir)
              (file-remote-p base-dir)))))
 
+(cl-defun lispm-algebraic-sandbox (&key preset allowed-roots deny-paths
+                                        (allow-effects :unspecified)
+                                        (stage-writes :unspecified)
+                                        world-policy)
+  "Build an Algebraic Sandbox policy plist for plan compile and run calls.
+Optional PRESET is one of `:read-only', `:staged', or `:workspace'.
+ALLOWED-ROOTS and DENY-PATHS are lists of path strings.  ALLOW-EFFECTS,
+when supplied, restricts the plan's unhandled effect row to that list of
+keywords (pass nil for pure-only).  STAGE-WRITES non-nil automatically
+wraps `:write-fs' operations in `:stage-patch' (zero disk writes).
+WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
+  (let ((out '()))
+    (when preset
+      (unless (memq preset '(:read-only :staged :workspace))
+        (signal 'lispm-kernel-plan-error
+                (list (format "Sandbox :preset must be :read-only, :staged, or :workspace: %S"
+                              preset))))
+      (setq out (append out (list :preset preset))))
+    (when world-policy
+      (unless (memq world-policy '(:route :deny :allow))
+        (signal 'lispm-kernel-plan-error
+                (list (format "Sandbox :world-policy must be :route, :deny, or :allow: %S"
+                              world-policy))))
+      (setq out (append out (list :world-policy world-policy))))
+    (unless (eq stage-writes :unspecified)
+      (setq out (append out (list :stage-writes (and stage-writes t)))))
+    (unless (eq allow-effects :unspecified)
+      (unless (and (listp allow-effects) (cl-every #'keywordp allow-effects))
+        (signal 'lispm-kernel-plan-error
+                (list (format "Sandbox :allow-effects must be a list of keywords: %S"
+                              allow-effects))))
+      (setq out (append out (list :allow-effects (copy-sequence allow-effects)))))
+    (when deny-paths
+      (unless (and (listp deny-paths) (cl-every #'stringp deny-paths))
+        (signal 'lispm-kernel-plan-error
+                (list (format "Sandbox :deny-paths must be a list of strings: %S"
+                              deny-paths))))
+      (setq out (append out (list :deny-paths (copy-sequence deny-paths)))))
+    (when allowed-roots
+      (unless (and (listp allowed-roots) (cl-every #'stringp allowed-roots))
+        (signal 'lispm-kernel-plan-error
+                (list (format "Sandbox :allowed-roots must be a list of strings: %S"
+                              allowed-roots))))
+      (setq out (append out (list :allowed-roots (copy-sequence allowed-roots)))))
+    out))
+
+(defun lispm-kernel-plan--normalize-sandbox (runtime sandbox &optional remote-prefix)
+  "Normalize TRAMP and home-relative paths in SANDBOX plist for RUNTIME."
+  (when sandbox
+    (unless (proper-list-p sandbox)
+      (signal 'lispm-kernel-wire-error
+              (list (format "Plan :sandbox must be a proper plist: %S" sandbox))))
+    (let ((out '())
+          (tail sandbox))
+      (while (consp tail)
+        (let ((k (car tail))
+              (rest (cdr tail)))
+          (push k out)
+          (when (consp rest)
+            (let ((v (car rest)))
+              (push (if (and (memq k '(:allowed-roots :deny-paths)) (listp v))
+                        (mapcar (lambda (p)
+                                  (if (stringp p)
+                                      (lispm-kernel-plan--local-path runtime p remote-prefix)
+                                    p))
+                                v)
+                      v)
+                    out))
+            (setq tail (cdr rest)))
+          (unless (consp rest)
+            (setq tail nil))))
+      (nreverse out))))
+
 (cl-defun lispm-kernel-plan-compile (runtime plan &key (root default-directory)
-                                             strict-par on-result
+                                             strict-par sandbox on-result
                                              (owner 0) (generation 0) (priority 0)
                                              (timeout lispm-kernel-request-timeout))
   "Submit PLAN to RUNTIME's `:plan-compile' job for static check and scheduling.
 ROOT is the workspace root used to canonicalize relative file paths.
 When STRICT-PAR is non-nil, conflicting calls inside a `par' combinator
 fail compilation instead of being partitioned into sequential waves.
+Optional SANDBOX is a policy plist from `lispm-algebraic-sandbox'.
 ON-RESULT, OWNER, GENERATION, PRIORITY, and TIMEOUT behave as in
 `lispm-kernel-submit'."
   (let* ((local-root (lispm-kernel-plan--local-root runtime root))
          (remote-prefix (lispm-kernel-plan--remote-prefix-for-root runtime root))
-         (input (list :plan (lispm-kernel-plan--normalize-form runtime plan remote-prefix)
-                      :root local-root
-                      :strict-par (and strict-par t))))
+         (norm-sb (lispm-kernel-plan--normalize-sandbox runtime sandbox remote-prefix))
+         (input (append (list :plan (lispm-kernel-plan--normalize-form runtime plan remote-prefix)
+                              :root local-root
+                              :strict-par (and strict-par t))
+                        (when norm-sb (list :sandbox norm-sb)))))
     (lispm-kernel-submit runtime 'plan-compile input
                          :owner owner
                          :generation generation
@@ -349,22 +425,25 @@ ON-RESULT, OWNER, GENERATION, PRIORITY, and TIMEOUT behave as in
 
 (cl-defun lispm-kernel-plan-run (runtime plan &key (root default-directory)
                                          (use-cache t) strict-par (threads 4)
-                                         on-result
+                                         sandbox on-result
                                          (owner 0) (generation 0) (priority 0)
                                          (timeout lispm-kernel-request-timeout))
   "Submit PLAN to RUNTIME's `:plan-run' job for parallel wave execution.
 ROOT is the workspace root.  When USE-CACHE is non-nil, stamp-validated
 caching is enabled for pure and `:read-fs' operators.  THREADS bounds
-the kernel subworker parallelism per wave.  ON-RESULT, OWNER,
-GENERATION, PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
+the kernel subworker parallelism per wave.  Optional SANDBOX is a policy
+plist from `lispm-algebraic-sandbox'.  ON-RESULT, OWNER, GENERATION,
+PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
   (cl-check-type threads (integer 1 32))
   (let* ((local-root (lispm-kernel-plan--local-root runtime root))
          (remote-prefix (lispm-kernel-plan--remote-prefix-for-root runtime root))
-         (input (list :plan (lispm-kernel-plan--normalize-form runtime plan remote-prefix)
-                      :root local-root
-                      :use-cache (and use-cache t)
-                      :strict-par (and strict-par t)
-                      :threads threads)))
+         (norm-sb (lispm-kernel-plan--normalize-sandbox runtime sandbox remote-prefix))
+         (input (append (list :plan (lispm-kernel-plan--normalize-form runtime plan remote-prefix)
+                              :root local-root
+                              :use-cache (and use-cache t)
+                              :strict-par (and strict-par t)
+                              :threads threads)
+                        (when norm-sb (list :sandbox norm-sb)))))
     (lispm-kernel-submit runtime 'plan-run input
                          :owner owner
                          :generation generation

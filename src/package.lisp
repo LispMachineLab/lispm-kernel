@@ -196,7 +196,24 @@
            #:plan-type-error
            #:plan-effect-error
            #:plan-budget-error
+           #:algebraic-sandbox-error
            #:plan-validation-error
+           ;; Algebraic sandbox policy
+           #:algebraic-sandbox-policy
+           #:make-algebraic-sandbox
+           #:algebraic-sandbox-policy-p
+           #:algebraic-sandbox-policy-allowed-roots
+           #:algebraic-sandbox-policy-deny-paths
+           #:algebraic-sandbox-policy-allow-effects
+           #:algebraic-sandbox-policy-allow-effects-p
+           #:algebraic-sandbox-policy-stage-writes
+           #:algebraic-sandbox-policy-world-policy
+           #:algebraic-sandbox-policy-world-router
+           #:parse-algebraic-sandbox
+           #:apply-algebraic-sandbox-wrapper
+           #:algebraic-sandbox-path-allowed-p
+           #:check-algebraic-sandbox-path
+           #:verify-algebraic-sandbox
            #:volatile-pseudo-path-p
            #:effect-domain
            ;; Operator specification & registry

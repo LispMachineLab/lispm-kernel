@@ -600,3 +600,105 @@
                        (:perform :read-file :id "rb" :path "b.txt")))
              (c (lispm-kernel/plan:compile-plan p :root dir)))
         (is (= 3 (length (lispm-kernel/plan:compiled-plan-waves c))))))))
+
+(deftest algebraic-sandbox-enforces-roots-denies-symlinks-effects-and-staging ()
+  (with-directory (outer)
+    (let* ((outer-dir (uiop:ensure-directory-pathname outer))
+           (ws (namestring (merge-pathnames "ws/" outer-dir)))
+           (git-dir (namestring (merge-pathnames "ws/.git/" outer-dir)))
+           (ok-file (namestring (merge-pathnames "ws/hello.txt" outer-dir)))
+           (denied-file (namestring (merge-pathnames "ws/.git/config" outer-dir)))
+           (outside-file (namestring (merge-pathnames "secret/token.txt" outer-dir)))
+           (escape-link (namestring (merge-pathnames "ws/escape.txt" outer-dir)))
+           (new-file (namestring (merge-pathnames "ws/new.txt" outer-dir)))
+           (ro-file (namestring (merge-pathnames "ws/ro.txt" outer-dir)))
+           (st-file (namestring (merge-pathnames "ws/st.txt" outer-dir))))
+      (ensure-directories-exist ok-file)
+      (ensure-directories-exist denied-file)
+      (ensure-directories-exist outside-file)
+      (with-open-file (s ok-file :direction :output :if-exists :supersede) (write-string "hello-sandbox" s))
+      (with-open-file (s denied-file :direction :output :if-exists :supersede) (write-string "git-secret" s))
+      (with-open-file (s outside-file :direction :output :if-exists :supersede) (write-string "outside-secret" s))
+      (sb-posix:symlink outside-file escape-link)
+      (let ((policy (lispm-kernel/plan:make-algebraic-sandbox
+                     :root ws
+                     :allowed-roots (list ws)
+                     :deny-paths (list git-dir)
+                     :allow-effects '(:read-fs)
+                     :stage-writes t)))
+        ;; 1. In-root read + auto-staged write succeed under :allow-effects (:read-fs) + :stage-writes t.
+        (let* ((res (lispm-kernel/plan:execute-plan
+                     `(:seq (:perform :read-file :id "r1" :path ,ok-file)
+                            (:perform :write-file :id "w1" :path ,new-file
+                                      :content "staged-content"))
+                     :root ws
+                     :sandbox policy
+                     :use-cache nil)))
+          (is (eq t (getf res :ok)))
+          (is (string= "hello-sandbox" (plan-test-result-by-id res "r1")))
+          (is (= 1 (length (getf res :staged-patches))))
+          (is (null (probe-file new-file))))
+        ;; 2. Path outside :allowed-roots rejected with algebraic-sandbox-error.
+        (signals lispm-kernel/plan:algebraic-sandbox-error
+          (lispm-kernel/plan:execute-plan
+           `(:perform :read-file :id "bad-out" :path ,outside-file)
+           :root ws :sandbox policy :use-cache nil))
+        ;; 3. Symlink inside workspace pointing outside :allowed-roots rejected.
+        (signals lispm-kernel/plan:algebraic-sandbox-error
+          (lispm-kernel/plan:execute-plan
+           `(:perform :read-file :id "bad-link" :path ,escape-link)
+           :root ws :sandbox policy :use-cache nil))
+        ;; 4. Path matching :deny-paths (.git) rejected.
+        (signals lispm-kernel/plan:algebraic-sandbox-error
+          (lispm-kernel/plan:execute-plan
+           `(:perform :read-file :id "bad-git" :path ,denied-file)
+           :root ws :sandbox policy :use-cache nil))
+        ;; 5. Disallowed effect (:world) rejected statically before execution.
+        (signals lispm-kernel/plan:algebraic-sandbox-error
+          (lispm-kernel/plan:execute-plan
+           '(:perform :run-shell :id "sh" :command "echo nope")
+           :root ws :sandbox policy :use-cache nil))
+        ;; 6. Fallback cannot swallow algebraic-sandbox-error.
+        (signals lispm-kernel/plan:algebraic-sandbox-error
+          (lispm-kernel/plan:execute-plan
+           `(:fallback (:perform :read-file :id "p" :path ,outside-file)
+                       (:call :echo :id "b" :value "bypassed"))
+           :root ws :sandbox policy :use-cache nil))
+        ;; 7. :search-files skips denied .git and escaping symlinks, only matching allowed files.
+        (let* ((res (lispm-kernel/plan:execute-plan
+                     `(:perform :search-files :id "s1" :path ,ws :pattern "secret|hello")
+                     :root ws :sandbox policy :use-cache nil))
+               (hits (plan-test-result-by-id res "s1")))
+          (is (= 1 (length hits)))
+          (is (search "hello.txt" (getf (first hits) :file))))
+        ;; 8. Presets (:read-only, :staged, :workspace) + :world routing & fail-closed.
+        (let ((ro (lispm-kernel/plan:make-algebraic-sandbox :root ws :preset :read-only))
+              (st (lispm-kernel/plan:make-algebraic-sandbox :root ws :preset :staged))
+              (ws-unrouted (lispm-kernel/plan:make-algebraic-sandbox :root ws :preset :workspace))
+              (routed-calls '()))
+          (signals lispm-kernel/plan:algebraic-sandbox-error
+            (lispm-kernel/plan:execute-plan
+             `(:perform :write-file :id "w-ro" :path ,ro-file :content "x")
+             :root ws :sandbox ro :use-cache nil))
+          (let ((st-res (lispm-kernel/plan:execute-plan
+                         `(:perform :write-file :id "w-st" :path ,st-file :content "ok")
+                         :root ws :sandbox st :use-cache nil)))
+            (is (= 1 (length (getf st-res :staged-patches)))))
+          ;; :workspace defaults :world-policy to :route; without a router it fails closed.
+          (signals lispm-kernel/plan:algebraic-sandbox-error
+            (lispm-kernel/plan:execute-plan
+             '(:perform :run-shell :id "sh1" :command "echo hi")
+             :root ws :sandbox ws-unrouted :use-cache nil))
+          ;; With a :world-router (e.g. lispm-sandbox), :world routes through it cleanly.
+          (let* ((ws-routed (lispm-kernel/plan:make-algebraic-sandbox
+                             :root ws :preset :workspace
+                             :world-router (lambda (op args sb)
+                                             (push (list op (getf args :command)
+                                                         (lispm-kernel/plan:algebraic-sandbox-policy-allowed-roots sb))
+                                                   routed-calls)
+                                             (list :exit 0 :stdout "routed-ok"))))
+                 (r-res (lispm-kernel/plan:execute-plan
+                         '(:perform :run-shell :id "sh2" :command "echo hi")
+                         :root ws :sandbox ws-routed :use-cache nil)))
+            (is (= 1 (length routed-calls)))
+            (is (string= "routed-ok" (getf (plan-test-result-by-id r-res "sh2") :stdout)))))))))
