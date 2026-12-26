@@ -342,10 +342,11 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
 
 ;;;; Execution context & fail-closed algebraic effect handlers
 
-(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes budget-owner overlay-owner))
+(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes budget-owner overlay-owner (root ".")))
                           (:copier nil))
   "Thread-safe execution context collecting staged patches, wire budgets, and overlay indexes."
   (lock (sb-thread:make-mutex :name "plan-exec-ctx") :read-only t)
+  (root "." :type string :read-only t)
   (staged-patches '() :type list)
   (max-bytes nil :type (or null (integer 1)) :read-only t)
   (max-clone-bytes *plan-max-clone-bytes* :type (integer 0) :read-only t)
@@ -841,6 +842,35 @@ Returns (values VALUE HANDLED-P)."
                   (max 0 (- (plan-exec-ctx-acc-bytes budget-target) reserved)))))
         (sb-posix:closedir directory)))))
 
+(defun exec-search-files-op (args &optional ctx)
+  "Search `:path' (defaulting to plan root) for `:pattern'; return (values ITEMS NIL)."
+  (let* ((raw-path (getf args :path))
+         (path (if (and (stringp raw-path) (plusp (length raw-path)))
+                   raw-path
+                   (or (and ctx (plan-exec-ctx-root ctx)) ".")))
+         (pattern (getf args :pattern))
+         (glob (getf args :glob))
+         (case-fold (and (getf args :case-fold) t))
+         (matcher (handler-case (lispm-kernel::compile-matcher pattern case-fold)
+                    (error (err)
+                      (error 'plan-validation-error
+                             :reason (format nil "Invalid :search-files pattern ~S: ~A"
+                                             pattern err)))))
+         (glob-pred (lispm-kernel::make-glob-predicate
+                     glob (if (lispm-kernel::searchable-directory-p path) path nil)))
+         (all-files (lispm-kernel::expand-search-entries (list path) glob-pred))
+         (items '())
+         (count 0))
+    (declare (type fixnum count))
+    (dolist (file all-files)
+      (when (zerop (logand count 15))
+        (checkpoint))
+      (incf count)
+      (let ((entry (lispm-kernel::scan-one-file file matcher (* 1024 1024) 200)))
+        (when (consp entry)
+          (push entry items))))
+    (values (nreverse items) nil)))
+
 (defun run-builtin-op (op args &optional ctx)
   "Execute built-in kernel OP on ARGS; return (values VALUE OBSERVED-STAMP)."
   (case op
@@ -848,6 +878,7 @@ Returns (values VALUE HANDLED-P)."
     (:read-file (exec-read-file-op args))
     (:stat-file (exec-stat-file-op args))
     (:list-dir (exec-list-dir-op args ctx))
+    (:search-files (exec-search-files-op args ctx))
     (otherwise
      (error 'plan-effect-error
             :reason (format nil "No kernel executor registered for operator ~S" op)))))
@@ -1086,7 +1117,8 @@ Returns (values VALUE HANDLED-P)."
                                                      (make-plan-exec-ctx
                                                       :max-bytes (plan-exec-ctx-max-bytes ctx)
                                                       :budget-owner root-budget
-                                                      :overlay-owner root-overlay))))
+                                                      :overlay-owner root-overlay
+                                                      :root (plan-exec-ctx-root ctx)))))
                           (entries (loop for it in items
                                          for ictx in item-ctxs
                                          for idx from 0
@@ -1168,7 +1200,10 @@ Returns (values VALUE HANDLED-P)."
          (local-ctx (make-plan-exec-ctx
                      :max-bytes (and parent-ctx (plan-exec-ctx-max-bytes parent-ctx))
                      :budget-owner nil
-                     :overlay-owner (and parent-ctx (or (plan-exec-ctx-overlay-owner parent-ctx) parent-ctx))))
+                     :overlay-owner (and parent-ctx (or (plan-exec-ctx-overlay-owner parent-ctx) parent-ctx))
+                     :root (if parent-ctx
+                               (plan-exec-ctx-root parent-ctx)
+                               (compiled-plan-root sub-compiled))))
          (committed nil))
     (unwind-protect
          (let ((triples (execute-scheduled-waves sub-compiled registry cache executors
@@ -1414,7 +1449,8 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                  (or bound registry))
                (or (compiled-plan-registry compiled) registry)))
          (eff-strict-par (or strict-par (compiled-plan-strict-par compiled)))
-         (ctx (make-plan-exec-ctx :max-bytes max-bytes))
+         (ctx (make-plan-exec-ctx :max-bytes max-bytes
+                                  :root (compiled-plan-root compiled)))
          (by-id (make-hash-table :test #'equal))
          (triples (execute-scheduled-waves compiled eff-registry cache executors
                                            use-cache threads by-id ctx eff-strict-par))
@@ -1458,7 +1494,7 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
 
 ;;;; Kernel wire jobs (:plan-compile and :plan-run)
 
-(defparameter *wire-builtin-ops* '(:echo :read-file :stat-file :list-dir)
+(defparameter *wire-builtin-ops* '(:echo :read-file :stat-file :list-dir :search-files)
   "Operators with built-in kernel executors available to wire `:plan-compile'/`:plan-run' jobs.")
 
 (defun verify-wire-plan-executable (compiled)
