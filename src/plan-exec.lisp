@@ -409,7 +409,7 @@ Returns (values VALUE HIT-P)."
       (when (consp entry)
         (let* ((k (car entry))
                (v (if (consp (cdr entry)) (cadr entry) (cdr entry)))
-               (norm-k (and (stringp k) (normalize-plan-path root k))))
+               (norm-k (and (stringp k) (normalize-plan-path root k :expand-home t))))
           (when (and norm-k (not (nth-value 1 (gethash norm-k tbl))))
             (incf key-bytes (utf8-byte-length norm-k *plan-max-overlay-key-bytes*))
             (when (> key-bytes *plan-max-overlay-key-bytes*)
@@ -747,7 +747,7 @@ Returns (values VALUE HANDLED-P)."
                                               ;; Normalize newly substituted :path values once for fs-domain ops.
                                               (if (and (eq k :path) (stringp extracted)
                                                        spec (eq (effect-domain (op-spec-effect spec)) :fs))
-                                                  (normalize-plan-path root extracted :collapse-dotdot nil)
+                                                  (normalize-plan-path root extracted :collapse-dotdot nil :expand-home t)
                                                   extracted))))
                                         v))))
                ;; Already-sorted plist; share immutable values until exposed to mutable boundaries.
@@ -1111,7 +1111,8 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                  (when (and strict-par (not (compiled-plan-strict-par compiled)))
                    (error 'plan-effect-error
                           :reason "Compiled plan was not validated with :strict-par t"))
-                 (let ((checked (make-hash-table :test #'equal))
+                 (let ((*plan-fs-id-cache* (make-hash-table :test #'equal))
+                       (checked (make-hash-table :test #'equal))
                        (res-memo (make-hash-table :test #'equal))
                        (par-memo (make-hash-table :test #'equal))
                        (sdeps-memo (make-hash-table :test #'equal))

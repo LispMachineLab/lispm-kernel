@@ -150,34 +150,31 @@ When FIELD is non-nil, it must be a keyword projecting a field from a
 
 ;;;; Kernel wire client functions
 
-(defun lispm-kernel-plan--expand-tilde-preserving-dotdot (path &optional remote-prefix)
-  "Expand a leading `~' in PATH against REMOTE-PREFIX without collapsing `..'."
-  (if (and (stringp path) (string-match "\\`\\(~[^/]*\\)\\(.*\\)\\'" path))
-      (let* ((head (match-string 1 path))
-             (tail (match-string 2 path))
-             (home (lispm-kernel-local-path
-                    (if remote-prefix
-                        (expand-file-name (concat remote-prefix head))
-                      (expand-file-name head)))))
-        (concat (directory-file-name home) tail))
-    path))
+(declare-function tramp-tramp-file-p "tramp" (name))
+(declare-function tramp-dissect-file-name "tramp" (name &optional nodefault))
+(declare-function tramp-file-name-localname "tramp" (vec))
 
 (defun lispm-kernel-plan--raw-tramp-localname (path remote-prefix)
   "Extract raw unexpanded remote localname from PATH with REMOTE-PREFIX.
-Normalizes empty or home-relative remote localnames to `~' before expanding."
-  (let* ((raw (if (and (stringp remote-prefix)
-                       (string-prefix-p remote-prefix path))
-                  (substring path (length remote-prefix))
-                (lispm-kernel-local-path path)))
-         (home-rel (cond
-                    ((zerop (length raw)) "~")
-                    ((or (string-prefix-p "/" raw) (string-prefix-p "~" raw)) raw)
-                    (t (concat "~/" raw)))))
-    (lispm-kernel-plan--expand-tilde-preserving-dotdot home-rel remote-prefix)))
+Normalizes empty or home-relative remote localnames to `~' for kernel expansion."
+  (let* ((raw (cond
+               ((and (stringp remote-prefix)
+                     (string-prefix-p remote-prefix path))
+                (substring path (length remote-prefix)))
+               ((and (fboundp 'tramp-tramp-file-p)
+                     (tramp-tramp-file-p path)
+                     (fboundp 'tramp-dissect-file-name)
+                     (fboundp 'tramp-file-name-localname))
+                (or (tramp-file-name-localname (tramp-dissect-file-name path)) ""))
+               (t (lispm-kernel-local-path path)))))
+    (cond
+     ((zerop (length raw)) "~")
+     ((or (string-prefix-p "/" raw) (string-prefix-p "~" raw)) raw)
+     (t (concat "~/" raw)))))
 
 (defun lispm-kernel-plan--local-root (runtime root)
   "Validate ROOT against RUNTIME's host and return its host-local path.
-Preserves `..' segments so the kernel resolves symlink traversals on disk."
+Preserves `..' segments and defers `~' expansion to the target kernel."
   (let ((raw (if (null root) "." root)))
     (unless (and (stringp raw) (> (length raw) 0))
       (signal 'lispm-kernel-wire-error
@@ -190,12 +187,12 @@ Preserves `..' segments so the kernel resolves symlink traversals on disk."
       (lispm-kernel-plan--raw-tramp-localname raw (file-remote-p raw)))
      ((string-prefix-p "~" raw)
       (if (lispm-kernel-same-host-p runtime "/")
-          (lispm-kernel-plan--expand-tilde-preserving-dotdot raw nil)
+          raw
         (let ((base-dir (or default-directory ".")))
           (unless (lispm-kernel-same-host-p runtime base-dir)
             (signal 'lispm-kernel-state-error
                     (list (format "Plan root %S does not match kernel host" base-dir))))
-          (lispm-kernel-plan--expand-tilde-preserving-dotdot raw (file-remote-p base-dir)))))
+          raw)))
      ((file-name-absolute-p raw)
       (unless (lispm-kernel-same-host-p runtime raw)
         (signal 'lispm-kernel-state-error
@@ -216,8 +213,7 @@ Preserves `..' segments so the kernel resolves symlink traversals on disk."
 
 (defun lispm-kernel-plan--local-path (runtime path &optional remote-prefix)
   "Validate PATH against RUNTIME's host when remote and return host-local path.
-Expands leading `~' on RUNTIME's host (using REMOTE-PREFIX when remote) and
-preserves `..' segments so the kernel resolves symlink traversals on disk."
+Preserves `..' segments and defers `~' expansion to the target kernel."
   (cond
    ((and (stringp path) (file-remote-p path))
     (let ((remote (file-remote-p path)))
@@ -227,7 +223,7 @@ preserves `..' segments so the kernel resolves symlink traversals on disk."
       (lispm-kernel-plan--raw-tramp-localname path remote)))
    ((and (stringp path) (string-prefix-p "~" path))
     (if (lispm-kernel-same-host-p runtime "/")
-        (lispm-kernel-plan--expand-tilde-preserving-dotdot path nil)
+        path
       (let ((prefix (or remote-prefix
                         (let ((base-dir (or default-directory ".")))
                           (and (lispm-kernel-same-host-p runtime base-dir)
@@ -235,7 +231,7 @@ preserves `..' segments so the kernel resolves symlink traversals on disk."
         (unless prefix
           (signal 'lispm-kernel-state-error
                   (list (format "Plan path %S does not match kernel host" path))))
-        (lispm-kernel-plan--expand-tilde-preserving-dotdot path prefix))))
+        path)))
    (t path)))
 
 (defun lispm-kernel-plan--normalize-plist (runtime plist &optional remote-prefix)

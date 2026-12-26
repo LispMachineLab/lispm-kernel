@@ -318,7 +318,7 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
            (if (eq resolved :dangling) :all (list :prefix resolved))))
         (t res)))
 
-(declaim (ftype (function (t t &key (:collapse-dotdot t)) string) normalize-plan-path)
+(declaim (ftype (function (t t &key (:collapse-dotdot t) (:expand-home t)) string) normalize-plan-path)
          (ftype (function (t) t) strip-trailing-slash))
 
 (defun anchor-path-to-cwd (path)
@@ -962,22 +962,24 @@ Traverses proper list tails iteratively at the same nesting depth."
               (if (plusp (length tail)) tail "/")
               (concatenate 'string trimmed tail))))))
 
-(defun normalize-plan-path (root raw &key (collapse-dotdot t))
+(defun normalize-plan-path (root raw &key (collapse-dotdot t) (expand-home nil))
   "Resolve RAW path against ROOT lexically without filesystem side effects.
-When COLLAPSE-DOTDOT is nil, preserve `..' segments so OS symlink traversal is not altered."
+When COLLAPSE-DOTDOT is nil, preserve `..' segments so OS symlink traversal is not altered.
+When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host once."
   (when (tramp-qualified-path-p raw)
     (error 'plan-validation-error
            :reason (format nil "Unresolved TRAMP-qualified path ~S is not a local path" raw)))
   (when (and (stringp raw) (> (utf8-byte-length raw *plan-max-path-bytes*) *plan-max-path-bytes*))
     (error 'plan-validation-error
            :reason (format nil "Path exceeds ~D-byte limit" *plan-max-path-bytes*)))
-  (let* ((raw (expand-home-plan-path raw))
+  (let* ((raw (if expand-home (expand-home-plan-path raw) raw))
          (raw-len (length raw))
          (dir-req-p (and (plusp raw-len)
                          (or (char= (char raw (1- raw-len)) #\/)
                              (and (>= raw-len 2)
                                   (string= raw "/." :start1 (- raw-len 2))))))
-         (base (expand-home-plan-path (if (and (stringp root) (plusp (length root))) root ".")))
+         (base-raw (if (and (stringp root) (plusp (length root))) root "."))
+         (base (if expand-home (expand-home-plan-path base-raw) base-raw))
          (joined (if (and (plusp raw-len) (char= (char raw 0) #\/))
                      raw
                      (if (string= base "/")
