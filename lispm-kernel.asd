@@ -40,6 +40,7 @@
                (:file "sessions")
                (:file "plan")
                (:file "plan-compile")
+               (:file "algebraic-sandbox")
                (:file "plan-exec")
                (:file "agent-tools")
                (:file "agent")

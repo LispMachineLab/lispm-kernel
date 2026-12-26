@@ -226,6 +226,53 @@
                         (plist-get (lispm-kernel-runtime-hello rt) :features))))
       (lispm-kernel-stop rt))))
 
+(ert-deftest lispm-kernel-algebraic-sandbox-wire-roundtrip ()
+  (skip-unless (and lispm-kernel-plan-test-program
+                    (file-executable-p lispm-kernel-plan-test-program)))
+  (let* ((tmp (make-temp-file "lispm-plan-sb-" t))
+         (ws (expand-file-name "ws" tmp))
+         (ok-file (expand-file-name "ok.txt" ws))
+         (secret (expand-file-name "secret.txt" tmp))
+         (lispm-kernel-experimental-plan t)
+         (rt (lispm-kernel-start lispm-kernel-plan-test-program)))
+    (unwind-protect
+        (progn
+          (make-directory ws t)
+          (with-temp-file ok-file (insert "inside-ws"))
+          (with-temp-file secret (insert "outside-ws"))
+          (should (lispm-kernel-plan-test--wait
+                   rt (lambda () (lispm-kernel-runtime-hello rt))))
+          (let ((sb (lispm-algebraic-sandbox
+                     :allowed-roots (list ws)
+                     :allow-effects '(:read-fs)
+                     :stage-writes t))
+                (done-ok nil)
+                (res-ok nil)
+                (done-bad nil)
+                (res-bad nil))
+            (lispm-kernel-plan-run
+             rt
+             (lispm-plan-seq
+              (lispm-plan-perform :read-file :path ok-file)
+              (lispm-plan-perform :write-file :path (expand-file-name "staged.txt" ws) :content "hi"))
+             :root ws :sandbox sb :use-cache nil
+             :on-result (lambda (k v) (setq done-ok t res-ok (cons k v))))
+            (should (lispm-kernel-plan-test--wait rt (lambda () done-ok)))
+            (should (eq 'success (car res-ok)))
+            (should (= 1 (length (plist-get (cdr res-ok) :staged-patches))))
+            (should-not (file-exists-p (expand-file-name "staged.txt" ws)))
+            ;; Outside path rejected by sandbox
+            (lispm-kernel-plan-run
+             rt
+             (lispm-plan-perform :read-file :path secret)
+             :root ws :sandbox sb :use-cache nil
+             :on-result (lambda (k v) (setq done-bad t res-bad (cons k v))))
+            (should (lispm-kernel-plan-test--wait rt (lambda () done-bad)))
+            (should (eq 'failed (car res-bad)))
+            (should (string-match-p "sandbox" (downcase (format "%s" (cdr res-bad)))))))
+      (lispm-kernel-stop rt)
+      (delete-directory tmp t))))
+
 (provide 'lispm-kernel-plan-test)
 
 ;;; lispm-kernel-plan-test.el ends here

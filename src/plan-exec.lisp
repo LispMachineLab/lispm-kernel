@@ -342,11 +342,12 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
 
 ;;;; Execution context & fail-closed algebraic effect handlers
 
-(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes budget-owner overlay-owner (root ".")))
+(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes budget-owner overlay-owner (root ".") sandbox))
                           (:copier nil))
   "Thread-safe execution context collecting staged patches, wire budgets, and overlay indexes."
   (lock (sb-thread:make-mutex :name "plan-exec-ctx") :read-only t)
   (root "." :type string :read-only t)
+  (sandbox nil :type (or null algebraic-sandbox-policy) :read-only t)
   (staged-patches '() :type list)
   (max-bytes nil :type (or null (integer 1)) :read-only t)
   (max-clone-bytes *plan-max-clone-bytes* :type (integer 0) :read-only t)
@@ -845,9 +846,13 @@ Returns (values VALUE HANDLED-P)."
 (defun exec-search-files-op (args &optional ctx)
   "Search `:path' (defaulting to plan root) for `:pattern'; return (values ITEMS NIL)."
   (let* ((raw-path (getf args :path))
+         (plan-root (or (and ctx (plan-exec-ctx-root ctx)) "."))
+         (sandbox (and ctx (plan-exec-ctx-sandbox ctx)))
          (path (if (and (stringp raw-path) (plusp (length raw-path)))
                    raw-path
-                   (or (and ctx (plan-exec-ctx-root ctx)) ".")))
+                   plan-root))
+         (_ (when sandbox
+              (check-algebraic-sandbox-path path sandbox nil :search-files)))
          (pattern (getf args :pattern))
          (glob (getf args :glob))
          (case-fold (and (getf args :case-fold) t))
@@ -858,30 +863,38 @@ Returns (values VALUE HANDLED-P)."
                                              pattern err)))))
          (glob-pred (lispm-kernel::make-glob-predicate
                      glob (if (lispm-kernel::searchable-directory-p path) path nil)))
-         (all-files (lispm-kernel::expand-search-entries (list path) glob-pred))
+         (dir-pred (when sandbox
+                     (lambda (d) (algebraic-sandbox-path-allowed-p d sandbox nil))))
+         (all-files (lispm-kernel::expand-search-entries (list path) glob-pred dir-pred))
          (items '())
          (count 0))
-    (declare (type fixnum count))
+    (declare (ignore _) (type fixnum count))
     (dolist (file all-files)
       (when (zerop (logand count 15))
         (checkpoint))
       (incf count)
-      (let ((entry (lispm-kernel::scan-one-file file matcher (* 1024 1024) 200)))
-        (when (consp entry)
-          (push entry items))))
+      (when (or (null sandbox) (algebraic-sandbox-path-allowed-p file sandbox nil))
+        (let ((entry (lispm-kernel::scan-one-file file matcher (* 1024 1024) 200)))
+          (when (consp entry)
+            (push entry items)))))
     (values (nreverse items) nil)))
 
 (defun run-builtin-op (op args &optional ctx)
   "Execute built-in kernel OP on ARGS; return (values VALUE OBSERVED-STAMP)."
-  (case op
-    (:echo (values (clone-plan-value (getf args :value)) nil))
-    (:read-file (exec-read-file-op args))
-    (:stat-file (exec-stat-file-op args))
-    (:list-dir (exec-list-dir-op args ctx))
-    (:search-files (exec-search-files-op args ctx))
-    (otherwise
-     (error 'plan-effect-error
-            :reason (format nil "No kernel executor registered for operator ~S" op)))))
+  (let ((sandbox (and ctx (plan-exec-ctx-sandbox ctx))))
+    (when (and sandbox (member op '(:read-file :stat-file :list-dir) :test #'eq))
+      (let ((p (getf args :path)))
+        (when (stringp p)
+          (check-algebraic-sandbox-path p sandbox nil op))))
+    (case op
+      (:echo (values (clone-plan-value (getf args :value)) nil))
+      (:read-file (exec-read-file-op args))
+      (:stat-file (exec-stat-file-op args))
+      (:list-dir (exec-list-dir-op args ctx))
+      (:search-files (exec-search-files-op args ctx))
+      (otherwise
+       (error 'plan-effect-error
+              :reason (format nil "No kernel executor registered for operator ~S" op))))))
 
 ;;;; Dataflow resolution, branch-isolated recovery, and wave execution
 
@@ -1028,16 +1041,45 @@ Returns (values VALUE HANDLED-P)."
                                (schemas-compatible-p (op-spec-in-schema spec)
                                                      (op-spec-in-schema builtin-spec))))
          (cache-read-active (and use-cache cache (null custom) matches-builtin)))
-    (multiple-value-bind (hval handled-p)
-        (try-apply-effect-handler effective spec ctx root)
-      (when handled-p
-        (unless (value-matches-type-p hval (op-spec-out-type spec))
-          (error 'plan-type-error
-                 :op op
-                 :reason (format nil "Handler result ~A does not match output type ~S of ~S"
-                                 (format-diagnostic-value hval) (op-spec-out-type spec) op)))
-        (record-exec-bytes ctx hval)
-        (return-from execute-single-call (values (plan-call-id effective) hval nil))))
+    (let* ((sandbox (and ctx (plan-exec-ctx-sandbox ctx)))
+           (eff (op-spec-effect spec)))
+      ;; Enforce filesystem path/resource bounds BEFORE applying non-mock handlers
+      ;; (e.g. :stage-patch / :overlay) so dynamic `:ref' paths cannot bypass policy.
+      (check-algebraic-sandbox-call-paths effective spec sandbox root t)
+      (multiple-value-bind (hval handled-p)
+          (try-apply-effect-handler effective spec ctx root)
+        (when handled-p
+          (unless (value-matches-type-p hval (op-spec-out-type spec))
+            (error 'plan-type-error
+                   :op op
+                   :reason (format nil "Handler result ~A does not match output type ~S of ~S"
+                                   (format-diagnostic-value hval) (op-spec-out-type spec) op)))
+          (record-exec-bytes ctx hval)
+          (return-from execute-single-call (values (plan-call-id effective) hval nil))))
+      (when (and sandbox (eq eff :world))
+        (ecase (algebraic-sandbox-policy-world-policy sandbox)
+          (:deny
+           (error 'algebraic-sandbox-error
+                  :reason (format nil "World operator ~S is denied by sandbox :world-policy :deny" op)))
+          (:route
+           (let ((router (algebraic-sandbox-policy-world-router sandbox)))
+             (unless router
+               (error 'algebraic-sandbox-error
+                      :reason (format nil "World operator ~S requires a sandbox :world-router (fail-closed)" op)))
+             (record-exec-attempt ctx)
+             (unwind-protect
+                  (let ((val (funcall router op (clone-plan-value-for-ctx ctx (plan-call-args effective)) sandbox)))
+                    (unless (value-matches-type-p val (op-spec-out-type spec))
+                      (error 'plan-type-error
+                             :op op
+                             :reason (format nil "World router result ~A does not match output type ~S of ~S"
+                                             (format-diagnostic-value val) (op-spec-out-type spec) op)))
+                    (record-exec-bytes ctx val)
+                    (return-from execute-single-call
+                      (values (plan-call-id effective) (clone-plan-value-for-ctx ctx val) nil)))
+               (when cache
+                 (plan-cache-bump-epoch cache)))))
+          (:allow nil))))
     (unless custom
       (unless matches-builtin
         (error 'plan-effect-error
@@ -1118,7 +1160,8 @@ Returns (values VALUE HANDLED-P)."
                                                       :max-bytes (plan-exec-ctx-max-bytes ctx)
                                                       :budget-owner root-budget
                                                       :overlay-owner root-overlay
-                                                      :root (plan-exec-ctx-root ctx)))))
+                                                      :root (plan-exec-ctx-root ctx)
+                                                      :sandbox (plan-exec-ctx-sandbox ctx)))))
                           (entries (loop for it in items
                                          for ictx in item-ctxs
                                          for idx from 0
@@ -1130,7 +1173,7 @@ Returns (values VALUE HANDLED-P)."
                                         (lambda (entry)
                                           (destructuring-bind (it ictx idx) entry
                                             (handler-bind
-                                                ((plan-budget-error
+                                                (((or plan-budget-error algebraic-sandbox-error)
                                                    (lambda (e)
                                                      (sb-ext:compare-and-swap (car budget-box) nil e))))
                                               (if speculative-p
@@ -1138,7 +1181,7 @@ Returns (values VALUE HANDLED-P)."
                                                       (execute-wave-item it registry cache executors
                                                                          use-cache inner-threads by-id plan-root
                                                                          ictx strict-par saw-world)
-                                                    (plan-budget-error (e) (error e))
+                                                    ((or plan-budget-error algebraic-sandbox-error) (e) (error e))
                                                     (error (e)
                                                       (loop for cur = (car err-box)
                                                             while (or (null cur) (< idx (car cur)))
@@ -1203,7 +1246,8 @@ Returns (values VALUE HANDLED-P)."
                      :overlay-owner (and parent-ctx (or (plan-exec-ctx-overlay-owner parent-ctx) parent-ctx))
                      :root (if parent-ctx
                                (plan-exec-ctx-root parent-ctx)
-                               (compiled-plan-root sub-compiled))))
+                               (compiled-plan-root sub-compiled))
+                     :sandbox (and parent-ctx (plan-exec-ctx-sandbox parent-ctx))))
          (committed nil))
     (unwind-protect
          (let ((triples (execute-scheduled-waves sub-compiled registry cache executors
@@ -1238,7 +1282,11 @@ Returns (values VALUE HANDLED-P)."
            (let* ((members (mapcar (lambda (c) (resolve-plan-call c by-id root registry ctx))
                                    raw-members))
                   (spec (find-op-spec op registry))
+                  (sandbox (and ctx (plan-exec-ctx-sandbox ctx)))
                   (write-op-p (and spec (effect-write-p (op-spec-effect spec)))))
+             (when sandbox
+               (dolist (m members)
+                 (check-algebraic-sandbox-call-paths m spec sandbox root t)))
              (record-exec-attempt ctx (length members))
              (record-executed-merged-count ctx (max 0 (1- (length members))))
              (unwind-protect
@@ -1274,7 +1322,7 @@ Returns (values VALUE HANDLED-P)."
                      (parallel-map
                       (lambda (call)
                         (handler-bind
-                            ((plan-budget-error
+                            (((or plan-budget-error algebraic-sandbox-error)
                                (lambda (e)
                                  (sb-ext:compare-and-swap (car budget-box) nil e))))
                           (multiple-value-bind (id val cached-p)
@@ -1299,7 +1347,7 @@ Returns (values VALUE HANDLED-P)."
                     (return (execute-subplan body registry cache executors
                                              use-cache threads by-id root ctx strict-par saw-world
                                              compiled-body))
-                  (plan-budget-error (e)
+                  ((or plan-budget-error algebraic-sandbox-error) (e)
                     (error e))
                   (error (e)
                     (when (= attempt max-n)
@@ -1310,7 +1358,7 @@ Returns (values VALUE HANDLED-P)."
          (execute-subplan (plan-fallback-primary item) registry cache executors
                           use-cache threads by-id root ctx strict-par saw-world
                           (plan-fallback-compiled-primary item))
-       (plan-budget-error (e)
+       ((or plan-budget-error algebraic-sandbox-error) (e)
          (error e))
        (error ()
          (checkpoint)
@@ -1346,13 +1394,19 @@ Returns (values VALUE HANDLED-P)."
                                        (registry *default-op-registry* registry-supplied-p)
                                        (cache *kernel-plan-cache*) (use-cache t)
                                        executors (strict-par nil) (threads 4)
-                                       (max-bytes *plan-max-wire-bytes*))
+                                       (max-bytes *plan-max-wire-bytes*)
+                                       sandbox)
   "Compile (if needed) and execute PLAN-OR-SEXP across `lispm-kernel' parallel waves.
+Optional SANDBOX is a `algebraic-sandbox-policy' or wire plist enforcing effect and path bounds.
 Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :stats ...)."
   (let* ((executors (normalize-executors-table executors))
+         (policy (parse-algebraic-sandbox sandbox (if (compiled-plan-p plan-or-sexp)
+                                                   (compiled-plan-root plan-or-sexp)
+                                                   root)))
          (compiled (if (compiled-plan-p plan-or-sexp)
                        plan-or-sexp
-                       (compile-plan plan-or-sexp :root root :registry registry
+                       (compile-plan (apply-algebraic-sandbox-wrapper plan-or-sexp policy)
+                                     :root root :registry registry
                                      :strict-par strict-par)))
          (eff-registry
            (if (compiled-plan-p plan-or-sexp)
@@ -1449,13 +1503,16 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                  (or bound registry))
                (or (compiled-plan-registry compiled) registry)))
          (eff-strict-par (or strict-par (compiled-plan-strict-par compiled)))
+         (_ (when policy (verify-algebraic-sandbox compiled policy)))
          (ctx (make-plan-exec-ctx :max-bytes max-bytes
-                                  :root (compiled-plan-root compiled)))
+                                  :root (compiled-plan-root compiled)
+                                  :sandbox policy))
          (by-id (make-hash-table :test #'equal))
          (triples (execute-scheduled-waves compiled eff-registry cache executors
                                            use-cache threads by-id ctx eff-strict-par))
          (ordered-ids '())
          (sub-deduped 0))
+    (declare (ignore _))
     (dolist (triple triples)
       (destructuring-bind (id _val status) triple
         (declare (ignore _val))
@@ -1547,14 +1604,17 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
 Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMENTAL_PLAN=1')."
   (unless *experimental-plan*
     (job-error "Experimental plan IR is disabled (pass --experimental-plan or set LISPM_KERNEL_EXPERIMENTAL_PLAN=1)"))
-  (destructuring-bind (&key plan (root "." root-supplied-p) strict-par) input
+  (destructuring-bind (&key plan (root "." root-supplied-p) strict-par sandbox) input
     (handler-case
         (let* ((eff-root (validate-wire-root root root-supplied-p))
-               (compiled (compile-plan plan :root eff-root
+               (policy (parse-algebraic-sandbox sandbox eff-root))
+               (compiled (compile-plan (apply-algebraic-sandbox-wrapper plan policy)
+                                       :root eff-root
                                        :strict-par (and strict-par t)))
                (_ (verify-wire-plan-executable compiled))
+               (_sb (when policy (verify-algebraic-sandbox compiled policy)))
                (payload (compiled-plan-to-sexp compiled :max-bytes *plan-max-wire-bytes*)))
-          (declare (ignore _))
+          (declare (ignore _ _sb))
           (when (> (estimate-datum-bytes payload *plan-max-wire-bytes*) *plan-max-wire-bytes*)
             (error 'plan-budget-error
                    :reason (format nil "Compiled plan response exceeds ~D-byte wire budget"
@@ -1568,20 +1628,24 @@ Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMEN
 Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMENTAL_PLAN=1')."
   (unless *experimental-plan*
     (job-error "Experimental plan IR is disabled (pass --experimental-plan or set LISPM_KERNEL_EXPERIMENTAL_PLAN=1)"))
-  (destructuring-bind (&key plan (root "." root-supplied-p) (use-cache t) strict-par (threads 4)) input
+  (destructuring-bind (&key plan (root "." root-supplied-p) (use-cache t) strict-par (threads 4) sandbox) input
     (check-type threads (integer 1 32))
     (handler-case
         (let* ((eff-root (validate-wire-root root root-supplied-p))
-               (compiled (compile-plan plan :root eff-root
+               (policy (parse-algebraic-sandbox sandbox eff-root))
+               (compiled (compile-plan (apply-algebraic-sandbox-wrapper plan policy)
+                                       :root eff-root
                                        :strict-par (and strict-par t)))
                (_ (verify-wire-plan-executable compiled))
+               (_sb (when policy (verify-algebraic-sandbox compiled policy)))
                (payload (execute-plan compiled
                                       :root eff-root
                                       :use-cache (and use-cache t)
                                       :strict-par (and strict-par t)
                                       :threads threads
-                                      :max-bytes *plan-max-wire-bytes*)))
-          (declare (ignore _))
+                                      :max-bytes *plan-max-wire-bytes*
+                                      :sandbox policy)))
+          (declare (ignore _ _sb))
           (when (> (estimate-datum-bytes payload *plan-max-wire-bytes*) *plan-max-wire-bytes*)
             (error 'plan-budget-error
                    :reason (format nil "Plan response exceeds ~D-byte wire budget"
