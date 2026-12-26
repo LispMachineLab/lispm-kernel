@@ -348,7 +348,7 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
   (lock (sb-thread:make-mutex :name "plan-exec-ctx") :read-only t)
   (staged-patches '() :type list)
   (max-bytes nil :type (or null (integer 1)) :read-only t)
-  (max-clone-bytes *plan-max-clone-bytes* :type (integer 1) :read-only t)
+  (max-clone-bytes *plan-max-clone-bytes* :type (integer 0) :read-only t)
   (budget-owner nil :type (or null plan-exec-ctx) :read-only t)
   (overlay-owner nil :type (or null plan-exec-ctx) :read-only t)
   (plist-indexes (make-hash-table :test #'eq) :type hash-table :read-only t)

@@ -1079,23 +1079,39 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
        (let ((active (make-hash-table :test #'eq))
              (nodes 0)
              (bytes 0))
-         (labels ((charge (dn db)
+         (labels ((refund-shared (dn db)
+                    (when *plan-clone-budget-nodes*
+                      (incf (car *plan-clone-budget-nodes*) dn))
+                    (when *plan-clone-budget-bytes*
+                      (incf (car *plan-clone-budget-bytes*) db)))
+                  (charge (dn db)
                     (incf nodes dn)
                     (incf bytes db)
                     (when (or (and max-nodes (> nodes max-nodes))
                               (and max-bytes (> bytes max-bytes)))
+                      (decf nodes dn)
+                      (decf bytes db)
                       (error 'plan-budget-error
                              :reason "Plan value expansion exceeds maximum clone budget"))
                     (charge-shared dn db))
-                (clone-rec (x depth)
+                  (refund (dn db)
+                    (decf nodes dn)
+                    (decf bytes db)
+                    (refund-shared dn db))
+                  (clone-rec (x depth)
                   (when (and max-depth (> depth max-depth))
                     (error 'plan-budget-error
                            :reason (format nil "Plan value nesting exceeds maximum depth ~D" max-depth)))
                   (cond
                     ((plan-arg-ref-p x)
-                     (let ((tid (clone-rec (plan-arg-ref-target-id x) (1+ depth))))
+                     (let ((committed nil))
                        (charge 1 32)
-                       (make-plan-arg-ref tid (plan-arg-ref-field x))))
+                       (unwind-protect
+                            (let ((tid (clone-rec (plan-arg-ref-target-id x) (1+ depth))))
+                              (setf committed t)
+                              (make-plan-arg-ref tid (plan-arg-ref-field x)))
+                         (unless committed
+                           (refund 1 32)))))
                     ((stringp x)
                      (charge 1 (+ 16 (string-storage-bytes x)))
                      (copy-seq x))
@@ -1122,8 +1138,15 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                                        :reason "Circular list payload is not permitted in Plan IR"))
                               (setf (gethash x active) t)
                               (push x visited-cells)
-                              (let* ((head-val (clone-rec (car x) (1+ depth)))
-                                     (head (progn (charge 1 16) (cons head-val nil)))
+                              (let* ((head
+                                       (let ((committed nil))
+                                         (charge 1 16)
+                                         (unwind-protect
+                                              (let ((head-val (clone-rec (car x) (1+ depth))))
+                                                (setf committed t)
+                                                (cons head-val nil))
+                                           (unless committed
+                                             (refund 1 16)))))
                                      (tail head)
                                      (cur (cdr x)))
                                 (loop while (consp cur)
@@ -1133,8 +1156,15 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                                                   :reason "Circular list payload is not permitted in Plan IR"))
                                          (setf (gethash cur active) t)
                                          (push cur visited-cells)
-                                         (let* ((el-val (clone-rec (car cur) (1+ depth)))
-                                                (cell (progn (charge 1 16) (cons el-val nil))))
+                                         (let ((cell
+                                                 (let ((committed nil))
+                                                   (charge 1 16)
+                                                   (unwind-protect
+                                                        (let ((el-val (clone-rec (car cur) (1+ depth))))
+                                                          (setf committed t)
+                                                          (cons el-val nil))
+                                                     (unless committed
+                                                       (refund 1 16))))))
                                            (setf (cdr tail) cell
                                                  tail cell
                                                  cur (cdr cur))))
