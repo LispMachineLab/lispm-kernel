@@ -1049,16 +1049,18 @@ Signals `plan-syntax-error' on circular lists or vectors, and `plan-budget-error
 when expanding shared structure exceeds MAX-NODES, MAX-BYTES, or MAX-DEPTH.
 Traverses list tails iteratively so flat lists do not consume stack proportional to length."
   (flet ((charge-shared (dn db)
+           (when (and *plan-clone-budget-nodes*
+                      (< (- (car *plan-clone-budget-nodes*) dn) 0))
+             (error 'plan-budget-error
+                    :reason "Aggregate plan value cloning exceeds maximum node budget"))
+           (when (and *plan-clone-budget-bytes*
+                      (< (- (car *plan-clone-budget-bytes*) db) 0))
+             (error 'plan-budget-error
+                    :reason "Aggregate plan value cloning exceeds maximum byte budget"))
            (when *plan-clone-budget-nodes*
-             (decf (car *plan-clone-budget-nodes*) dn)
-             (when (minusp (car *plan-clone-budget-nodes*))
-               (error 'plan-budget-error
-                      :reason "Aggregate plan value cloning exceeds maximum node budget")))
+             (decf (car *plan-clone-budget-nodes*) dn))
            (when *plan-clone-budget-bytes*
-             (decf (car *plan-clone-budget-bytes*) db)
-             (when (minusp (car *plan-clone-budget-bytes*))
-               (error 'plan-budget-error
-                      :reason "Aggregate plan value cloning exceeds maximum byte budget")))))
+             (decf (car *plan-clone-budget-bytes*) db))))
     (cond
       ((stringp datum)
        (let ((sb (string-storage-bytes datum)))
@@ -1091,9 +1093,9 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                            :reason (format nil "Plan value nesting exceeds maximum depth ~D" max-depth)))
                   (cond
                     ((plan-arg-ref-p x)
-                     (charge 1 32)
-                     (make-plan-arg-ref (clone-rec (plan-arg-ref-target-id x) (1+ depth))
-                                        (plan-arg-ref-field x)))
+                     (let ((tid (clone-rec (plan-arg-ref-target-id x) (1+ depth))))
+                       (charge 1 32)
+                       (make-plan-arg-ref tid (plan-arg-ref-field x))))
                     ((stringp x)
                      (charge 1 (+ 16 (string-storage-bytes x)))
                      (copy-seq x))
@@ -1118,10 +1120,10 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                                 (error 'plan-syntax-error
                                        :form nil
                                        :reason "Circular list payload is not permitted in Plan IR"))
-                              (charge 1 16)
                               (setf (gethash x active) t)
                               (push x visited-cells)
-                              (let* ((head (cons (clone-rec (car x) (1+ depth)) nil))
+                              (let* ((head-val (clone-rec (car x) (1+ depth)))
+                                     (head (progn (charge 1 16) (cons head-val nil)))
                                      (tail head)
                                      (cur (cdr x)))
                                 (loop while (consp cur)
@@ -1129,10 +1131,10 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                                            (error 'plan-syntax-error
                                                   :form nil
                                                   :reason "Circular list payload is not permitted in Plan IR"))
-                                         (charge 1 16)
                                          (setf (gethash cur active) t)
                                          (push cur visited-cells)
-                                         (let ((cell (cons (clone-rec (car cur) (1+ depth)) nil)))
+                                         (let* ((el-val (clone-rec (car cur) (1+ depth)))
+                                                (cell (progn (charge 1 16) (cons el-val nil))))
                                            (setf (cdr tail) cell
                                                  tail cell
                                                  cur (cdr cur))))
