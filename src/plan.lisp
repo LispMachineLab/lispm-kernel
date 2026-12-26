@@ -979,7 +979,7 @@ Traverses proper list tails iteratively at the same nesting depth."
               (or (null slash2) (< colon1 slash2))
               (every (lambda (ch) (or (alpha-char-p ch) (digit-char-p ch) (char= ch #\-)))
                      (subseq path 1 colon1))
-              (position #\: path :start (1+ colon1))))))
+              (position #\: path :start (1+ colon1) :end slash2)))))
 
 (defun expand-home-plan-path (path)
   "Expand leading `~' or `~user' in PATH on the local host, preserving `..' segments."
