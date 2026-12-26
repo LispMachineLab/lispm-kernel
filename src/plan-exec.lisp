@@ -865,13 +865,12 @@ Returns (values VALUE HANDLED-P)."
              (item-results
                (if multi
                    (let* ((budget-box (cons nil nil))
-                          (root-budget (and ctx (or (plan-exec-ctx-budget-owner ctx) ctx)))
                           (root-overlay (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx)))
                           (item-ctxs (loop repeat (length items)
                                            collect (when ctx
                                                      (make-plan-exec-ctx
                                                       :max-bytes (plan-exec-ctx-max-bytes ctx)
-                                                      :budget-owner root-budget
+                                                      :budget-owner nil
                                                       :overlay-owner root-overlay))))
                           (pairs (mapcar #'cons items item-ctxs)))
                       (unwind-protect
@@ -926,7 +925,7 @@ Returns (values VALUE HANDLED-P)."
          (local-by-id (copy-result-table parent-by-id))
          (local-ctx (make-plan-exec-ctx
                      :max-bytes (and parent-ctx (plan-exec-ctx-max-bytes parent-ctx))
-                     :budget-owner (and parent-ctx (or (plan-exec-ctx-budget-owner parent-ctx) parent-ctx))
+                     :budget-owner nil
                      :overlay-owner (and parent-ctx (or (plan-exec-ctx-overlay-owner parent-ctx) parent-ctx))))
          (committed nil))
     (unwind-protect

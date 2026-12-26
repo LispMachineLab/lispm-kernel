@@ -796,15 +796,26 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
                      (symlink-deps-overlap-resource-p sdeps-b lex-a)
                      (symlink-deps-overlap-resource-p sdeps-b par-a)))
                (flet ((collapse-lex-res (res)
-                        (cond
-                          ((not is-fs) res)
-                          ((stringp res)
-                           (strip-trailing-slash (normalize-plan-path "." res :collapse-dotdot t)))
-                          ((and (consp res) (eq (car res) :prefix) (stringp (cadr res)))
-                           (list :prefix
-                                 (strip-trailing-slash
-                                  (normalize-plan-path "." (cadr res) :collapse-dotdot t))))
-                          (t res))))
+                        (if (not is-fs)
+                            res
+                            (let ((ck (and *plan-fs-id-cache* (cons :collapse-lex res))))
+                              (when ck
+                                (multiple-value-bind (hit found-p) (gethash ck *plan-fs-id-cache*)
+                                  (when found-p
+                                    (return-from collapse-lex-res hit))))
+                              (let ((collapsed
+                                      (cond
+                                        ((stringp res)
+                                         (strip-trailing-slash
+                                          (normalize-plan-path "." res :collapse-dotdot t)))
+                                        ((and (consp res) (eq (car res) :prefix) (stringp (cadr res)))
+                                         (list :prefix
+                                               (strip-trailing-slash
+                                                (normalize-plan-path "." (cadr res) :collapse-dotdot t))))
+                                        (t res))))
+                                (when ck
+                                  (setf (gethash ck *plan-fs-id-cache*) collapsed))
+                                collapsed)))))
                  (resources-overlap-p (collapse-lex-res lex-a)
                                       (collapse-lex-res lex-b)
                                       :check-disk nil

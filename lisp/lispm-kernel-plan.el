@@ -181,9 +181,9 @@ Preserves `..' segments so the kernel resolves symlink traversals on disk."
           (signal 'lispm-kernel-state-error
                   (list (format "Plan root %S does not match kernel host" base-dir))))
         (cond
-         ((file-name-absolute-p raw) raw)
          ((string-prefix-p "~" raw)
           (lispm-kernel-plan--expand-tilde-preserving-dotdot raw (file-remote-p base-dir)))
+         ((file-name-absolute-p raw) raw)
          ((equal raw ".")
           (lispm-kernel-local-path base-dir))
          (t
