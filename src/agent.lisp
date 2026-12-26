@@ -816,21 +816,31 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
         (t (princ-to-string result))))
 
 (defun agent-find-batch-reply-item (items cid wire-id unique-wire-p)
-  "Find validated reply plist with `:status' and `:result' in ITEMS for call CID."
+  "Find uniquely matching validated reply plist in ITEMS for call CID.
+Rejects inconsistent `(:key :call-id)' pairs and ambiguous duplicate replies."
   (flet ((complete-reply-p (e)
            (and (agent-valid-plist-p e)
                 (agent-plist-member-p e :status)
                 (agent-plist-member-p e :result))))
-    (or (find-if (lambda (e)
-                   (and (complete-reply-p e)
-                        (equal (getf e :key) cid)))
-                 items)
-        (when unique-wire-p
-          (find-if (lambda (e)
-                     (and (complete-reply-p e)
-                          (not (agent-plist-member-p e :key))
-                          (equal (getf e :call-id) wire-id)))
-                   items)))))
+    (let ((by-key '())
+          (by-wire '()))
+      (dolist (e items)
+        (when (complete-reply-p e)
+          (let ((has-key (agent-plist-member-p e :key))
+                (has-cid (agent-plist-member-p e :call-id)))
+            (cond
+              (has-key
+               (when (equal (getf e :key) cid)
+                 (if (and has-cid (not (equal (getf e :call-id) wire-id)))
+                     (return-from agent-find-batch-reply-item nil)
+                     (push e by-key))))
+              ((and unique-wire-p has-cid (equal (getf e :call-id) wire-id))
+               (push e by-wire))))))
+      (cond
+        ((and by-key by-wire) nil)
+        ((= (length by-key) 1) (first by-key))
+        ((and (null by-key) (= (length by-wire) 1)) (first by-wire))
+        (t nil)))))
 
 (defun agent-handle-effect-reply-cmd (mgr actor effect-id status result)
   "Apply `:agent-effect-reply' for ACTOR/EFFECT-ID (single or batched)."

@@ -293,6 +293,7 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
   (max-bytes nil :type (or null (integer 1)) :read-only t)
   (budget-owner nil :type (or null plan-exec-ctx) :read-only t)
   (overlay-owner nil :type (or null plan-exec-ctx) :read-only t)
+  (plist-indexes (make-hash-table :test #'eq) :type hash-table :read-only t)
   (acc-bytes 0 :type (integer 0))
   (executed-count 0 :type (integer 0))
   (cache-hit-count 0 :type (integer 0))
@@ -774,7 +775,36 @@ Returns (values VALUE HANDLED-P)."
 
 ;;;; Dataflow resolution, branch-isolated recovery, and wave execution
 
-(defun resolve-plan-call (call by-id root registry)
+(defun build-plist-field-index (val)
+  "Validate VAL as a finite proper plist and return an `eq' hash table of first-occurrence fields, or `:invalid'."
+  (if (not (valid-plist-p val))
+      :invalid
+      (let ((tbl (make-hash-table :test #'eq)))
+        (loop for (k v) on val by #'cddr
+              do (multiple-value-bind (_ existing-p) (gethash k tbl)
+                   (declare (ignore _))
+                   (unless existing-p
+                     (setf (gethash k tbl) v))))
+        tbl)))
+
+(defun lookup-plist-field (ctx val fld)
+  "Return (values VALUE FOUND-P VALID-PLIST-P) for FLD in VAL, caching per-producer index on CTX."
+  (let* ((owner (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx)))
+         (idx (if owner
+                  (sb-thread:with-mutex ((plan-exec-ctx-lock owner))
+                    (multiple-value-bind (hit found-p)
+                        (gethash val (plan-exec-ctx-plist-indexes owner))
+                      (if found-p
+                          hit
+                          (setf (gethash val (plan-exec-ctx-plist-indexes owner))
+                                (build-plist-field-index val)))))
+                  (build-plist-field-index val))))
+    (if (eq idx :invalid)
+        (values nil nil nil)
+        (multiple-value-bind (v found-p) (gethash fld idx)
+          (values v found-p t)))))
+
+(defun resolve-plan-call (call by-id root registry &optional ctx)
   "Resolve `plan-arg-ref' values in CALL from BY-ID, validate types, and normalize new paths."
   (let* ((args (plan-call-args call))
          (has-ref (loop for (_k v) on args by #'cddr thereis (plan-arg-ref-p v))))
@@ -795,20 +825,20 @@ Returns (values VALUE HANDLED-P)."
                                                                      (format-diagnostic-value tid))))
                                             (let ((extracted
                                                     (if fld
-                                                        (if (valid-plist-p val)
-                                                            (let* ((missing (load-time-value (list :missing)))
-                                                                   (found (getf val fld missing)))
-                                                              (when (eq found missing)
-                                                                (error 'plan-type-error
-                                                                       :op (plan-call-op call) :field k
-                                                                       :reason (format nil "Missing :field ~S in plist output of ~A"
-                                                                                       fld (format-diagnostic-value tid))))
-                                                              found)
+                                                        (multiple-value-bind (found field-p valid-p)
+                                                            (lookup-plist-field ctx val fld)
+                                                          (unless valid-p
                                                             (error 'plan-type-error
                                                                    :op (plan-call-op call) :field k
                                                                    :reason (format nil "Expected plist from ~A for :field ~S, got ~A"
                                                                                    (format-diagnostic-value tid) fld
                                                                                    (format-diagnostic-value val))))
+                                                          (unless field-p
+                                                            (error 'plan-type-error
+                                                                   :op (plan-call-op call) :field k
+                                                                   :reason (format nil "Missing :field ~S in plist output of ~A"
+                                                                                   fld (format-diagnostic-value tid))))
+                                                          found)
                                                         val)))
                                               ;; Normalize newly substituted :path values once for fs-domain ops.
                                               (if (and (eq k :path) (stringp extracted)
@@ -845,7 +875,7 @@ Returns (values VALUE HANDLED-P)."
 
 (defun execute-single-call (call registry cache executors use-cache &optional by-id (root ".") ctx)
   "Execute CALL through handlers, cache, or executor; return (values ID VALUE CACHED-P)."
-  (let* ((effective (if by-id (resolve-plan-call call by-id root registry) call))
+  (let* ((effective (if by-id (resolve-plan-call call by-id root registry ctx) call))
          (op (plan-call-op effective))
          (spec (find-op-spec op registry))
          (scalar-custom (and executors (gethash op executors)))
@@ -854,10 +884,10 @@ Returns (values VALUE HANDLED-P)."
                      (when batch-custom
                        (lambda (args)
                          (let ((vals (funcall batch-custom (list args))))
-                           (unless (and (listp vals) (= (length vals) 1))
+                           (unless (and (proper-list-p vals) (= (length vals) 1))
                              (error 'plan-effect-error
-                                    :reason (format nil "Batch executor for ~S returned ~D results for 1 member"
-                                                    op (if (listp vals) (length vals) 0))))
+                                    :reason (format nil "Batch executor for ~S returned ~A results for 1 member"
+                                                    op (if (proper-list-p vals) (length vals) "invalid"))))
                            (first vals))))))
          ;; Isolate custom executors and non-default registries from read caching.
          (builtin-spec (find-op-spec op *builtin-op-registry*))
@@ -1060,7 +1090,7 @@ Returns (values VALUE HANDLED-P)."
             (batch-key (cons :batch op))
             (batch-fn (and executors (gethash batch-key executors))))
        (if batch-fn
-           (let* ((members (mapcar (lambda (c) (resolve-plan-call c by-id root registry))
+           (let* ((members (mapcar (lambda (c) (resolve-plan-call c by-id root registry ctx))
                                    raw-members))
                   (spec (find-op-spec op registry))
                   (write-op-p (and spec (effect-write-p (op-spec-effect spec)))))
@@ -1070,10 +1100,10 @@ Returns (values VALUE HANDLED-P)."
                   (let ((vals (funcall batch-fn
                                        (mapcar (lambda (m) (clone-plan-value (plan-call-args m)))
                                                members))))
-                    (unless (and (listp vals) (= (length vals) (length members)))
+                    (unless (and (proper-list-p vals) (= (length vals) (length members)))
                       (error 'plan-effect-error
-                             :reason (format nil "Batch executor for ~S returned ~D results for ~D members"
-                                             op (if (listp vals) (length vals) 0) (length members))))
+                             :reason (format nil "Batch executor for ~S returned ~A results for ~D members"
+                                             op (if (proper-list-p vals) (length vals) "invalid") (length members))))
                     (dolist (val vals)
                       (when spec
                         (unless (value-matches-type-p val (op-spec-out-type spec))

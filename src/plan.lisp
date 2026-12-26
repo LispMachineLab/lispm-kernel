@@ -891,30 +891,54 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
 
 ;;;; Path canonicalization & default operator registry
 
-(defun clone-plan-value (datum)
+(defparameter *plan-max-clone-nodes* 131072
+  "Maximum cons cells and vector elements copied in a single `clone-plan-value' call.")
+
+(defparameter *plan-max-clone-bytes* (* 16 1024 1024)
+  "Maximum approximate bytes copied in a single `clone-plan-value' call.")
+
+(defun clone-plan-value (datum &key (max-nodes *plan-max-clone-nodes*)
+                                    (max-bytes *plan-max-clone-bytes*))
   "Return a deep copy of mutable list, string, and vector structure in DATUM.
-Signals `plan-syntax-error' on circular lists or vectors.
+Signals `plan-syntax-error' on circular lists or vectors, and `plan-budget-error'
+when expanding shared structure exceeds MAX-NODES or MAX-BYTES.
 Traverses list tails iteratively so flat lists do not consume stack proportional to length."
   (cond
-    ((stringp datum) (copy-seq datum))
+    ((stringp datum)
+     (when (and max-bytes (> (length datum) max-bytes))
+       (error 'plan-budget-error
+              :reason (format nil "Plan value string exceeds ~D-byte clone budget" max-bytes)))
+     (copy-seq datum))
     ((not (or (consp datum) (vectorp datum))) datum)
     (t
-     (let ((active (make-hash-table :test #'eq)))
-       (labels ((clone-rec (x)
+     (let ((active (make-hash-table :test #'eq))
+           (nodes 0)
+           (bytes 0))
+       (labels ((charge (dn db)
+                  (incf nodes dn)
+                  (incf bytes db)
+                  (when (or (and max-nodes (> nodes max-nodes))
+                            (and max-bytes (> bytes max-bytes)))
+                    (error 'plan-budget-error
+                           :reason "Plan value expansion exceeds maximum clone budget")))
+                (clone-rec (x)
                   (cond
-                    ((stringp x) (copy-seq x))
+                    ((stringp x)
+                     (charge 1 (+ 16 (length x)))
+                     (copy-seq x))
                     ((vectorp x)
                      (when (gethash x active)
                        (error 'plan-syntax-error
                               :form nil
                               :reason "Circular vector payload is not permitted in Plan IR"))
-                     (setf (gethash x active) t)
-                     (unwind-protect
-                          (let* ((n (length x))
-                                 (out (make-array n)))
-                            (dotimes (i n out)
-                              (setf (aref out i) (clone-rec (aref x i)))))
-                       (remhash x active)))
+                     (let ((n (length x)))
+                       (charge (1+ n) (+ 16 (* 8 n)))
+                       (setf (gethash x active) t)
+                       (unwind-protect
+                            (let ((out (make-array n)))
+                              (dotimes (i n out)
+                                (setf (aref out i) (clone-rec (aref x i)))))
+                         (remhash x active))))
                     ((consp x)
                      (let ((visited-cells '()))
                        (unwind-protect
@@ -923,6 +947,7 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                                 (error 'plan-syntax-error
                                        :form nil
                                        :reason "Circular list payload is not permitted in Plan IR"))
+                              (charge 1 16)
                               (setf (gethash x active) t)
                               (push x visited-cells)
                               (let* ((head (cons (clone-rec (car x)) nil))
@@ -933,6 +958,7 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                                            (error 'plan-syntax-error
                                                   :form nil
                                                   :reason "Circular list payload is not permitted in Plan IR"))
+                                         (charge 1 16)
                                          (setf (gethash cur active) t)
                                          (push cur visited-cells)
                                          (let ((cell (cons (clone-rec (car cur)) nil)))
