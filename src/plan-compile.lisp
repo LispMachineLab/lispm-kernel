@@ -1062,19 +1062,19 @@ Signals `plan-type-error' if the combined graph contains a cycle."
         (dolist (leaf (item-leaf-calls it))
           (let* ((spec (find-op-spec (plan-call-op leaf) registry))
                  (eff (and spec (op-spec-effect spec)))
-                 (raw-path (getf (plan-call-args leaf) :path)))
+                 (res-fn (and spec (op-spec-resource-fn spec)))
+                 (raw-res (or (plan-call-lexical-resource leaf)
+                              (and res-fn (funcall res-fn (plan-call-args leaf) "."))))
+                 (raw-path (resource-path-string raw-res)))
             (when (and eff
                        (eq (effect-domain eff) :fs)
                        (stringp raw-path)
                        (not (find eff (plan-call-handlers leaf) :key #'first :test #'eq)))
-              (let ((res-fn (op-spec-resource-fn spec)))
-                (when res-fn
-                  (let* ((raw-res (funcall res-fn (plan-call-args leaf) "."))
-                         (cached-id (cached-file-dev-inode raw-path))
-                         (dev-ino (and (consp cached-id) cached-id))
-                         (parent-res (resolve-parent-lexical-resource raw-res)))
-                    (push (list raw-path raw-res (plan-call-resource leaf) dev-ino parent-res)
-                          fs-assumptions))))))))
+              (let* ((cached-id (cached-file-dev-inode raw-path))
+                     (dev-ino (and (consp cached-id) cached-id))
+                     (parent-res (resolve-parent-lexical-resource raw-res)))
+                (push (list raw-path raw-res (plan-call-resource leaf) dev-ino parent-res)
+                      fs-assumptions))))))
       (make-compiled-plan
        waves
        all-refs

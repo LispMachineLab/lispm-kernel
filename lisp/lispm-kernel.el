@@ -304,6 +304,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
         (d (or depth 0))
         (insert-pos nil)
         (spliced-spec nil)
+        (need-split nil)
         (nested-s nil))
     (while (and spans (null insert-pos) (null spliced-spec) (not nested-s))
       (let* ((entry (pop spans))
@@ -311,6 +312,16 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
              (end (cadr entry))
              (tok (cddr entry)))
         (cond
+         (need-split
+          (setq need-split nil)
+          (if (< d 8)
+              (let ((res (lispm-kernel--splice-nested-raw spec pos end opts-done d)))
+                (pcase (nth 1 res)
+                  ('t (setq spliced-spec (nth 0 res)))
+                  ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
+                  ('nested-s (setq nested-s t))
+                  (_ (setq opts-done (nth 2 res) need-operand (nth 3 res)))))
+            (setq nested-s t)))
          (need-operand
           (setq need-operand nil))
          ((and (not opts-done) (equal tok "--"))
@@ -326,16 +337,16 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                                    spec (car nxt) (cadr nxt) opts-done d)))
                         (pcase (nth 1 res)
                           ('t (setq spliced-spec (nth 0 res)))
-                          ('need-split (setq nested-s 'need-split))
+                          ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
                           ('nested-s (setq nested-s t))
                           (_ (setq opts-done (nth 2 res) need-operand (nth 3 res)))))
-                    (setq nested-s 'need-split)))
+                    (setq need-split t)))
                  ((string-prefix-p "--split-string=" raw-tok)
                   (let ((res (lispm-kernel--splice-nested-raw
                               spec (+ pos (length "--split-string=")) end opts-done d)))
                     (pcase (nth 1 res)
                       ('t (setq spliced-spec (nth 0 res)))
-                      ('need-split (setq nested-s 'need-split))
+                      ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
                       ('nested-s (setq nested-s t))
                       (_ (setq opts-done (nth 2 res) need-operand (nth 3 res))))))
                  ((string-match "\\`-[iv0]*S" raw-tok)
@@ -351,7 +362,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                                (t (list spec 'need-split opts-done nil)))))
                     (pcase (nth 1 res)
                       ('t (setq spliced-spec (nth 0 res)))
-                      ('need-split (setq nested-s 'need-split))
+                      ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
                       ('nested-s (setq nested-s t))
                       (_ (setq opts-done (nth 2 res) need-operand (nth 3 res))))))
                  (t (setq nested-s t))))
@@ -367,7 +378,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
     (cond
      (spliced-spec
       (list spliced-spec t opts-done nil))
-     ((eq nested-s 'need-split)
+     (need-split
       (list spec 'need-split opts-done need-operand))
      (nested-s
       (list spec 'nested-s opts-done need-operand))

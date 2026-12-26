@@ -423,6 +423,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
       (when (consp (agent-turn-active-wave turn))
         (unless (every (lambda (c) (eq (agent-call-status c) :done))
                        (agent-turn-active-wave turn))
+          (agent-refresh-acting-state actor)
           (return-from agent-maybe-finish-wave nil))
         (when (consp (agent-turn-pending-waves turn))
           (agent-launch-next-wave mgr actor)
