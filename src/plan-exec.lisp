@@ -305,11 +305,10 @@ Returns (values VALUE HIT-P)."
         (incf (plan-exec-ctx-cache-hit-count owner) n)))))
 
 (defun record-merged-count (ctx n)
-  "Increment total merged batch calls N on CTX's root owner."
-  (let ((owner (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx))))
-    (when (and owner (plusp n))
-      (sb-thread:with-mutex ((plan-exec-ctx-lock owner))
-        (incf (plan-exec-ctx-merged-count owner) n)))))
+  "Increment total merged batch calls N on branch CTX (committed via `merge-exec-ctx')."
+  (when (and ctx (plusp n))
+    (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+      (incf (plan-exec-ctx-merged-count ctx) n))))
 
 (defun record-exec-bytes (ctx datum)
   "Account for DATUM's encoded wire size in CTX; signal `plan-budget-error' once over budget."
@@ -377,7 +376,12 @@ Returns (values VALUE HIT-P)."
                          :reason (format nil "Plan response exceeds ~D-byte wire budget" cap)))
                 (incf (plan-exec-ctx-acc-bytes budget-target) child-bytes))))))
     (let ((patches (sb-thread:with-mutex ((plan-exec-ctx-lock child))
-                     (reverse (plan-exec-ctx-staged-patches child)))))
+                     (reverse (plan-exec-ctx-staged-patches child))))
+          (merged (sb-thread:with-mutex ((plan-exec-ctx-lock child))
+                    (prog1 (plan-exec-ctx-merged-count child)
+                      (setf (plan-exec-ctx-merged-count child) 0)))))
+      (when (plusp merged)
+        (record-merged-count parent merged))
       (dolist (p patches)
         (record-staged-patch parent p)))))
 
@@ -922,8 +926,8 @@ Returns (values VALUE HANDLED-P)."
                     (target (plan-ref-target-id ref))
                     (val (gethash target local-by-id)))
                (push (list id val :deduped) triples)))
-           ;; Commit staged patches and results only after the subplan succeeds.
-           (record-merged-count parent-ctx (getf (compiled-plan-stats sub-compiled) :merged 0))
+           ;; Commit staged patches, merge counts, and results only after the subplan succeeds.
+           (record-merged-count local-ctx (getf (compiled-plan-stats sub-compiled) :merged 0))
            (merge-exec-ctx parent-ctx local-ctx)
            (setf committed t)
            triples)
