@@ -747,7 +747,7 @@ Returns (values VALUE HANDLED-P)."
                                               ;; Normalize newly substituted :path values once for fs-domain ops.
                                               (if (and (eq k :path) (stringp extracted)
                                                        spec (eq (effect-domain (op-spec-effect spec)) :fs))
-                                                  (normalize-plan-path root extracted)
+                                                  (normalize-plan-path root extracted :collapse-dotdot nil)
                                                   extracted))))
                                         v))))
                ;; Already-sorted plist; share immutable values until exposed to mutable boundaries.
