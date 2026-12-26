@@ -410,25 +410,32 @@ RUNTIME with `lispm-kernel-agent-effect-reply'."
                                         (funcall dispatch-fn tool input-json)
                                       (error (cons :error (error-message-string err)))))
                                    (status (if (consp raw) (car raw) :error))
-                                   (text (let ((v (if (consp raw) (cdr raw) raw)))
-                                           (cond ((stringp v) v)
-                                                 ((null v) "")
-                                                 (t (format "%s" v))))))
-                              (if (> (length text) avail)
+                                   (val (if (consp raw) (cdr raw) raw))
+                                   (val-len (cond ((stringp val) (length val))
+                                                  ((null val) 0)
+                                                  (t (length (prin1-to-string val))))))
+                              (if (> val-len avail)
                                   (cons :error err-msg)
-                                (cons status text)))))))
-                    (setq used-chars (+ used-chars (length (cdr outcome))))
+                                (cons status val)))))))
+                    (setq used-chars
+                          (+ used-chars
+                             (let ((v (cdr outcome)))
+                               (cond ((stringp v) (length v))
+                                     ((null v) 0)
+                                     (t (length (prin1-to-string v)))))))
                     (list :call-id call-id
                           :key key
                           :status (car outcome)
                           :result (cdr outcome))))
                 items)))
-          (setq replied t)
-          (lispm-kernel-agent-effect-reply runtime session effect-id :ok replies))
+          (let ((inhibit-quit t))
+            (lispm-kernel-agent-effect-reply runtime session effect-id :ok replies)
+            (setq replied t)))
       (unless replied
-        (ignore-errors
-          (lispm-kernel-agent-effect-reply
-           runtime session effect-id :error "Editor read batch interrupted"))))))
+        (let ((inhibit-quit t))
+          (ignore-errors
+            (lispm-kernel-agent-effect-reply
+             runtime session effect-id :error "Editor read batch interrupted")))))))
 
 (provide 'lispm-kernel-plan)
 

@@ -135,8 +135,13 @@ When EXPECTED-EPOCH is non-nil, skip insertion if CACHE's epoch advanced during 
 (defparameter *plan-cache-freshness-seconds* 2
   "Minimum age in seconds for both mtime and ctime before trusting a file stamp for reuse.")
 
-(defun stamp-safe-for-reuse-p (st &optional path value)
-  "Return true when ST is safe to trust for stamp-validated caching."
+(defun current-unix-seconds ()
+  "Return the current Unix timestamp in whole seconds."
+  (- (get-universal-time) 2208988800))
+
+(defun stamp-safe-for-reuse-p (st &optional path value now-unix)
+  "Return true when ST is safe to trust for stamp-validated caching.
+When NOW-UNIX is provided, evaluate freshness against that timestamp (e.g., read start)."
   (and (stamp-p st)
        (not (volatile-pseudo-path-p path))
        ;; Exclude pseudo-files whose stat reports size 0 yet reads produce non-empty content.
@@ -147,11 +152,11 @@ When EXPECTED-EPOCH is non-nil, skip insertion if CACHE's epoch advanced during 
                           (plusp (length (getf value :content)))))))
        (let ((guard *plan-cache-freshness-seconds*))
          (or (<= guard 0)
-             (let ((now-unix (- (get-universal-time) 2208988800))
+             (let ((ref-now (or now-unix (current-unix-seconds)))
                    (mtime-sec (floor (stamp-mtime st) 1000000000))
                    (ctime-sec (floor (stamp-ctime st) 1000000000)))
-               (and (< (+ mtime-sec guard) now-unix)
-                    (< (+ ctime-sec guard) now-unix)))))))
+               (and (< (+ mtime-sec guard) ref-now)
+                    (< (+ ctime-sec guard) ref-now)))))))
 
 (defun call-stamp-path (call)
   "Return the current requested filesystem `:path' of CALL for stamp validation."
@@ -210,9 +215,10 @@ Returns (values VALUE HIT-P)."
              (values nil nil))))))))
 
 (defun plan-cache-store (cache call spec value &optional (observed-stamp nil stamp-supplied-p)
-                               (read-epoch nil))
+                               (read-epoch nil) (read-time nil))
   "Store VALUE for CALL in CACHE with OBSERVED-STAMP (never re-statting negative or coarse results).
-When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the read started."
+When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the read started.
+When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read start)."
   (when (op-cacheable-p spec)
     (let* ((ckey (plan-call-effective-cache-key call))
            (eff (op-spec-effect spec))
@@ -221,7 +227,7 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
                    observed-stamp
                    (when (and (eq eff :read-fs) spath)
                      (file-stamp spath :follow t)))))
-      (unless (and (eq eff :read-fs) (not (stamp-safe-for-reuse-p st spath value)))
+      (unless (and (eq eff :read-fs) (not (stamp-safe-for-reuse-p st spath value read-time)))
         (let ((ebytes (+ (estimate-datum-storage-bytes ckey *plan-cache-max-item-bytes*)
                          (estimate-datum-storage-bytes value *plan-cache-max-item-bytes*))))
           (unless (> ebytes *plan-cache-max-item-bytes*)
@@ -276,11 +282,12 @@ Returns (values VALUE HIT-P)."
                 (plan-cache-evict-if-same cache ckey entry)
                 (values nil nil))))))))
 
-(defun plan-cache-put-file (key path stamp value &optional cache (read-epoch nil))
+(defun plan-cache-put-file (key path stamp value &optional cache (read-epoch nil) (read-time nil))
   "Store VALUE for KEY in CACHE validated by file STAMP of PATH.
-When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the read started."
+When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the read started.
+When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read start)."
   (let ((cache (or cache *kernel-plan-cache*)))
-    (when (stamp-safe-for-reuse-p stamp path value)
+    (when (stamp-safe-for-reuse-p stamp path value read-time)
       (multiple-value-bind (ckey ok-p) (bounded-file-cache-key key)
         (when ok-p
           (let ((ebytes (+ (estimate-datum-storage-bytes ckey *plan-cache-max-item-bytes*)
@@ -910,7 +917,7 @@ Returns (values VALUE HANDLED-P)."
                  (resource (if res-fn
                                (funcall res-fn
                                         (if builtin-res-fn-p canon-args (clone-plan-value canon-args))
-                                        (if builtin-res-fn-p "." root))
+                                        (if builtin-res-fn-p "." (copy-seq root)))
                                :all)))
             (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
                             :canonical-key nil
@@ -982,7 +989,10 @@ Returns (values VALUE HANDLED-P)."
     (let ((write-op-p (effect-write-p (op-spec-effect spec)))
           (read-epoch (when (and use-cache cache cache-read-active
                                  (not (effect-write-p (op-spec-effect spec))))
-                        (plan-cache-current-epoch cache))))
+                        (plan-cache-current-epoch cache)))
+          (read-time (when (and use-cache cache cache-read-active
+                                (not (effect-write-p (op-spec-effect spec))))
+                       (current-unix-seconds))))
       (record-exec-attempt ctx)
       (unwind-protect
            (multiple-value-bind (value observed-stamp)
@@ -997,7 +1007,7 @@ Returns (values VALUE HANDLED-P)."
              (record-exec-bytes ctx value)
              (let ((snap (if custom (clone-plan-value value) value)))
                (when (and use-cache cache cache-read-active (not write-op-p))
-                 (plan-cache-store cache effective spec snap observed-stamp read-epoch))
+                 (plan-cache-store cache effective spec snap observed-stamp read-epoch read-time))
                (values (plan-call-id effective) snap nil)))
         (when (and cache write-op-p)
           (if (stringp (plan-call-resource effective))
@@ -1288,11 +1298,13 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                        (res-memo (make-hash-table :test #'equal))
                        (par-memo (make-hash-table :test #'equal))
                        (sdeps-memo (make-hash-table :test #'equal))
-                       (stamp-memo (make-hash-table :test #'equal)))
+                       (stamp-memo (make-hash-table :test #'equal))
+                       (anc-memo (make-hash-table :test #'equal)))
                    (dolist (assumption (compiled-plan-fs-assumptions compiled))
                      (unless (gethash assumption checked)
                        (setf (gethash assumption checked) t)
-                       (destructuring-bind (raw-path raw-res expected-res expected-dev-ino expected-par expected-sdeps)
+                       (destructuring-bind (raw-path raw-res expected-res expected-dev-ino
+                                            expected-par expected-sdeps expected-anc)
                            assumption
                          (let* ((cur-res
                                   (multiple-value-bind (hit found-p) (gethash raw-res res-memo)
@@ -1318,11 +1330,18 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                                         hit
                                         (let ((st (file-stamp raw-path :follow t)))
                                           (setf (gethash raw-path stamp-memo)
-                                                (and st (cons (stamp-device st) (stamp-inode st)))))))))
+                                                (and st (cons (stamp-device st) (stamp-inode st))))))))
+                                (cur-anc
+                                  (multiple-value-bind (hit found-p) (gethash raw-path anc-memo)
+                                    (if found-p
+                                        hit
+                                        (setf (gethash raw-path anc-memo)
+                                              (nearest-existing-ancestor-identity raw-path))))))
                            (unless (and (equal cur-res expected-res)
                                         (equal cur-par expected-par)
                                         (equal cur-sdeps expected-sdeps)
-                                        (equal cur-dev-ino expected-dev-ino))
+                                        (equal cur-dev-ino expected-dev-ino)
+                                        (equal cur-anc expected-anc))
                              (error 'plan-effect-error
                                     :reason (format nil "Compiled plan filesystem alias/inode changed for ~S; recompile plan"
                                                     raw-path))))))))

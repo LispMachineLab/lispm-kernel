@@ -647,7 +647,7 @@
             (extracted-res (if (and res-fn (or builtin-res-fn-p (not has-dynamic-arg)))
                                (funcall res-fn
                                         (if builtin-res-fn-p canon-args (clone-plan-value canon-args))
-                                        (if builtin-res-fn-p "." root))
+                                        (if builtin-res-fn-p "." (copy-seq root)))
                                :all))
             (raw-resource (if (and fs-domain-p
                                    (not (eq extracted-res :all))
@@ -1280,7 +1280,10 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                  (eff (and spec (op-spec-effect spec)))
                  (res-fn (and spec (op-spec-resource-fn spec)))
                  (raw-res (or (plan-call-lexical-resource leaf)
-                              (and res-fn (funcall res-fn (plan-call-args leaf) "."))))
+                              (and res-fn
+                                   (funcall res-fn
+                                            (clone-plan-value (plan-call-args leaf))
+                                            (copy-seq ".")))))
                  (raw-path (resource-path-string raw-res)))
             (when (and eff
                        (eq (effect-domain eff) :fs)
@@ -1289,8 +1292,9 @@ Returns (values WAVES NEW-BARRIER-INFO)."
               (let* ((cached-id (cached-file-dev-inode raw-path))
                      (dev-ino (and (consp cached-id) cached-id))
                      (parent-res (resolve-parent-lexical-resource raw-res))
-                     (sdeps (collect-symlink-traversal-deps raw-path)))
-                (push (list raw-path raw-res (plan-call-resource leaf) dev-ino parent-res sdeps)
+                     (sdeps (collect-symlink-traversal-deps raw-path))
+                     (anc-id (nearest-existing-ancestor-identity raw-path)))
+                (push (list raw-path raw-res (plan-call-resource leaf) dev-ino parent-res sdeps anc-id)
                       fs-assumptions))))))
       (make-compiled-plan
        waves

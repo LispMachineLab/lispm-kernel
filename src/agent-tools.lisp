@@ -268,7 +268,9 @@ Validates and reuses the kernel's nanosecond file-stamp cache when unchanged."
               (let ((handled nil)
                     (output "")
                     (read-epoch (when *experimental-plan*
-                                  (lispm-kernel/plan:plan-cache-current-epoch))))
+                                  (lispm-kernel/plan:plan-cache-current-epoch)))
+                    (read-time (when *experimental-plan*
+                                 (- (get-universal-time) 2208988800))))
                 (lispm-kernel/files:with-regular-file (stream stamp path)
                   (when (lispm-kernel/files:stamp-p stamp)
                     (setf handled t)
@@ -277,7 +279,7 @@ Validates and reuses the kernel's nanosecond file-stamp cache when unchanged."
                       (setf output (agent-format-numbered-lines lines off lim more-p byte-trunc-p))
                       (when *experimental-plan*
                         (lispm-kernel/plan:plan-cache-put-file
-                         cache-key path stamp output nil read-epoch)))))
+                         cache-key path stamp output nil read-epoch read-time)))))
                 (unless handled
                   (job-error "Cannot read regular file: ~A" path))
                 (if *experimental-plan*

@@ -570,6 +570,94 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
           (ib (cached-file-dev-inode path-b)))
       (and (consp ia) (consp ib) (equal ia ib)))))
 
+(defun nearest-existing-ancestor-identity (path)
+  "Return `((DEV . INO) . SUFFIX-SEGMENTS)' for the nearest existing ancestor of PATH, or nil."
+  (when (stringp path)
+    (let ((cache-key (and *plan-fs-id-cache* (cons :ancestor-id path))))
+      (when cache-key
+        (multiple-value-bind (hit found-p) (gethash cache-key *plan-fs-id-cache*)
+          (when found-p
+            (return-from nearest-existing-ancestor-identity hit))))
+      (let* ((anchored (anchor-path-to-cwd path))
+             (cur (if (and (stringp anchored) (plusp (length anchored)))
+                      (let ((trimmed (string-right-trim "/" anchored)))
+                        (if (zerop (length trimmed)) "/" trimmed))
+                      nil))
+             (suffix '())
+             (result nil))
+        (when cur
+          (loop
+            (let ((id (cached-file-dev-inode cur)))
+              (when (consp id)
+                (setf result (cons id suffix))
+                (return)))
+            (when (string= cur "/")
+              (return))
+            (let ((slash (position #\/ cur :from-end t)))
+              (unless slash
+                (return))
+              (push (subseq cur (1+ slash)) suffix)
+              (setf cur (if (zerop slash) "/" (subseq cur 0 slash))))))
+        (when cache-key
+          (setf (gethash cache-key *plan-fs-id-cache*) result))
+        result))))
+
+(defun existing-ancestor-dev-inodes (path)
+  "Return a list of `(DEV . INO)' pairs for all existing ancestors of PATH (inclusive)."
+  (when (stringp path)
+    (let ((cache-key (and *plan-fs-id-cache* (cons :ancestor-set path))))
+      (when cache-key
+        (multiple-value-bind (hit found-p) (gethash cache-key *plan-fs-id-cache*)
+          (when found-p
+            (return-from existing-ancestor-dev-inodes hit))))
+      (let* ((anchored (anchor-path-to-cwd path))
+             (cur (if (and (stringp anchored) (plusp (length anchored)))
+                      (let ((trimmed (string-right-trim "/" anchored)))
+                        (if (zerop (length trimmed)) "/" trimmed))
+                      nil))
+             (ids '()))
+        (when cur
+          (loop
+            (let ((id (cached-file-dev-inode cur)))
+              (when (consp id)
+                (pushnew id ids :test #'equal)))
+            (when (string= cur "/")
+              (return))
+            (let ((slash (position #\/ cur :from-end t)))
+              (unless slash
+                (return))
+              (setf cur (if (zerop slash) "/" (subseq cur 0 slash))))))
+        (when cache-key
+          (setf (gethash cache-key *plan-fs-id-cache*) ids))
+        ids))))
+
+(defun suffix-prefix-ci-p (prefix suffix)
+  "Return true when path segment list PREFIX is a case/Unicode-folded prefix of SUFFIX."
+  (and (<= (length prefix) (length suffix))
+       (every (lambda (p s) (string= (path-fold-key p) (path-fold-key s)))
+              prefix suffix)))
+
+(defun same-disk-target-or-prefix-p (path-a path-b)
+  "Return true when PATH-A and PATH-B alias on disk via hard links, bind mounts,
+or aliased existing parent directories (including nonexistent leaf targets)."
+  (when (and (stringp path-a) (stringp path-b))
+    (let ((anc-a (nearest-existing-ancestor-identity path-a))
+          (anc-b (nearest-existing-ancestor-identity path-b)))
+      (when (and anc-a anc-b)
+        (let ((id-a (car anc-a))
+              (suf-a (cdr anc-a))
+              (id-b (car anc-b))
+              (suf-b (cdr anc-b)))
+          (or (and (equal id-a id-b)
+                   (or (member ".." suf-a :test #'string=)
+                       (member ".." suf-b :test #'string=)
+                       (suffix-prefix-ci-p suf-a suf-b)
+                       (suffix-prefix-ci-p suf-b suf-a)))
+              (and (null suf-a)
+                   (member id-a (existing-ancestor-dev-inodes path-b) :test #'equal))
+              (and (null suf-b)
+                   (member id-b (existing-ancestor-dev-inodes path-a) :test #'equal))))))))
+
 (defun volatile-pseudo-path-p (path)
   "Return true when PATH or its resolved target lies under `/proc', `/sys', or `/dev'."
   (labels ((pseudo-p (p)
@@ -629,28 +717,28 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
                 (or (path-prefix-ci-p (cadr res-a) (cadr res-b))
                     (path-prefix-ci-p (cadr res-b) (cadr res-a))))
            (and check-disk
-                (same-existing-file-p (cadr res-a) (cadr res-b)))))
+                (same-disk-target-or-prefix-p (cadr res-a) (cadr res-b)))))
       ((and (consp res-a) (eq (car res-a) :prefix))
        (or (path-prefix-p (cadr res-a) res-b)
            (and fs-p (stringp res-b)
                 (or (path-prefix-p res-b (cadr res-a))
                     (path-prefix-ci-p (cadr res-a) res-b)
                     (path-prefix-ci-p res-b (cadr res-a))))
-           (and check-disk (same-existing-file-p (cadr res-a) res-b))))
+           (and check-disk (same-disk-target-or-prefix-p (cadr res-a) res-b))))
       ((and (consp res-b) (eq (car res-b) :prefix))
        (or (path-prefix-p (cadr res-b) res-a)
            (and fs-p (stringp res-a)
                 (or (path-prefix-p res-a (cadr res-b))
                     (path-prefix-ci-p (cadr res-b) res-a)
                     (path-prefix-ci-p res-a (cadr res-b))))
-           (and check-disk (same-existing-file-p (cadr res-b) res-a))))
+           (and check-disk (same-disk-target-or-prefix-p (cadr res-b) res-a))))
       (t (or (equal res-a res-b)
              (and fs-p (stringp res-a) (stringp res-b)
                   (or (path-prefix-p res-a res-b)
                       (path-prefix-p res-b res-a)
                       (path-prefix-ci-p res-a res-b)
                       (path-prefix-ci-p res-b res-a)))
-             (and check-disk (same-existing-file-p res-a res-b)))))))
+             (and check-disk (same-disk-target-or-prefix-p res-a res-b)))))))
 
 (defun canonical-effect-row (effects)
   "Return a fresh sorted deduplicated Effect Row excluding `:pure'."
