@@ -710,19 +710,6 @@ Returns (values VALUE HANDLED-P)."
 
 ;;;; Dataflow resolution, branch-isolated recovery, and wave execution
 
-(defun format-diagnostic-value (val &optional (max-chars 200))
-  "Format VAL into a bounded single-line string for error diagnostics."
-  (let* ((*print-length* 8)
-         (*print-level* 4)
-         (*print-pretty* nil)
-         (*print-lines* 1)
-         (s (if (and (stringp val) (> (length val) max-chars))
-                (format nil "~S... (~D chars)" (subseq val 0 max-chars) (length val))
-                (format nil "~S" val))))
-    (if (> (length s) (+ max-chars 32))
-        (concatenate 'string (subseq s 0 (+ max-chars 29)) "...")
-        s)))
-
 (defun resolve-plan-call (call by-id root registry)
   "Resolve `plan-arg-ref' values in CALL from BY-ID, validate types, and normalize new paths."
   (let* ((args (plan-call-args call))
@@ -1188,7 +1175,8 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
         (setf (gethash id by-id) val)
         (push id ordered-ids)))
     (let* ((results (loop for id in (nreverse ordered-ids)
-                          collect (list :id (copy-seq id) :value (gethash id by-id))))
+                          collect (list :id (copy-seq id)
+                                        :value (clone-plan-value (gethash id by-id)))))
            (cstats (compiled-plan-stats compiled))
            (executed (plan-exec-ctx-executed-count ctx))
            (cache-hits (plan-exec-ctx-cache-hit-count ctx))

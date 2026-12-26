@@ -214,19 +214,32 @@ Preserves `..' segments so the kernel resolves symlink traversals on disk."
               base-local
             (concat (file-name-as-directory base-local) raw))))))))
 
-(defun lispm-kernel-plan--local-path (runtime path)
+(defun lispm-kernel-plan--local-path (runtime path &optional remote-prefix)
   "Validate PATH against RUNTIME's host when remote and return host-local path.
-Preserves `..' segments so the kernel resolves symlink traversals on disk."
-  (if-let* ((remote (and (stringp path) (file-remote-p path))))
-      (progn
-        (unless (lispm-kernel-same-host-p runtime path)
+Expands leading `~' on RUNTIME's host (using REMOTE-PREFIX when remote) and
+preserves `..' segments so the kernel resolves symlink traversals on disk."
+  (cond
+   ((and (stringp path) (file-remote-p path))
+    (let ((remote (file-remote-p path)))
+      (unless (lispm-kernel-same-host-p runtime path)
+        (signal 'lispm-kernel-state-error
+                (list (format "Plan path %S does not match kernel host" path))))
+      (lispm-kernel-plan--raw-tramp-localname path remote)))
+   ((and (stringp path) (string-prefix-p "~" path))
+    (if (lispm-kernel-same-host-p runtime "/")
+        (lispm-kernel-plan--expand-tilde-preserving-dotdot path nil)
+      (let ((prefix (or remote-prefix
+                        (let ((base-dir (or default-directory ".")))
+                          (and (lispm-kernel-same-host-p runtime base-dir)
+                               (file-remote-p base-dir))))))
+        (unless prefix
           (signal 'lispm-kernel-state-error
                   (list (format "Plan path %S does not match kernel host" path))))
-        (lispm-kernel-plan--raw-tramp-localname path remote))
-    path))
+        (lispm-kernel-plan--expand-tilde-preserving-dotdot path prefix))))
+   (t path)))
 
-(defun lispm-kernel-plan--normalize-plist (runtime plist)
-  "Normalize TRAMP-qualified `:path' and `:files' values in PLIST for RUNTIME."
+(defun lispm-kernel-plan--normalize-plist (runtime plist &optional remote-prefix)
+  "Normalize TRAMP and home-relative `:path' and `:files' in PLIST for RUNTIME."
   (unless (proper-list-p plist)
     (signal 'lispm-kernel-wire-error
             (list "Plan call arguments must be a proper list")))
@@ -240,12 +253,14 @@ Preserves `..' segments so the kernel resolves symlink traversals on disk."
           (let ((v (car rest)))
             (push (cond
                    ((and (eq k :path) (stringp v))
-                    (lispm-kernel-plan--local-path runtime v))
+                    (lispm-kernel-plan--local-path runtime v remote-prefix))
                    ((and (eq k :files) (listp v))
                     (unless (proper-list-p v)
                       (signal 'lispm-kernel-wire-error
                               (list "Plan :files argument must be a proper list")))
-                    (mapcar (lambda (p) (lispm-kernel-plan--local-path runtime p)) v))
+                    (mapcar (lambda (p)
+                              (lispm-kernel-plan--local-path runtime p remote-prefix))
+                            v))
                    (t v))
                   out))
           (setq tail (cdr rest)))
@@ -253,8 +268,8 @@ Preserves `..' segments so the kernel resolves symlink traversals on disk."
           (setq tail nil))))
     (nreverse out)))
 
-(defun lispm-kernel-plan--normalize-form (runtime form)
-  "Return a copy of plan FORM with TRAMP-qualified paths validated and stripped."
+(defun lispm-kernel-plan--normalize-form (runtime form &optional remote-prefix)
+  "Return a copy of plan FORM with remote and home-relative paths normalized."
   (if (not (consp form))
       form
     (let ((head (car form)))
@@ -262,7 +277,8 @@ Preserves `..' segments so the kernel resolves symlink traversals on disk."
        ((memq head '(call :call perform :perform))
         (if (consp (cdr form))
             (cons head (cons (cadr form)
-                             (lispm-kernel-plan--normalize-plist runtime (cddr form))))
+                             (lispm-kernel-plan--normalize-plist
+                              runtime (cddr form) remote-prefix)))
           form))
        ((memq head '(handle :handle))
         (if (= (length form) 3)
@@ -276,30 +292,42 @@ Preserves `..' segments so the kernel resolves symlink traversals on disk."
                         (list (car spec) :overlay
                               (mapcar (lambda (entry)
                                         (if (and (consp entry) (stringp (car entry)))
-                                            (cons (lispm-kernel-plan--local-path runtime (car entry))
+                                            (cons (lispm-kernel-plan--local-path
+                                                   runtime (car entry) remote-prefix)
                                                   (cdr entry))
                                           entry))
                                       (caddr spec)))
                       spec)))
-              (list head norm-spec (lispm-kernel-plan--normalize-form runtime body)))
+              (list head norm-spec
+                    (lispm-kernel-plan--normalize-form runtime body remote-prefix)))
           form))
        ((memq head '(par :par seq :seq))
-        (cons head (mapcar (lambda (c) (lispm-kernel-plan--normalize-form runtime c)) (cdr form))))
+        (cons head (mapcar (lambda (c)
+                             (lispm-kernel-plan--normalize-form runtime c remote-prefix))
+                           (cdr form))))
        ((memq head '(pure :pure))
         (if (= (length form) 2)
-            (list head (lispm-kernel-plan--normalize-form runtime (cadr form)))
+            (list head (lispm-kernel-plan--normalize-form runtime (cadr form) remote-prefix))
           form))
        ((memq head '(allow :allow retry :retry))
         (if (= (length form) 3)
-            (list head (cadr form) (lispm-kernel-plan--normalize-form runtime (caddr form)))
+            (list head (cadr form)
+                  (lispm-kernel-plan--normalize-form runtime (caddr form) remote-prefix))
           form))
        ((memq head '(fallback :fallback))
         (if (= (length form) 3)
             (list head
-                  (lispm-kernel-plan--normalize-form runtime (cadr form))
-                  (lispm-kernel-plan--normalize-form runtime (caddr form)))
+                  (lispm-kernel-plan--normalize-form runtime (cadr form) remote-prefix)
+                  (lispm-kernel-plan--normalize-form runtime (caddr form) remote-prefix))
           form))
        (t form)))))
+
+(defun lispm-kernel-plan--remote-prefix-for-root (runtime root)
+  "Return validated TRAMP prefix for RUNTIME from ROOT or `default-directory'."
+  (or (and (stringp root) (file-remote-p root))
+      (let ((base-dir (or default-directory ".")))
+        (and (lispm-kernel-same-host-p runtime base-dir)
+             (file-remote-p base-dir)))))
 
 (cl-defun lispm-kernel-plan-compile (runtime plan &key (root default-directory)
                                              strict-par on-result
@@ -311,9 +339,11 @@ When STRICT-PAR is non-nil, conflicting calls inside a `par' combinator
 fail compilation instead of being partitioned into sequential waves.
 ON-RESULT, OWNER, GENERATION, PRIORITY, and TIMEOUT behave as in
 `lispm-kernel-submit'."
-  (let ((input (list :plan (lispm-kernel-plan--normalize-form runtime plan)
-                     :root (lispm-kernel-plan--local-root runtime root)
-                     :strict-par (and strict-par t))))
+  (let* ((local-root (lispm-kernel-plan--local-root runtime root))
+         (remote-prefix (lispm-kernel-plan--remote-prefix-for-root runtime root))
+         (input (list :plan (lispm-kernel-plan--normalize-form runtime plan remote-prefix)
+                      :root local-root
+                      :strict-par (and strict-par t))))
     (lispm-kernel-submit runtime 'plan-compile input
                          :owner owner
                          :generation generation
@@ -332,11 +362,13 @@ caching is enabled for pure and `:read-fs' operators.  THREADS bounds
 the kernel subworker parallelism per wave.  ON-RESULT, OWNER,
 GENERATION, PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
   (cl-check-type threads (integer 1 32))
-  (let ((input (list :plan (lispm-kernel-plan--normalize-form runtime plan)
-                     :root (lispm-kernel-plan--local-root runtime root)
-                     :use-cache (and use-cache t)
-                     :strict-par (and strict-par t)
-                     :threads threads)))
+  (let* ((local-root (lispm-kernel-plan--local-root runtime root))
+         (remote-prefix (lispm-kernel-plan--remote-prefix-for-root runtime root))
+         (input (list :plan (lispm-kernel-plan--normalize-form runtime plan remote-prefix)
+                      :root local-root
+                      :use-cache (and use-cache t)
+                      :strict-par (and strict-par t)
+                      :threads threads)))
     (lispm-kernel-submit runtime 'plan-run input
                          :owner owner
                          :generation generation

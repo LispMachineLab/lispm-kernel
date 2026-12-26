@@ -421,6 +421,19 @@
         (incf (gethash id forbidden 0)))
       (check-ref-availability-set node forbidden))))
 
+(defun format-diagnostic-value (val &optional (max-chars 200))
+  "Format VAL into a bounded single-line string for error diagnostics."
+  (let* ((*print-length* 8)
+         (*print-level* 4)
+         (*print-pretty* nil)
+         (*print-lines* 1)
+         (s (if (and (stringp val) (> (length val) max-chars))
+                (format nil "~S... (~D chars)" (subseq val 0 max-chars) (length val))
+                (format nil "~S" val))))
+    (if (> (length s) (+ max-chars 32))
+        (concatenate 'string (subseq s 0 (+ max-chars 29)) "...")
+        s)))
+
 (defun check-call-schema (call spec &optional env)
   "Validate CALL's keyword arguments and dataflow refs against SPEC's input schema."
   (let ((args (plan-call-args call))
@@ -459,8 +472,8 @@
                 (unless (value-matches-type-p val (arg-spec-type field))
                   (error 'plan-type-error
                          :op op :field key
-                         :reason (format nil "Expected ~S for ~S, got ~S"
-                                         (arg-spec-type field) key val)))
+                         :reason (format nil "Expected ~S for ~S, got ~A"
+                                         (arg-spec-type field) key (format-diagnostic-value val))))
                 (when (and (eq op :read-file) (eq key :limit)
                            (integerp val)
                            (let ((builtin (find-op-spec :read-file *default-op-registry*)))
@@ -1171,6 +1184,9 @@ Returns (values WAVES EARLIEST-BARRIER)."
 
 (defun compile-plan (sexp &key (root ".") (registry *default-op-registry*) (strict-par nil))
   "Compile surface SEXP into a typed, effect-checked, deduplicated, wave-scheduled `compiled-plan'."
+  (unless (and (stringp root) (plusp (length root)))
+    (error 'plan-validation-error
+           :reason (format nil "Plan :root must be a non-empty string, got ~S" root)))
   (let* ((*plan-fs-id-cache* (or *plan-fs-id-cache* (make-hash-table :test #'equal)))
          (snap-root (copy-seq root))
          (ast (parse-plan sexp))
