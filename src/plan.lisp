@@ -312,7 +312,11 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
   (let* ((trimmed (string-right-trim "/" path))
          (slash (position #\/ trimmed :from-end t)))
     (if (null slash)
-        path
+        (let ((resolved-cwd (resolve-disk-path-with-ancestor ".")))
+          (cond ((not (stringp resolved-cwd)) :all)
+                ((or (zerop (length trimmed)) (string= trimmed ".")) resolved-cwd)
+                ((string= resolved-cwd "/") (concatenate 'string "/" trimmed))
+                (t (concatenate 'string (string-right-trim "/" resolved-cwd) "/" trimmed))))
         (let* ((parent (if (zerop slash) "/" (subseq trimmed 0 slash)))
                (base (subseq trimmed (1+ slash)))
                (resolved-parent (resolve-disk-path-with-ancestor parent)))
@@ -531,7 +535,7 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
                        (:copier nil))
   "Fused semigroup batch of compatible `plan-call' nodes."
   (op :read-file :type keyword :read-only t)
-  (merge-group :default :type keyword :read-only t)
+  (merge-group :default :type t :read-only t)
   (members '() :type list :read-only t))
 
 (defstruct (plan-ref (:include plan-node)

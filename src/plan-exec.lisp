@@ -609,7 +609,29 @@ Returns (values VALUE HANDLED-P)."
                       :ctime (stamp-ctime st)
                       :inode (stamp-inode st))
                 st)
-        (values (list :exists nil) nil))))
+        (handler-case
+            (progn
+              (sb-posix:stat path)
+              (let ((retry-st (file-stamp path :follow t)))
+                (if retry-st
+                    (values (list :exists t
+                                  :kind (stamp-kind retry-st)
+                                  :size (stamp-size retry-st)
+                                  :mtime (stamp-mtime retry-st)
+                                  :ctime (stamp-ctime retry-st)
+                                  :inode (stamp-inode retry-st))
+                            retry-st)
+                    (error 'plan-effect-error
+                           :reason (format nil "Failed to stat ~A" path)))))
+          (sb-posix:syscall-error (err)
+            (let ((errno (sb-posix:syscall-errno err)))
+              (if (or (= errno sb-posix:enoent) (= errno sb-posix:enotdir))
+                  (values (list :exists nil) nil)
+                  (error 'plan-effect-error
+                         :reason (format nil "Failed to stat ~A: ~A" path err)))))
+          ((or file-error sb-int:character-encoding-error) (err)
+            (error 'plan-effect-error
+                   :reason (format nil "Failed to stat ~A: ~A" path err)))))))
 
 (defun exec-list-dir-op (args &optional ctx)
   "Return (values NAMES STAMP) for directory `:path', respecting wire budget and checkpoints."
@@ -643,8 +665,10 @@ Returns (values VALUE HANDLED-P)."
                    (return))
                  (incf count)
                  (let ((name (handler-case (sb-posix:dirent-name entry)
-                               ((or sb-int:character-decoding-error sb-posix:syscall-error)
-                                () nil))))
+                               ((or sb-int:character-decoding-error sb-posix:syscall-error) (err)
+                                 (error 'plan-effect-error
+                                        :reason (format nil "Undecodable entry in directory ~A: ~A"
+                                                        path err))))))
                    (when (and name (string/= name ".") (string/= name ".."))
                      (incf est-bytes (+ 2 (estimate-string-wire-bytes name cap)))
                      (when (> est-bytes cap)

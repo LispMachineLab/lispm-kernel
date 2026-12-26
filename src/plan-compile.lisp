@@ -1127,7 +1127,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
      (when charge-fn (funcall charge-fn 32))
      (list :kind :batch
            :op (plan-batch-op item)
-           :merge-group (plan-batch-merge-group item)
+           :merge-group (wire-safe-value (plan-batch-merge-group item) charge-fn)
            :members (mapcar (lambda (m) (plan-item-to-sexp m charge-fn))
                             (plan-batch-members item))))
     (plan-retry
