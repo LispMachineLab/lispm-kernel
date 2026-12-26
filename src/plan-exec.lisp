@@ -883,9 +883,9 @@ Returns (values VALUE HANDLED-P)."
           (values v found-p t)))))
 
 (defun record-exec-clone-bytes (ctx datum)
-  "Charge DATUM's storage bytes against CTX's shared execution clone budget (separate from response max-bytes)."
+  "Charge DATUM's storage bytes against CTX's execution-wide clone budget (separate from response max-bytes)."
   (when ctx
-    (let* ((target (or (plan-exec-ctx-budget-owner ctx) ctx))
+    (let* ((target (or (plan-exec-ctx-overlay-owner ctx) ctx))
            (cap *plan-max-clone-bytes*)
            (added (estimate-datum-storage-bytes datum cap)))
       (sb-thread:with-mutex ((plan-exec-ctx-lock target))

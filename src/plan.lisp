@@ -571,21 +571,19 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
       (and (consp ia) (consp ib) (equal ia ib)))))
 
 (defun probe-file-dev-inode (path)
-  "Return `(DEV . INO)' or `:missing' for PATH, caching existing identities and up to 256 KiB of missing prefixes."
+  "Return `(DEV . INO)' or `:missing' for PATH, caching up to 256 KiB of probed prefixes."
   (if *plan-fs-id-cache*
       (multiple-value-bind (val found-p) (gethash path *plan-fs-id-cache*)
         (if found-p
             val
-            (let ((st (file-stamp path :follow t)))
-              (if st
-                  (setf (gethash path *plan-fs-id-cache*)
-                        (cons (stamp-device st) (stamp-inode st)))
-                  (let* ((used (gethash :neg-prefix-bytes *plan-fs-id-cache* 0))
-                         (cost (+ 64 (length path))))
-                    (when (<= (+ used cost) 262144)
-                      (setf (gethash :neg-prefix-bytes *plan-fs-id-cache*) (+ used cost)
-                            (gethash path *plan-fs-id-cache*) :missing))
-                    :missing)))))
+            (let* ((st (file-stamp path :follow t))
+                   (id (if st (cons (stamp-device st) (stamp-inode st)) :missing))
+                   (used (gethash :probe-prefix-bytes *plan-fs-id-cache* 0))
+                   (cost (+ 64 (string-storage-bytes path))))
+              (when (<= (+ used cost) 262144)
+                (setf (gethash :probe-prefix-bytes *plan-fs-id-cache*) (+ used cost)
+                      (gethash path *plan-fs-id-cache*) id))
+              id)))
       (let ((st (file-stamp path :follow t)))
         (if st (cons (stamp-device st) (stamp-inode st)) :missing))))
 
