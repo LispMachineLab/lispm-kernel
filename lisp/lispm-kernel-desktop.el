@@ -129,9 +129,15 @@ Each value has `:runtime', `:staging', `:early-exits', `:restart-at' and
 Prefers `lispm-kernel-desktop-program', else `lispm-kernel-program-file'."
   (or lispm-kernel-desktop-program (lispm-kernel-program-file)))
 
+(defvar lispm-kernel-desktop-start-function #'lispm-kernel-start
+  "Function called with `(PROGRAM)' to launch the shared local kernel.
+Host applications may wrap this with `add-function' to supply managed
+launch bindings without advising internal functions.")
+
 (defun lispm-kernel-desktop--start-runtime (program)
   "Run PROGRAM as the shared local kernel."
-  (setq lispm-kernel-desktop--runtime (lispm-kernel-start program)))
+  (setq lispm-kernel-desktop--runtime
+        (funcall lispm-kernel-desktop-start-function program)))
 
 (defun lispm-kernel-desktop--restart-delay ()
   "Return backoff seconds before restarting an early-exiting local kernel.

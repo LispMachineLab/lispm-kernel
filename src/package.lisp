@@ -156,6 +156,7 @@
            #:*agent-effect-timeout*
            #:*agent-max-events*
            #:*agent-chunk-limit*
+           #:*experimental-plan*
            #:kernel-epoch
            #:kernel-agent-snapshot
            #:kernel-agent-list
@@ -178,3 +179,154 @@
            #:human-text-p
            #:content-text
            #:file-name-base))
+
+(defpackage #:lispm-kernel/plan
+  (:use #:common-lisp #:lispm-kernel/files)
+  (:documentation "Typed algebraic Plan IR, pure rewrite passes, stamp cache, and parallel kernel execution.")
+  (:import-from #:lispm-kernel
+                #:job-error
+                #:define-job
+                #:checkpoint
+                #:parallel-map
+                #:*cache-clearers*
+                #:*experimental-plan*)
+  (:export ;; Conditions
+           #:plan-error
+           #:plan-syntax-error
+           #:plan-type-error
+           #:plan-effect-error
+           #:plan-budget-error
+           #:plan-validation-error
+           #:volatile-pseudo-path-p
+           #:effect-domain
+           ;; Operator specification & registry
+           #:arg-spec
+           #:make-arg-spec
+           #:arg-spec-p
+           #:arg-spec-key
+           #:arg-spec-type
+           #:arg-spec-required
+           #:op-spec
+           #:make-op-spec
+           #:op-spec-p
+           #:op-spec-name
+           #:op-spec-in-schema
+           #:op-spec-out-type
+           #:op-spec-host
+           #:op-spec-effect
+           #:op-spec-algebra
+           #:op-spec-resource-fn
+           #:op-spec-merge-key-fn
+           #:default-op-registry
+           #:find-op-spec
+           ;; Algebraic predicates
+           #:op-pure-p
+           #:op-idempotent-p
+           #:op-commutative-p
+           #:op-cacheable-p
+           #:op-batchable-p
+           #:calls-commute-p
+           #:calls-conflict-p
+           #:effect-row-empty-p
+           #:effect-row-subset-p
+           #:effect-row-union
+           #:effect-row-remove
+           ;; Typed Plan AST
+           #:plan-node
+           #:plan-node-p
+           #:plan-call
+           #:make-plan-call
+           #:plan-call-p
+           #:plan-call-id
+           #:plan-call-op
+           #:plan-call-args
+           #:plan-call-canonical-key
+           #:plan-call-resource
+           #:plan-call-lexical-resource
+           #:plan-call-effectful
+           #:plan-call-handlers
+           #:plan-par
+           #:make-plan-par
+           #:plan-par-p
+           #:plan-par-children
+           #:plan-seq
+           #:make-plan-seq
+           #:plan-seq-p
+           #:plan-seq-children
+           #:plan-pure
+           #:make-plan-pure
+           #:plan-pure-p
+           #:plan-pure-body
+           #:plan-allow
+           #:make-plan-allow
+           #:plan-allow-p
+           #:plan-allow-effects
+           #:plan-allow-body
+           #:plan-handle
+           #:make-plan-handle
+           #:plan-handle-p
+           #:plan-handle-effect
+           #:plan-handle-strategy
+           #:plan-handle-config
+           #:plan-handle-body
+           #:plan-retry
+           #:make-plan-retry
+           #:plan-retry-p
+           #:plan-retry-max-attempts
+           #:plan-retry-body
+           #:plan-fallback
+           #:make-plan-fallback
+           #:plan-fallback-p
+           #:plan-fallback-primary
+           #:plan-fallback-backup
+           #:plan-batch
+           #:make-plan-batch
+           #:plan-batch-p
+           #:plan-batch-op
+           #:plan-batch-merge-group
+           #:plan-batch-members
+           #:plan-ref
+           #:make-plan-ref
+           #:plan-ref-p
+           #:plan-ref-id
+           #:plan-ref-target-id
+           #:plan-ref-canonical-key
+           #:plan-arg-ref
+           #:make-plan-arg-ref
+           #:plan-arg-ref-p
+           #:plan-arg-ref-target-id
+           #:plan-arg-ref-field
+           #:plan-wave
+           #:make-plan-wave
+           #:plan-wave-p
+           #:plan-wave-index
+           #:plan-wave-items
+           #:compiled-plan
+           #:compiled-plan-p
+           #:compiled-plan-waves
+           #:compiled-plan-refs
+           #:compiled-plan-stats
+           #:compiled-plan-root
+           #:compiled-plan-effect-row
+           ;; Pure compiler passes
+           #:parse-plan
+           #:infer-effect-row
+           #:type-check-plan
+           #:canonicalize-plan
+           #:compile-plan
+           #:compiled-plan-to-sexp
+           ;; Stamp/epoch cache & execution
+           #:plan-cache
+           #:make-plan-cache
+           #:plan-cache-p
+           #:plan-cache-epoch
+           #:plan-cache-clear
+           #:plan-cache-invalidate-path
+           #:plan-cache-bump-epoch
+           #:plan-cache-current-epoch
+           #:plan-cache-get-file
+           #:plan-cache-put-file
+           #:plan-cache-invalidate-kernel-path
+           #:plan-cache-bump-kernel-epoch
+           #:execute-plan
+           #:clear-plan-caches))
