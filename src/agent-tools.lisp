@@ -1018,16 +1018,19 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
          (buf-pair (and (not has-bracket-ref) (assoc "buffer" norm-pairs :test #'string=)))
          (raw-files (cdr (assoc "files" pairs :test #'string=)))
          (nonempty-files (and (vectorp raw-files) (not (stringp raw-files)) (plusp (length raw-files))))
+         (single-search-lex (when (and is-search nonempty-files
+                                       (= (length raw-files) 1)
+                                       (stringp (aref raw-files 0)))
+                              (agent-resolve-path root (aref raw-files 0))))
          (resource (cond ((or editor-fs-read has-bracket-ref) :all)
                          ((and (not resolve-symlinks)
                                (eq (lispm-kernel/plan:op-spec-effect spec) :write-fs))
                           :all)
                          ((and is-search nonempty-files)
-                          (if (and (= (length raw-files) 1) (stringp (aref raw-files 0)))
-                              (let* ((f (agent-resolve-path root (aref raw-files 0)))
-                                     (rf (if resolve-symlinks
-                                             (agent-canonicalize-with-ancestor f)
-                                             f))
+                          (if single-search-lex
+                              (let* ((rf (if resolve-symlinks
+                                             (agent-canonicalize-with-ancestor single-search-lex)
+                                             single-search-lex))
                                      (st (and resolve-symlinks
                                               (stringp rf)
                                               (lispm-kernel/files:file-stamp rf :follow t))))
@@ -1044,7 +1047,8 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
          (ckey (list eff-host name norm-pairs)))
     (values (lispm-kernel/plan:make-plan-call
              (agent-call-id call) (lispm-kernel/plan:op-spec-name spec) '()
-             :canonical-key ckey :resource resource :lexical-resource lexical-path)
+             :canonical-key ckey :resource resource
+             :lexical-resource (or lexical-path single-search-lex))
             spec)))))
 
 (defparameter *agent-max-dedup-dependents* 8

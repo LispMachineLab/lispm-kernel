@@ -41,7 +41,11 @@
   (etypecase node
     (plan-call
      (let ((spec (find-op-spec (plan-call-op node) registry)))
-       (if spec (call-effective-row node spec) '())))
+       (unless spec
+         (error 'plan-type-error
+                :op (plan-call-op node)
+                :reason (format nil "Unknown operator ~S" (plan-call-op node))))
+       (call-effective-row node spec)))
     (plan-par
      (reduce #'effect-row-union
              (mapcar (lambda (c) (infer-effect-row c :registry registry))
@@ -525,12 +529,17 @@
         append (list k (canonical-key-value v))))
 
 (defun wire-string-byte-length (str)
-  "Return conservative wire-encoded UTF-8 byte length of STR including quotes and escapes."
+  "Return wire-encoded UTF-8 byte length of STR matching `write-string-datum' escapes."
   (let ((bytes 2))
     (loop for ch across str
           for code = (char-code ch)
           do (incf bytes (cond ((<= code #x7f)
-                                (if (or (char= ch #\") (char= ch #\\)) 2 1))
+                                (cond ((or (char= ch #\") (char= ch #\\)
+                                           (char= ch #\Newline) (char= ch #\Return)
+                                           (char= ch #\Tab))
+                                       2)
+                                      ((or (< code #x20) (= code #x7f)) 4)
+                                      (t 1)))
                                ((<= code #x7ff) 2)
                                ((<= code #xffff) 3)
                                (t 4))))
@@ -612,7 +621,7 @@
                           raw-resource))
             (key (list* op (canonical-key-args canon-args)
                         (when eff-handlers (list :handlers eff-handlers)))))
-       (make-plan-call (plan-call-id node) op canon-args
+       (make-plan-call (copy-seq (plan-call-id node)) op canon-args
                        :canonical-key key
                        :resource resource
                        :lexical-resource raw-resource
@@ -633,7 +642,7 @@
     (plan-handle
      (let ((frame (list (plan-handle-effect node)
                         (plan-handle-strategy node)
-                        (plan-handle-config node))))
+                        (clone-plan-value (plan-handle-config node)))))
        (canonicalize-with-handlers (plan-handle-body node) root registry (cons frame handlers))))
     (plan-retry
      (make-plan-retry (plan-retry-max-attempts node)
@@ -1095,9 +1104,8 @@ Signals `plan-type-error' if the combined graph contains a cycle."
 (defun compile-plan (sexp &key (root ".") (registry *default-op-registry*) (strict-par nil))
   "Compile surface SEXP into a typed, effect-checked, deduplicated, wave-scheduled `compiled-plan'."
   (let* ((*plan-fs-id-cache* (or *plan-fs-id-cache* (make-hash-table :test #'equal)))
-         (snap-sexp (clone-plan-value sexp))
          (snap-root (copy-seq root))
-         (ast (parse-plan snap-sexp))
+         (ast (parse-plan sexp))
          (checked (type-check-plan ast :registry registry))
          (effect-row (infer-effect-row checked :registry registry))
          (canon (canonicalize-plan checked :root snap-root :registry registry)))

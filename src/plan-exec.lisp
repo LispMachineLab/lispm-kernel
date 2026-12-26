@@ -509,6 +509,7 @@ Returns (values VALUE HANDLED-P)."
     (dolist (frame (plan-call-handlers call) (values nil nil))
       (destructuring-bind (h-eff strategy config) frame
         (when (eq h-eff eff)
+          (record-exec-attempt ctx)
           (ecase strategy
             (:mock
              (unless (value-matches-type-p config (op-spec-out-type spec))
@@ -795,7 +796,6 @@ Returns (values VALUE HANDLED-P)."
     (multiple-value-bind (hval handled-p)
         (try-apply-effect-handler effective spec ctx root)
       (when handled-p
-        (record-exec-attempt ctx)
         (unless (value-matches-type-p hval (op-spec-out-type spec))
           (error 'plan-type-error
                  :op op
@@ -1047,13 +1047,23 @@ Returns (values VALUE HANDLED-P)."
                    :reason (format nil "Execution registry spec for ~S differs from compiled snapshot"
                                    op))))))))
 
+(defun normalize-executors-table (executors)
+  "Return an `equal'-tested hash table view of EXECUTORS so `(:batch . op)' keys always match."
+  (when executors
+    (if (eq (hash-table-test executors) 'equal)
+        executors
+        (let ((copy (make-hash-table :test #'equal)))
+          (maphash (lambda (k v) (setf (gethash k copy) v)) executors)
+          copy))))
+
 (defun execute-plan (plan-or-sexp &key (root "." root-supplied-p)
                                        (registry *default-op-registry* registry-supplied-p)
                                        (cache *kernel-plan-cache*) (use-cache t)
                                        executors (strict-par nil) (threads 4) max-bytes)
   "Compile (if needed) and execute PLAN-OR-SEXP across `lispm-kernel' parallel waves.
 Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :stats ...)."
-  (let* ((compiled (if (compiled-plan-p plan-or-sexp)
+  (let* ((executors (normalize-executors-table executors))
+         (compiled (if (compiled-plan-p plan-or-sexp)
                        plan-or-sexp
                        (compile-plan plan-or-sexp :root root :registry registry
                                      :strict-par strict-par)))
