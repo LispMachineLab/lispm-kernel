@@ -882,18 +882,28 @@ Returns (values VALUE HANDLED-P)."
         (multiple-value-bind (v found-p) (gethash fld idx)
           (values v found-p t)))))
 
-(defun record-exec-clone-bytes (ctx datum)
-  "Charge DATUM's storage bytes against CTX's execution-wide clone budget (separate from response max-bytes)."
-  (when ctx
-    (let* ((target (or (plan-exec-ctx-overlay-owner ctx) ctx))
-           (cap *plan-max-clone-bytes*)
-           (added (estimate-datum-storage-bytes datum cap)))
-      (sb-thread:with-mutex ((plan-exec-ctx-lock target))
-        (let ((next (+ (plan-exec-ctx-clone-bytes target) added)))
-          (when (> next cap)
-            (error 'plan-budget-error
-                   :reason (format nil "Plan execution clone budget (~D bytes) exceeded" cap)))
-          (setf (plan-exec-ctx-clone-bytes target) next))))))
+(defun clone-plan-value-for-ctx (ctx datum)
+  "Clone DATUM while charging only bytes actually copied against CTX's execution-wide clone budget."
+  (if (null ctx)
+      (clone-plan-value datum)
+      (let* ((target (or (plan-exec-ctx-overlay-owner ctx) ctx))
+             (cap *plan-max-clone-bytes*)
+             (remaining (sb-thread:with-mutex ((plan-exec-ctx-lock target))
+                          (max 0 (- cap (plan-exec-ctx-clone-bytes target))))))
+        (when (zerop remaining)
+          (error 'plan-budget-error
+                 :reason (format nil "Plan execution clone budget (~D bytes) exceeded" cap)))
+        (let* ((*plan-clone-budget-bytes* (list remaining))
+               (cloned (clone-plan-value datum :max-bytes remaining))
+               (used (max 0 (- remaining (car *plan-clone-budget-bytes*)))))
+          (when (plusp used)
+            (sb-thread:with-mutex ((plan-exec-ctx-lock target))
+              (let ((next (+ (plan-exec-ctx-clone-bytes target) used)))
+                (when (> next cap)
+                  (error 'plan-budget-error
+                         :reason (format nil "Plan execution clone budget (~D bytes) exceeded" cap)))
+                (setf (plan-exec-ctx-clone-bytes target) next))))
+          cloned))))
 
 (defun resolve-plan-call (call by-id root registry &optional ctx)
   "Resolve `plan-arg-ref' values in CALL from BY-ID, validate types, and normalize new paths."
@@ -952,12 +962,9 @@ Returns (values VALUE HANDLED-P)."
                  (resource (if res-fn
                                (if builtin-res-fn-p
                                    (funcall res-fn canon-args ".")
-                                   (progn
-                                     (record-exec-clone-bytes ctx canon-args)
-                                     (record-exec-clone-bytes ctx root)
-                                     (funcall res-fn
-                                              (clone-plan-value canon-args)
-                                              (clone-plan-value root))))
+                                   (funcall res-fn
+                                            (clone-plan-value-for-ctx ctx canon-args)
+                                            (clone-plan-value-for-ctx ctx root)))
                                :all)))
             (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
                             :canonical-key nil
@@ -1037,7 +1044,7 @@ Returns (values VALUE HANDLED-P)."
       (unwind-protect
            (multiple-value-bind (value observed-stamp)
                (if custom
-                   (values (funcall custom (clone-plan-value (plan-call-args effective))) nil)
+                   (values (funcall custom (clone-plan-value-for-ctx ctx (plan-call-args effective))) nil)
                    (run-builtin-op op (plan-call-args effective) ctx))
              (unless (value-matches-type-p value (op-spec-out-type spec))
                (error 'plan-type-error
@@ -1045,7 +1052,7 @@ Returns (values VALUE HANDLED-P)."
                       :reason (format nil "Executor result ~A does not match output type ~S of ~S"
                                       (format-diagnostic-value value) (op-spec-out-type spec) op)))
              (record-exec-bytes ctx value)
-             (let ((snap (if custom (clone-plan-value value) value)))
+             (let ((snap (if custom (clone-plan-value-for-ctx ctx value) value)))
                (when (and use-cache cache cache-read-active (not write-op-p))
                  (plan-cache-store cache effective spec snap observed-stamp read-epoch read-time))
                (values (plan-call-id effective) snap nil)))
@@ -1208,7 +1215,7 @@ Returns (values VALUE HANDLED-P)."
              (record-executed-merged-count ctx (max 0 (1- (length members))))
              (unwind-protect
                   (let ((vals (funcall batch-fn
-                                       (mapcar (lambda (m) (clone-plan-value (plan-call-args m)))
+                                       (mapcar (lambda (m) (clone-plan-value-for-ctx ctx (plan-call-args m)))
                                                members))))
                     (unless (and (proper-list-p vals) (= (length vals) (length members)))
                       (error 'plan-effect-error
@@ -1223,7 +1230,7 @@ Returns (values VALUE HANDLED-P)."
                                                  (format-diagnostic-value val) (op-spec-out-type spec) op))))
                       (record-exec-bytes ctx val))
                     (mapcar (lambda (call val)
-                              (list (plan-call-id call) (clone-plan-value val) nil))
+                              (list (plan-call-id call) (clone-plan-value-for-ctx ctx val) nil))
                             members vals))
                (when (and cache write-op-p)
                  (if (eq (op-spec-effect spec) :write-fs)
