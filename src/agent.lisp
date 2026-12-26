@@ -706,7 +706,7 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
     (list :session (agent-actor-session actor)
           :epoch (kernel-epoch (agent-manager-kernel mgr))
           :state (agent-actor-state actor)
-          :dialect (agent-actor-dialect actor)
+          :dialect (if turn (agent-turn-dialect turn) (agent-actor-dialect actor))
           :viewport (agent-actor-viewport actor)
           :turn-id (and turn (agent-turn-id turn))
           :step (if turn (agent-turn-step turn) 0)

@@ -1008,13 +1008,14 @@ Traverses proper list tails iteratively at the same nesting depth."
     (error 'plan-syntax-error :form sexp :reason "Invocation requires an operator name"))
   (let* ((op (normalize-keyword (first tail)))
          (plist (normalize-arg-plist (rest tail)))
-         (explicit-id (getf plist :id))
+         (id-missing (load-time-value (cons nil nil)))
+         (explicit-id (getf plist :id id-missing))
          (clean-args (loop for (k v) on plist by #'cddr
                            unless (eq k :id)
                              append (list k v)))
-         (id (cond ((and (stringp explicit-id) (plusp (length explicit-id)))
+         (id (cond ((eq explicit-id id-missing) (funcall next-id-fn))
+                   ((and (stringp explicit-id) (plusp (length explicit-id)))
                     explicit-id)
-                   ((null explicit-id) (funcall next-id-fn))
                    (t (error 'plan-syntax-error
                              :form sexp
                              :reason ":id must be a non-empty string")))))

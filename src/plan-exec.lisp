@@ -284,6 +284,7 @@ Returns (values VALUE HIT-P)."
   (acc-bytes 0 :type (integer 0))
   (executed-count 0 :type (integer 0))
   (cache-hit-count 0 :type (integer 0))
+  (merged-count 0 :type (integer 0))
   (overlay-key-bytes 0 :type (integer 0))
   (overlay-cache (make-hash-table :test #'eq) :read-only t))
 
@@ -300,6 +301,13 @@ Returns (values VALUE HIT-P)."
     (when owner
       (sb-thread:with-mutex ((plan-exec-ctx-lock owner))
         (incf (plan-exec-ctx-cache-hit-count owner) n)))))
+
+(defun record-merged-count (ctx n)
+  "Increment total merged batch calls N on CTX's root owner."
+  (let ((owner (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx))))
+    (when (and owner (plusp n))
+      (sb-thread:with-mutex ((plan-exec-ctx-lock owner))
+        (incf (plan-exec-ctx-merged-count owner) n)))))
 
 (defun record-exec-bytes (ctx datum)
   "Account for DATUM's encoded wire size in CTX; signal `plan-budget-error' once over budget."
@@ -874,6 +882,7 @@ Returns (values VALUE HANDLED-P)."
                     (val (gethash target local-by-id)))
                (push (list id val :deduped) triples)))
            ;; Commit staged patches and results only after the subplan succeeds.
+           (record-merged-count parent-ctx (getf (compiled-plan-stats sub-compiled) :merged 0))
            (merge-exec-ctx parent-ctx local-ctx)
            (setf committed t)
            triples)
@@ -1084,7 +1093,7 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                                 :executed executed
                                 :cache-hits cache-hits
                                 :deduped (+ (getf cstats :deduped 0) sub-deduped)
-                                :merged (getf cstats :merged 0)
+                                :merged (+ (getf cstats :merged 0) (plan-exec-ctx-merged-count ctx))
                                 :waves (getf cstats :waves 0)))))
       (when (and max-bytes (> (estimate-datum-bytes response max-bytes) max-bytes))
         (error 'plan-budget-error
