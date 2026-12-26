@@ -702,3 +702,53 @@
                          :root ws :sandbox ws-routed :use-cache nil)))
             (is (= 1 (length routed-calls)))
             (is (string= "routed-ok" (getf (plan-test-result-by-id r-res "sh2") :stdout)))))))))
+
+(deftest algebraic-sandbox-codex-regressions ()
+  (with-directory (outer)
+    (let* ((outer-dir (uiop:ensure-directory-pathname outer))
+           (ws (namestring (merge-pathnames "ws/" outer-dir)))
+           (sub-dir (namestring (merge-pathnames "secret/sub/" outer-dir)))
+           (secret-file (namestring (merge-pathnames "secret/token.txt" outer-dir)))
+           (dir-link (namestring (merge-pathnames "ws/sublink" outer-dir))))
+      (ensure-directories-exist (merge-pathnames "ws/ok.txt" outer-dir))
+      (ensure-directories-exist sub-dir)
+      (with-open-file (s secret-file :direction :output :if-exists :supersede)
+        (write-string "top-secret" s))
+      (sb-posix:symlink sub-dir dir-link)
+      ;; 1. Symlink + `..' resolved in POSIX traversal order (symlink before `..').
+      (let ((policy (lispm-kernel/plan:make-algebraic-sandbox :root ws :preset :read-only)))
+        (signals lispm-kernel/plan:algebraic-sandbox-error
+          (lispm-kernel/plan:execute-plan
+           `(:perform :read-file :id "r" :path ,(concatenate 'string dir-link "/../token.txt"))
+           :root ws :sandbox policy :use-cache nil)))
+      ;; 2. Precompiled plan with unhandled :write-fs rejected under :stage-writes t.
+      (let* ((compiled (lispm-kernel/plan:compile-plan
+                        `(:perform :write-file :id "w" :path ,(namestring (merge-pathnames "ws/x.txt" outer-dir)) :content "x")
+                        :root ws))
+             (staged-with-write (lispm-kernel/plan:make-algebraic-sandbox
+                                 :root ws :allowed-roots (list ws)
+                                 :allow-effects '(:read-fs :write-fs) :stage-writes t)))
+        (signals lispm-kernel/plan:algebraic-sandbox-error
+          (lispm-kernel/plan:execute-plan compiled :root ws :sandbox staged-with-write :use-cache nil)))
+      ;; 3. Dynamic :ref path checked BEFORE :stage-patch handler runs.
+      (let ((staged (lispm-kernel/plan:make-algebraic-sandbox :root ws :preset :staged)))
+        (signals lispm-kernel/plan:algebraic-sandbox-error
+          (lispm-kernel/plan:execute-plan
+           `(:seq (:call :echo :id "p" :value ,secret-file)
+                  (:perform :write-file :id "w" :path (:ref "p") :content "hijack"))
+           :root ws :sandbox staged :use-cache nil)))
+      ;; 4. Explicitly empty :allowed-roots nil is rejected by make-algebraic-sandbox.
+      (signals lispm-kernel/plan:plan-validation-error
+        (lispm-kernel/plan:make-algebraic-sandbox :root ws :allowed-roots nil))
+      ;; 5. Routed :world bumps cache epoch even on success.
+      (let* ((cache (lispm-kernel/plan:make-plan-cache))
+             (epoch-before (lispm-kernel/plan::plan-cache-current-epoch cache))
+             (routed (lispm-kernel/plan:make-algebraic-sandbox
+                      :root ws :preset :workspace
+                      :world-router (lambda (_op _args _sb)
+                                      (declare (ignore _op _args _sb))
+                                      (list :exit 0 :stdout "ok")))))
+        (lispm-kernel/plan:execute-plan
+         '(:perform :run-shell :id "sh" :command "true")
+         :root ws :sandbox routed :cache cache :use-cache t)
+        (is (> (lispm-kernel/plan::plan-cache-current-epoch cache) epoch-before))))))
