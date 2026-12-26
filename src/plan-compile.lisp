@@ -850,10 +850,14 @@ Signals `plan-type-error' if the combined graph contains a cycle."
           (when (eq eff :write-fs) (setf writes t)))))
     (values reads writes)))
 
-(defun items-conflict-with-barrier-p (item-a item-b registry after-world)
+(defun items-conflict-with-barrier-p (item-a item-b registry pred-after-world
+                                      &optional barrier-before-pair-p)
   "Return true when ITEM-A and ITEM-B conflict, conservatively after a `:world' or compound topology barrier."
   (or (items-conflict-p item-a item-b registry)
-      (when (or (and after-world (or (gethash item-a after-world) (gethash item-b after-world)))
+      (when (or barrier-before-pair-p
+                (and pred-after-world
+                     (gethash item-a pred-after-world)
+                     (gethash item-b pred-after-world))
                 (and (not (plan-call-p item-a)) (item-has-unhandled-world-p item-a registry))
                 (and (not (plan-call-p item-b)) (item-has-unhandled-world-p item-b registry)))
         (multiple-value-bind (ra wa) (item-fs-access-flags item-a registry)
@@ -861,10 +865,11 @@ Signals `plan-type-error' if the combined graph contains a cycle."
             (or (and wa (or rb wb))
                 (and wb (or ra wa))))))))
 
-(defun item-conflicts-with-wave-barrier-p (item wave-items registry after-world)
+(defun item-conflicts-with-wave-barrier-p (item wave-items registry pred-after-world
+                                           &optional barrier-before-wave-p)
   "Return true when ITEM conflicts with any item in WAVE-ITEMS."
   (some (lambda (other)
-          (items-conflict-with-barrier-p item other registry after-world))
+          (items-conflict-with-barrier-p item other registry pred-after-world barrier-before-wave-p))
         wave-items))
 
 (defun snapshot-op-registry (registry)
@@ -907,11 +912,14 @@ Returns (values WAVES EARLIEST-BARRIER)."
                  (let ((my-anc (aref anc-bits idx))
                        (ro-p (item-read-only-call-p item)))
                    (loop for widx from 0 below (length waves)
+                         for barrier-before-p = (or initial-world
+                                                    (and barrier-floor (< barrier-floor widx)))
                          when (or (not ro-p) (aref wave-has-writer widx))
                            do (dolist (other (aref waves widx))
                                 (let ((oi (gethash other item->idx)))
                                   (when (and (or (null oi) (zerop (sbit my-anc oi)))
-                                             (items-conflict-with-barrier-p item other registry after-world))
+                                             (items-conflict-with-barrier-p
+                                              item other registry after-world barrier-before-p))
                                     (error 'plan-effect-error
                                            :left item :right other
                                            :reason "Conflicting operations inside strict par"))))))))
@@ -919,9 +927,11 @@ Returns (values WAVES EARLIEST-BARRIER)."
                (unless (item-pure-call-p item)
                  (let ((ro-p (item-read-only-call-p item)))
                    (loop for widx from (1- (length waves)) downto min-wave
+                         for barrier-before-p = (or initial-world
+                                                    (and barrier-floor (< barrier-floor widx)))
                          when (or (not ro-p) (aref wave-has-writer widx))
                            when (item-conflicts-with-wave-barrier-p
-                                 item (aref waves widx) registry after-world)
+                                 item (aref waves widx) registry after-world barrier-before-p)
                              return widx)))))
       (loop for item in sorted
             for idx from 0
@@ -950,20 +960,12 @@ Returns (values WAVES EARLIEST-BARRIER)."
                      (let ((prod (gethash d id->item)))
                        (when (and prod (not (eq prod item)))
                          (visit-pred prod)))))
-                 (when (or pred-has-world
-                           (and barrier-floor (> min-wave barrier-floor)))
+                 (when pred-has-world
                    (setf (gethash item after-world) t))
                  (unless (item-pure-call-p item)
                    (check-strict-conflicts item idx))
                  (let* ((last-conflict (find-last-conflict item min-wave))
                         (target-wave (max min-wave (if last-conflict (1+ last-conflict) 0))))
-                   (when (and barrier-floor (> target-wave barrier-floor)
-                              (not (gethash item after-world)))
-                     (setf (gethash item after-world) t)
-                     (unless (item-pure-call-p item)
-                       (check-strict-conflicts item idx))
-                     (setf last-conflict (find-last-conflict item min-wave)
-                           target-wave (max min-wave (if last-conflict (1+ last-conflict) 0))))
                    (when (item-has-unhandled-world-p item registry)
                      (setf earliest-barrier
                            (if earliest-barrier (min earliest-barrier target-wave) target-wave)))
@@ -1227,7 +1229,7 @@ Returns (values WAVES EARLIEST-BARRIER)."
            :reason (format nil "Plan :root must be a non-empty string, got ~A"
                            (format-diagnostic-value root))))
   (let* ((*plan-fs-id-cache* (or *plan-fs-id-cache* (make-hash-table :test #'equal)))
-         (snap-root (copy-seq root))
+         (snap-root (copy-seq (expand-home-plan-path root)))
          (ast (parse-plan sexp))
          (checked (type-check-plan ast :registry registry))
          (effect-row (infer-effect-row checked :registry registry))

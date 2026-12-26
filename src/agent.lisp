@@ -969,8 +969,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
               (active-turn (and existing (agent-actor-turn existing)))
               (new-root (getf config :root)))
          (when (and active-turn new-root
-                    (not (equal (agent-resolve-path new-root nil)
-                                (agent-resolve-path (agent-turn-root active-turn) nil))))
+                    (let ((cwd (or (ignore-errors (sb-posix:getcwd)) ".")))
+                      (not (equal (agent-resolve-path cwd new-root)
+                                  (agent-resolve-path cwd (agent-turn-root active-turn))))))
            (agent-cmd-cancel mgr existing "Workspace root changed during active turn.")))
        (let ((actor (agent-ensure-actor mgr session config)))
          (agent-emit-turn-event mgr actor (list :type :session-ready :dialect (agent-actor-dialect actor))))))

@@ -983,7 +983,13 @@ Returns (values VALUE HANDLED-P)."
   (let* ((sub-compiled (if (compiled-plan-p compiled-subplan)
                            compiled-subplan
                            (compile-canonical-node node root registry strict-par '() saw-world)))
-         (local-by-id (copy-result-table parent-by-id))
+         (local-by-id (let ((tbl (make-hash-table :test #'equal)))
+                        (when parent-by-id
+                          (dolist (dep (item-external-dep-ids node))
+                            (multiple-value-bind (v found-p) (gethash dep parent-by-id)
+                              (when found-p
+                                (setf (gethash dep tbl) v)))))
+                        tbl))
          (local-ctx (make-plan-exec-ctx
                      :max-bytes (and parent-ctx (plan-exec-ctx-max-bytes parent-ctx))
                      :budget-owner nil
@@ -1142,7 +1148,7 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                (let ((bound (compiled-plan-registry compiled)))
                  (when root-supplied-p
                    (unless (and (stringp root) (plusp (length root))
-                                (equal root (compiled-plan-root compiled)))
+                                (equal (expand-home-plan-path root) (compiled-plan-root compiled)))
                      (error 'plan-effect-error
                             :reason (format nil "Compiled plan root ~S does not match requested :root ~S"
                                             (compiled-plan-root compiled) root))))
