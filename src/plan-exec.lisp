@@ -432,24 +432,28 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
               (error 'plan-budget-error
                      :reason (format nil "Aggregate overlay normalized keys exceed ~D-byte limit"
                                      *plan-max-overlay-key-bytes*)))
-            (setf (gethash norm-k tbl) v)))))
+            (setf (gethash norm-k tbl) (cons v nil))))))
     (when ctx
       (setf (plan-exec-ctx-overlay-key-bytes ctx) key-bytes))
     tbl))
 
 (defun overlay-lookup (config path root &optional ctx)
-  "Look up already-normalized PATH in `:overlay' CONFIG, caching the normalized index in CTX."
+  "Look up already-normalized PATH in `:overlay' CONFIG, caching the normalized index in CTX.
+Returns (values VALUE FOUND-P CELL) where CELL caches lazy UTF-8 byte length."
   (let ((norm-target (and (stringp path) (normalize-plan-path "." path)))
         (ov-ctx (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx))))
     (if (not norm-target)
-        (values nil nil)
+        (values nil nil nil)
         (let ((idx (if ov-ctx
                        (sb-thread:with-mutex ((plan-exec-ctx-lock ov-ctx))
                          (or (gethash config (plan-exec-ctx-overlay-cache ov-ctx))
                              (setf (gethash config (plan-exec-ctx-overlay-cache ov-ctx))
                                    (build-overlay-index config root ov-ctx))))
                        (build-overlay-index config root))))
-          (gethash norm-target idx)))))
+          (multiple-value-bind (cell found-p) (gethash norm-target idx)
+            (if found-p
+                (values (car cell) t cell)
+                (values nil nil nil)))))))
 
 (defun slice-string-lines (text offset limit max-bytes)
   "Slice TEXT by 1-based OFFSET, LIMIT, and exact UTF-8 MAX-BYTES matching `read-forward-lines'."
@@ -512,7 +516,7 @@ Returns (values VALUE HANDLED-P)."
             (:overlay
              (let* ((args (plan-call-args call))
                     (path (getf args :path)))
-               (multiple-value-bind (val found-p)
+               (multiple-value-bind (val found-p cell)
                    (overlay-lookup config path root ctx)
                  (case op
                    (:read-file
@@ -529,7 +533,10 @@ Returns (values VALUE HANDLED-P)."
                                :reason (format nil "Overlay miss for ~A (isolated from disk)" path))))
                    (:stat-file
                     (if (and found-p (stringp val))
-                        (let ((byte-len (length (sb-ext:string-to-octets val :external-format :utf-8))))
+                        (let ((byte-len (or (and cell (cdr cell))
+                                            (let ((n (utf8-byte-length val)))
+                                              (when cell (setf (cdr cell) n))
+                                              n))))
                           (return (values (list :exists t :kind :regular
                                                 :size byte-len :mtime 0 :ctime 0 :inode 0)
                                           t)))
@@ -743,7 +750,8 @@ Returns (values VALUE HANDLED-P)."
                                             (unless found-p
                                               (error 'plan-type-error
                                                      :op (plan-call-op call) :field k
-                                                     :reason (format nil "Unresolved dataflow target ~S" tid)))
+                                                     :reason (format nil "Unresolved dataflow target ~A"
+                                                                     (format-diagnostic-value tid))))
                                             (let ((extracted
                                                     (if fld
                                                         (if (valid-plist-p val)
@@ -752,13 +760,14 @@ Returns (values VALUE HANDLED-P)."
                                                               (when (eq found missing)
                                                                 (error 'plan-type-error
                                                                        :op (plan-call-op call) :field k
-                                                                       :reason (format nil "Missing :field ~S in plist output of ~S"
-                                                                                       fld tid)))
+                                                                       :reason (format nil "Missing :field ~S in plist output of ~A"
+                                                                                       fld (format-diagnostic-value tid))))
                                                               found)
                                                             (error 'plan-type-error
                                                                    :op (plan-call-op call) :field k
-                                                                   :reason (format nil "Expected plist from ~S for :field ~S, got ~A"
-                                                                                   tid fld (format-diagnostic-value val))))
+                                                                   :reason (format nil "Expected plist from ~A for :field ~S, got ~A"
+                                                                                   (format-diagnostic-value tid) fld
+                                                                                   (format-diagnostic-value val))))
                                                         val)))
                                               ;; Normalize newly substituted :path values once for fs-domain ops.
                                               (if (and (eq k :path) (stringp extracted)

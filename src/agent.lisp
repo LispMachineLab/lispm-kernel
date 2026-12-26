@@ -663,17 +663,18 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
               (setf (agent-call-reasons call) reasons)
               (push call calls)
               (setf (gethash key (agent-turn-calls-by-id turn)) call))))))
-    (setf calls (nreverse calls)
-          (agent-turn-calls turn) calls
-          (agent-turn-pending-waves turn)
-          (if (agent-turn-experimental-plan turn)
-              (agent-plan-tool-waves calls invalid (agent-turn-root turn)
-                                     (agent-turn-unsaved-files turn)
-                                     (agent-turn-editor-mutated-p turn))
-              (list (mapcar (lambda (c)
-                              (cons c (and (member (agent-call-wire-id c) invalid :test #'string=) t)))
-                            calls))))
-    (agent-launch-next-wave mgr actor)))
+    (let ((*agent-canon-cache* (make-hash-table :test #'equal)))
+      (setf calls (nreverse calls)
+            (agent-turn-calls turn) calls
+            (agent-turn-pending-waves turn)
+            (if (agent-turn-experimental-plan turn)
+                (agent-plan-tool-waves calls invalid (agent-turn-root turn)
+                                       (agent-turn-unsaved-files turn)
+                                       (agent-turn-editor-mutated-p turn))
+                (list (mapcar (lambda (c)
+                                (cons c (and (member (agent-call-wire-id c) invalid :test #'string=) t)))
+                              calls))))
+      (agent-launch-next-wave mgr actor))))
 
 ;;;; Snapshot, resync, cancellation & command handlers
 

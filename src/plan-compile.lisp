@@ -367,8 +367,9 @@
        (when (plusp (gethash dep forbidden 0))
          (error 'plan-type-error
                 :op (plan-call-op node)
-                :reason (format nil "Reference ~S is not guaranteed available at ~S"
-                                dep (plan-call-id node))))))
+                :reason (format nil "Reference ~A is not guaranteed available at ~A"
+                                (format-diagnostic-value dep)
+                                (format-diagnostic-value (plan-call-id node)))))))
     (plan-seq
      (let* ((children (plan-seq-children node))
             (child-ids (mapcar #'item-produced-ids children))
@@ -794,8 +795,8 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                (case (gethash it state)
                  (:visiting
                   (error 'plan-type-error
-                         :reason (format nil "Cyclic dependency combining seq barrier and dataflow involving ~S"
-                                         (item-produced-ids it))))
+                         :reason (format nil "Cyclic dependency combining seq barrier and dataflow involving ~A"
+                                         (format-diagnostic-value (item-produced-ids it)))))
                  (:visited nil)
                  (otherwise
                   (setf (gethash it state) :visiting)
