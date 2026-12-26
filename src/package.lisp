@@ -323,6 +323,7 @@
            #:plan-cache-clear
            #:plan-cache-invalidate-path
            #:plan-cache-bump-epoch
+           #:plan-cache-current-epoch
            #:plan-cache-get-file
            #:plan-cache-put-file
            #:plan-cache-invalidate-kernel-path

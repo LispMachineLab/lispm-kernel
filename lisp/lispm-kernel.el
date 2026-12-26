@@ -173,9 +173,23 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
 
 ;;;; Starting and stopping
 
+(defun lispm-kernel--env-program-p (arg)
+  "Return non-nil when ARG invokes `env' or GNU `genv'."
+  (and (stringp arg)
+       (member (file-name-nondirectory arg) '("env" "genv"))))
+
 (defun lispm-kernel--env-state-make ()
-  "Create mutable env vector `[INH-CLEARED INH-OVR NEXT-CLEARED NEXT-OVR]'."
-  (vector nil nil nil nil))
+  "Create mutable env vector `[INH-CLR INH-OVR NXT-CLR NXT-OVR INH-UNK NXT-UNK]'."
+  (vector nil nil nil nil nil nil))
+
+(defun lispm-kernel--env-state-note-unknown (state)
+  "Mark STATE as having unknown file-provided vars (e.g. `--env0-from')."
+  (when state
+    (aset state 5 t)))
+
+(defun lispm-kernel--env-state-unknown-p (state)
+  "Return non-nil when STATE's inherited env has unknown file-provided vars."
+  (and state (aref state 4)))
 
 (defun lispm-kernel--env-state-lookup (state var)
   "Resolve VAR against inherited env STATE, falling back to `getenv'."
@@ -209,7 +223,8 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
   "Promote accumulated child env into inherited env for a nested `env' in STATE."
   (when state
     (aset state 0 (aref state 2))
-    (aset state 1 (copy-alist (aref state 3)))))
+    (aset state 1 (copy-alist (aref state 3)))
+    (aset state 4 (or (aref state 4) (aref state 5)))))
 
 (defun lispm-kernel--env-opt-is-unset-p (tok)
   "Return non-nil when `env' option TOK takes an unset variable operand."
@@ -398,7 +413,9 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
 
 (defun lispm-kernel--splice-env-s-plan (spec opts-done need-operand &optional depth env-state)
   "Splice Plan IR env into `env -S' SPEC; return (SPEC STATUS OPTS-DONE NEED-OP)."
-  (let ((spans (lispm-kernel--tokenize-env-s-spans spec env-state))
+  (if (lispm-kernel--env-state-unknown-p env-state)
+      (list spec 'nested-s opts-done need-operand)
+    (let ((spans (lispm-kernel--tokenize-env-s-spans spec env-state))
         (d (or depth 0))
         (insert-pos nil)
         (spliced-spec nil)
@@ -506,19 +523,23 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
             (setq nested-s t)))
          ((and (not opts-done) (lispm-kernel--env-opt-takes-arg-p tok))
           (lispm-kernel--env-opt-note-short env-state tok)
+          (when (equal tok "--env0-from")
+            (lispm-kernel--env-state-note-unknown env-state))
           (setq need-operand (if (lispm-kernel--env-opt-is-unset-p tok) 'unset t)))
          ((or (equal tok "-")
               (and (not opts-done) (member tok '("-i" "--ignore-environment"))))
           (lispm-kernel--env-state-note-clear env-state))
          ((and (not opts-done) (string-prefix-p "--unset=" tok))
           (lispm-kernel--env-state-note-unset env-state (substring tok (length "--unset="))))
+         ((and (not opts-done) (string-prefix-p "--env0-from=" tok))
+          (lispm-kernel--env-state-note-unknown env-state))
          ((and (not opts-done) (string-prefix-p "-" tok))
           (if (lispm-kernel--env-known-noarg-opt-p tok)
               (lispm-kernel--env-opt-note-short env-state tok)
             (setq nested-s t)))
          ((string-match-p "=" tok)
           (lispm-kernel--env-state-note-assign env-state tok))
-         ((equal (file-name-nondirectory tok) "env")
+         ((lispm-kernel--env-program-p tok)
           (setq opts-done nil)
           (lispm-kernel--env-state-enter-nested env-state))
          (t
@@ -536,7 +557,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                     (substring spec insert-pos))
             t opts-done nil))
      (t
-      (list spec nil opts-done need-operand)))))
+      (list spec nil opts-done need-operand))))))
 
 (defun lispm-kernel--inject-env-plan (command)
   "Insert `LISPM_KERNEL_EXPERIMENTAL_PLAN=1' after `env' options in COMMAND."
@@ -637,6 +658,8 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                      need-operand (nth 3 res))))))
          ((and (not opts-done) (lispm-kernel--env-opt-takes-arg-p a))
           (lispm-kernel--env-opt-note-short env-state a)
+          (when (equal a "--env0-from")
+            (lispm-kernel--env-state-note-unknown env-state))
           (push a out)
           (let ((unset-p (lispm-kernel--env-opt-is-unset-p a)))
             (if rest
@@ -652,6 +675,9 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
          ((and (not opts-done) (string-prefix-p "--unset=" a))
           (lispm-kernel--env-state-note-unset env-state (substring a (length "--unset=")))
           (push a out))
+         ((and (not opts-done) (string-prefix-p "--env0-from=" a))
+          (lispm-kernel--env-state-note-unknown env-state)
+          (push a out))
          ((and (not opts-done) (string-prefix-p "-" a))
           (if (lispm-kernel--env-known-noarg-opt-p a)
               (progn
@@ -661,7 +687,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
          ((string-match-p "=" a)
           (lispm-kernel--env-state-note-assign env-state a)
           (push a out))
-         ((equal (file-name-nondirectory a) "env")
+         ((lispm-kernel--env-program-p a)
           (setq opts-done nil)
           (lispm-kernel--env-state-enter-nested env-state)
           (push a out))
@@ -720,6 +746,11 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                 rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans
                                              (substring a (length "--split-string=")) env-state))
                              rest)))
+         ((and (not opts-done) (equal a "--env0-from"))
+          (pop rest)
+          (setq clears t))
+         ((and (not opts-done) (string-prefix-p "--env0-from=" a))
+          (setq clears t))
          ((and (not opts-done) (lispm-kernel--env-opt-takes-arg-p a))
           (pop rest))
          ((and (not opts-done) (string-prefix-p "--" a))
@@ -733,7 +764,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
               (when (or (zerop (length val))
                         (member (downcase val) '("0" "false" "no" "off")))
                 (setq clears t)))))
-         ((equal (file-name-nondirectory a) "env")
+         ((lispm-kernel--env-program-p a)
           (setq opts-done nil)
           (lispm-kernel--env-state-enter-nested env-state))
          (t (setq rest nil)))))
@@ -752,8 +783,7 @@ nil for this computer).  Its standard error goes to the buffer
          (opt-in-local (and lispm-kernel-experimental-plan (null host)))
          (env-wrapper (and opt-in-local
                            (consp base-command)
-                           (stringp (car base-command))
-                           (equal (file-name-nondirectory (car base-command)) "env")))
+                           (lispm-kernel--env-program-p (car base-command))))
          (env-res (and env-wrapper (lispm-kernel--inject-env-plan base-command)))
          (env-injected (and env-res (cdr env-res)))
          (_ (when (and env-wrapper (not env-injected)

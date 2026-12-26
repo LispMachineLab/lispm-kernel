@@ -884,7 +884,7 @@ Returns (values WAVES EARLIEST-BARRIER)."
                      (aref anc-bits i) (make-array n :element-type 'bit :initial-element 0)))
              (dolist (id (item-produced-ids it))
                (setf (gethash id id->item) it)))
-    (flet ((check-strict-conflicts (item idx)
+    (labels ((check-strict-conflicts (item idx)
              (when strict-par
                (let ((my-anc (aref anc-bits idx)))
                  (loop for w across waves do
@@ -895,12 +895,17 @@ Returns (values WAVES EARLIEST-BARRIER)."
                          (error 'plan-effect-error
                                 :left item :right other
                                 :reason "Conflicting operations inside strict par"))))))))
+           (item-pure-call-p (item)
+             (and (plan-call-p item)
+                  (let ((s (find-op-spec (plan-call-op item) registry)))
+                    (and s (op-pure-p s)))))
            (find-last-conflict (item min-wave)
-             (loop for widx from (1- (length waves)) downto min-wave
-                   for wave-items = (aref waves widx)
-                   when (item-conflicts-with-wave-barrier-p
-                         item wave-items registry after-world)
-                     return widx)))
+             (unless (item-pure-call-p item)
+               (loop for widx from (1- (length waves)) downto min-wave
+                     for wave-items = (aref waves widx)
+                     when (item-conflicts-with-wave-barrier-p
+                           item wave-items registry after-world)
+                       return widx))))
       (loop for item in sorted
             for idx from 0
             do (checkpoint)
@@ -931,28 +936,29 @@ Returns (values WAVES EARLIEST-BARRIER)."
                  (when (or pred-has-world
                            (and barrier-floor (> min-wave barrier-floor)))
                    (setf (gethash item after-world) t))
-                 (check-strict-conflicts item idx)
+                 (unless (item-pure-call-p item)
+                   (check-strict-conflicts item idx))
                  (let* ((last-conflict (find-last-conflict item min-wave))
                         (target-wave (max min-wave (if last-conflict (1+ last-conflict) 0))))
                    (when (and barrier-floor (> target-wave barrier-floor)
                               (not (gethash item after-world)))
                      (setf (gethash item after-world) t)
-                     (check-strict-conflicts item idx)
+                     (unless (item-pure-call-p item)
+                       (check-strict-conflicts item idx))
                      (setf last-conflict (find-last-conflict item min-wave)
                            target-wave (max min-wave (if last-conflict (1+ last-conflict) 0))))
                    (when (item-has-unhandled-world-p item registry)
                      (setf earliest-barrier
                            (if earliest-barrier (min earliest-barrier target-wave) target-wave)))
                    (if (< target-wave (length waves))
-                       (setf (aref waves target-wave)
-                             (append (aref waves target-wave) (list item)))
+                       (push item (aref waves target-wave))
                        (progn
                          (setf target-wave (length waves))
                          (vector-push-extend (list item) waves)))
                    (setf (gethash item wave-of-item) target-wave)
                    (dolist (id (item-produced-ids item))
                      (setf (gethash id wave-of-id) target-wave))))))
-    (values (coerce waves 'list) earliest-barrier)))
+    (values (map 'list #'nreverse waves) earliest-barrier)))
 
 (defun schedule-items (items seq-edges registry strict-par &optional initial-world)
   "Partition ITEMS into ordered waves honoring `seq' barriers, dataflow deps, and conflicts."

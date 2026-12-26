@@ -93,23 +93,26 @@
     (incf (plan-cache-epoch cache)))
   t)
 
-(defun plan-cache-store-entry (cache key entry)
-  "Insert ENTRY under an independent snapshot of KEY into CACHE with count/byte budgets."
+(defun plan-cache-store-entry (cache key entry &optional expected-epoch)
+  "Insert ENTRY under an independent snapshot of KEY into CACHE with count/byte budgets.
+When EXPECTED-EPOCH is non-nil, skip insertion if CACHE's epoch advanced during the read."
   (let ((ebytes (cache-entry-bytes entry)))
     (unless (> ebytes *plan-cache-max-item-bytes*)
       (let ((stored-key (clone-cache-value key)))
         (sb-thread:with-mutex ((plan-cache-lock cache))
-          (let* ((tbl (plan-cache-entries cache))
-                 (old (gethash stored-key tbl)))
-            (when old
-              (setf (plan-cache-bytes cache)
-                    (max 0 (- (plan-cache-bytes cache) (cache-entry-bytes old)))))
-            (when (or (and (>= (hash-table-count tbl) *plan-cache-max-entries*) (null old))
-                      (> (+ (plan-cache-bytes cache) ebytes) *plan-cache-max-bytes*))
-              (clrhash tbl)
-              (setf (plan-cache-bytes cache) 0))
-            (setf (gethash stored-key tbl) entry)
-            (incf (plan-cache-bytes cache) ebytes)))))))
+          (when (or (null expected-epoch)
+                    (eql (plan-cache-epoch cache) expected-epoch))
+            (let* ((tbl (plan-cache-entries cache))
+                   (old (gethash stored-key tbl)))
+              (when old
+                (setf (plan-cache-bytes cache)
+                      (max 0 (- (plan-cache-bytes cache) (cache-entry-bytes old)))))
+              (when (or (and (>= (hash-table-count tbl) *plan-cache-max-entries*) (null old))
+                        (> (+ (plan-cache-bytes cache) ebytes) *plan-cache-max-bytes*))
+                (clrhash tbl)
+                (setf (plan-cache-bytes cache) 0))
+              (setf (gethash stored-key tbl) entry)
+              (incf (plan-cache-bytes cache) ebytes))))))))
 
 (defun plan-cache-evict-if-same (cache key entry)
   "Remove KEY from CACHE only if it still maps to ENTRY."
@@ -195,8 +198,10 @@ Returns (values VALUE HIT-P)."
              (plan-cache-evict-if-same cache ckey entry)
              (values nil nil))))))))
 
-(defun plan-cache-store (cache call spec value &optional (observed-stamp nil stamp-supplied-p))
-  "Store VALUE for CALL in CACHE with OBSERVED-STAMP (never re-statting negative or coarse results)."
+(defun plan-cache-store (cache call spec value &optional (observed-stamp nil stamp-supplied-p)
+                               (read-epoch nil))
+  "Store VALUE for CALL in CACHE with OBSERVED-STAMP (never re-statting negative or coarse results).
+When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the read started."
   (when (op-cacheable-p spec)
     (let* ((ckey (plan-call-canonical-key call))
            (eff (op-spec-effect spec))
@@ -209,16 +214,23 @@ Returns (values VALUE HIT-P)."
         (let ((ebytes (+ (estimate-datum-bytes ckey *plan-cache-max-item-bytes*)
                          (estimate-datum-bytes value *plan-cache-max-item-bytes*))))
           (unless (> ebytes *plan-cache-max-item-bytes*)
-            (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
-                        (plan-cache-epoch cache)))
+            (let ((ep (or read-epoch
+                          (sb-thread:with-mutex ((plan-cache-lock cache))
+                            (plan-cache-epoch cache))))
                   (stored (clone-cache-value value)))
               (plan-cache-store-entry
                cache ckey
-               (make-cache-entry stored st ep ebytes))))))))
+               (make-cache-entry stored st ep ebytes)
+               read-epoch)))))))
   value)
 
 (defvar *kernel-plan-cache* (make-plan-cache)
   "Kernel-wide stamp/epoch cache cleared on `(clear-caches)'.")
+
+(defun plan-cache-current-epoch (&optional (cache *kernel-plan-cache*))
+  "Return the current invalidation epoch of CACHE."
+  (sb-thread:with-mutex ((plan-cache-lock cache))
+    (plan-cache-epoch cache)))
 
 (defun plan-cache-get-file (key path &optional (cache *kernel-plan-cache*))
   "Look up KEY in CACHE validated against PATH's current `file-stamp' and epoch outside lock.
@@ -239,18 +251,22 @@ Returns (values VALUE HIT-P)."
               (plan-cache-evict-if-same cache key entry)
               (values nil nil)))))))
 
-(defun plan-cache-put-file (key path stamp value &optional (cache *kernel-plan-cache*))
-  "Store VALUE for KEY in CACHE validated by file STAMP of PATH."
-  (when (stamp-safe-for-reuse-p stamp path value)
-    (let ((ebytes (+ (estimate-datum-bytes key *plan-cache-max-item-bytes*)
-                     (estimate-datum-bytes value *plan-cache-max-item-bytes*))))
-      (unless (> ebytes *plan-cache-max-item-bytes*)
-        (let ((ep (sb-thread:with-mutex ((plan-cache-lock cache))
-                    (plan-cache-epoch cache)))
-              (stored (clone-cache-value value)))
-          (plan-cache-store-entry
-           cache key
-           (make-cache-entry stored stamp ep ebytes))))))
+(defun plan-cache-put-file (key path stamp value &optional cache (read-epoch nil))
+  "Store VALUE for KEY in CACHE validated by file STAMP of PATH.
+When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the read started."
+  (let ((cache (or cache *kernel-plan-cache*)))
+    (when (stamp-safe-for-reuse-p stamp path value)
+      (let ((ebytes (+ (estimate-datum-bytes key *plan-cache-max-item-bytes*)
+                       (estimate-datum-bytes value *plan-cache-max-item-bytes*))))
+        (unless (> ebytes *plan-cache-max-item-bytes*)
+          (let ((ep (or read-epoch
+                        (sb-thread:with-mutex ((plan-cache-lock cache))
+                          (plan-cache-epoch cache))))
+                (stored (clone-cache-value value)))
+            (plan-cache-store-entry
+             cache key
+             (make-cache-entry stored stamp ep ebytes)
+             read-epoch))))))
   value)
 
 (defun plan-cache-invalidate-kernel-path (path)
@@ -820,7 +836,10 @@ Returns (values VALUE HANDLED-P)."
           (record-cache-hit ctx)
           (record-exec-bytes ctx cached)
           (return-from execute-single-call (values (plan-call-id effective) cached t)))))
-    (let ((write-op-p (effect-write-p (op-spec-effect spec))))
+    (let ((write-op-p (effect-write-p (op-spec-effect spec)))
+          (read-epoch (when (and use-cache cache cache-read-active
+                                 (not (effect-write-p (op-spec-effect spec))))
+                        (plan-cache-current-epoch cache))))
       (record-exec-attempt ctx)
       (unwind-protect
            (multiple-value-bind (value observed-stamp)
@@ -834,7 +853,7 @@ Returns (values VALUE HANDLED-P)."
                                       (format-diagnostic-value value) (op-spec-out-type spec) op)))
              (record-exec-bytes ctx value)
              (when (and use-cache cache cache-read-active (not write-op-p))
-               (plan-cache-store cache effective spec value observed-stamp))
+               (plan-cache-store cache effective spec value observed-stamp read-epoch))
              (values (plan-call-id effective) value nil))
         (when (and cache write-op-p)
           (if (stringp (plan-call-resource effective))

@@ -266,7 +266,9 @@ Validates and reuses the kernel's nanosecond file-stamp cache when unchanged."
                 (when (and stamp0 (eq (lispm-kernel/files:stamp-kind stamp0) :directory))
                   (job-error "~A is a directory; use list_directory" path)))
               (let ((handled nil)
-                    (output ""))
+                    (output "")
+                    (read-epoch (when *experimental-plan*
+                                  (lispm-kernel/plan:plan-cache-current-epoch))))
                 (lispm-kernel/files:with-regular-file (stream stamp path)
                   (when (lispm-kernel/files:stamp-p stamp)
                     (setf handled t)
@@ -274,7 +276,8 @@ Validates and reuses the kernel's nanosecond file-stamp cache when unchanged."
                         (agent-read-stream-lines stream off lim cap)
                       (setf output (agent-format-numbered-lines lines off lim more-p byte-trunc-p))
                       (when *experimental-plan*
-                        (lispm-kernel/plan:plan-cache-put-file cache-key path stamp output)))))
+                        (lispm-kernel/plan:plan-cache-put-file
+                         cache-key path stamp output nil read-epoch)))))
                 (unless handled
                   (job-error "Cannot read regular file: ~A" path))
                 (if *experimental-plan*
