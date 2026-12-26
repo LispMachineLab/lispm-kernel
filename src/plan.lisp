@@ -449,9 +449,9 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
                               (cond
                                 ((eq entry :missing)
                                  ;; If subsequent segments include `..`, creating CUR (e.g. via mkdir -p)
-                                 ;; changes whether traversal succeeds; record CUR as a traversal dependency.
+                                 ;; changes whether traversal succeeds; record CUR as a missing-dir dependency.
                                  (when (member ".." (cdr tail) :test #'string=)
-                                   (pushnew cur deps :test #'string=))
+                                   (pushnew (cons :missing-dir cur) deps :test #'equal))
                                  ;; Ancestor does not exist; stop probing deeper components.
                                  (return-from walk))
                                 ((eq entry :link-err)
@@ -495,7 +495,7 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
           result)))))
 
 (defun symlink-deps-overlap-resource-p (deps res)
-  "Return true when mutating RES (at or above a dependency) may invalidate DEPS."
+  "Return true when mutating RES may invalidate DEPS (ancestors or missing-dir subtrees)."
   (cond
     ((null deps) nil)
     ((eq deps :all) t)
@@ -505,8 +505,14 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
        (if (not (stringp rp))
            t
            (some (lambda (dep)
-                   (or (path-prefix-p rp dep)
-                       (path-prefix-ci-p rp dep)))
+                   (if (and (consp dep) (eq (car dep) :missing-dir))
+                       (let ((dir (cdr dep)))
+                         (or (path-prefix-p rp dir)
+                             (path-prefix-ci-p rp dir)
+                             (path-prefix-p dir rp)
+                             (path-prefix-ci-p dir rp)))
+                       (or (path-prefix-p rp dep)
+                           (path-prefix-ci-p rp dep))))
                  deps))))))
 
 (defun resolve-parent-lexical-path (path)
@@ -1241,12 +1247,17 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
                                   (format-diagnostic-value sym))))))
 
 (defun valid-plist-p (list)
-  "Return true when LIST is a proper even-length list with symbol keys."
-  (loop for tail = list then (cddr tail)
-        while (consp tail)
-        unless (and (consp (cdr tail)) (symbolp (car tail)))
+  "Return true when LIST is a finite proper even-length list with symbol keys."
+  (loop for slow = list then (cddr slow)
+        for fast = (and (consp list) (consp (cdr list)) (cddr list))
+          then (and (consp fast) (consp (cdr fast))
+                    (let ((mid (cddr fast)))
+                      (and (consp mid) (consp (cdr mid)) (cddr mid))))
+        while (consp slow)
+        when (eq slow fast) do (return nil)
+        unless (and (consp (cdr slow)) (symbolp (car slow)))
           do (return nil)
-        finally (return (null tail))))
+        finally (return (null slow))))
 
 (defun parse-arg-value (val)
   "Parse an argument value, recognizing `(ref TARGET-ID [:field KEY])' forms."
@@ -1323,10 +1334,13 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
     kw))
 
 (defun proper-list-p (x)
-  "Return true when X is a finite proper list (nil or cons chain ending in nil)."
-  (loop for cur = x then (cdr cur)
-        while (consp cur)
-        finally (return (null cur))))
+  "Return true when X is a finite proper list (nil or acyclic cons chain ending in nil)."
+  (loop for slow = x then (cdr slow)
+        for fast = (and (consp x) (cdr x))
+          then (and (consp fast) (consp (cdr fast)) (cddr fast))
+        while (consp slow)
+        when (eq slow fast) do (return nil)
+        finally (return (null slow))))
 
 (defun parse-handle-node (sexp tail next-id-fn)
   "Parse `(handle (EFFECT STRATEGY [CONFIG]) BODY)'."
