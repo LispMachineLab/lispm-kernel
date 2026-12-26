@@ -956,14 +956,14 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                     (let ((s (find-op-spec (plan-call-op item) registry)))
                       (and s (or (op-pure-p s)
                                  (member (op-spec-effect s) '(:read-fs :read-editor) :test #'eq))))))
-             (check-strict-conflicts (item idx)
+             (check-strict-conflicts (item idx min-wave)
                (when (and strict-par (not (item-pure-call-p item)))
                  (let ((my-anc (aref anc-bits idx))
                        (ro-p (item-read-only-call-p item))
                        (eff-floor (effective-barrier-floor item)))
                    (loop for widx from 0 below (length waves)
                          for barrier-before-p = (or initial-world
-                                                    (and eff-floor (< eff-floor widx)))
+                                                    (and eff-floor (< eff-floor (min min-wave widx))))
                          when (or (not ro-p) (aref wave-has-writer widx))
                            do (dolist (other (aref waves widx))
                                 (let ((oi (gethash other item->idx)))
@@ -979,7 +979,7 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                        (eff-floor (effective-barrier-floor item)))
                    (loop for widx from (1- (length waves)) downto min-wave
                          for barrier-before-p = (or initial-world
-                                                    (and eff-floor (< eff-floor widx)))
+                                                    (and eff-floor (< eff-floor (min min-wave widx))))
                          when (or (not ro-p) (aref wave-has-writer widx))
                            when (item-conflicts-with-wave-barrier-p
                                  item (aref waves widx) registry after-world barrier-before-p)
@@ -1014,7 +1014,7 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                  (when pred-has-world
                    (setf (gethash item after-world) t))
                  (unless (item-pure-call-p item)
-                   (check-strict-conflicts item idx))
+                   (check-strict-conflicts item idx min-wave))
                  (let* ((last-conflict (find-last-conflict item min-wave))
                         (target-wave (max min-wave (if last-conflict (1+ last-conflict) 0))))
                    (when (item-has-unhandled-world-p item registry)

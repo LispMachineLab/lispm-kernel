@@ -893,23 +893,59 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
 
 (defun clone-plan-value (datum)
   "Return a deep copy of mutable list, string, and vector structure in DATUM.
+Signals `plan-syntax-error' on circular lists or vectors.
 Traverses list tails iteratively so flat lists do not consume stack proportional to length."
   (cond
     ((stringp datum) (copy-seq datum))
-    ((vectorp datum) (map 'vector #'clone-plan-value datum))
-    ((consp datum)
-     (let* ((head (cons (clone-plan-value (car datum)) nil))
-            (tail head)
-            (cur (cdr datum)))
-       (loop while (consp cur)
-             do (let ((cell (cons (clone-plan-value (car cur)) nil)))
-                  (setf (cdr tail) cell
-                        tail cell
-                        cur (cdr cur))))
-       (when cur
-         (setf (cdr tail) (clone-plan-value cur)))
-       head))
-    (t datum)))
+    ((not (or (consp datum) (vectorp datum))) datum)
+    (t
+     (let ((active (make-hash-table :test #'eq)))
+       (labels ((clone-rec (x)
+                  (cond
+                    ((stringp x) (copy-seq x))
+                    ((vectorp x)
+                     (when (gethash x active)
+                       (error 'plan-syntax-error
+                              :form nil
+                              :reason "Circular vector payload is not permitted in Plan IR"))
+                     (setf (gethash x active) t)
+                     (unwind-protect
+                          (let* ((n (length x))
+                                 (out (make-array n)))
+                            (dotimes (i n out)
+                              (setf (aref out i) (clone-rec (aref x i)))))
+                       (remhash x active)))
+                    ((consp x)
+                     (let ((visited-cells '()))
+                       (unwind-protect
+                            (progn
+                              (when (gethash x active)
+                                (error 'plan-syntax-error
+                                       :form nil
+                                       :reason "Circular list payload is not permitted in Plan IR"))
+                              (setf (gethash x active) t)
+                              (push x visited-cells)
+                              (let* ((head (cons (clone-rec (car x)) nil))
+                                     (tail head)
+                                     (cur (cdr x)))
+                                (loop while (consp cur)
+                                      do (when (gethash cur active)
+                                           (error 'plan-syntax-error
+                                                  :form nil
+                                                  :reason "Circular list payload is not permitted in Plan IR"))
+                                         (setf (gethash cur active) t)
+                                         (push cur visited-cells)
+                                         (let ((cell (cons (clone-rec (car cur)) nil)))
+                                           (setf (cdr tail) cell
+                                                 tail cell
+                                                 cur (cdr cur))))
+                                (when cur
+                                  (setf (cdr tail) (clone-rec cur)))
+                                head))
+                         (dolist (c visited-cells)
+                           (remhash c active)))))
+                    (t x))))
+         (clone-rec datum))))))
 
 (defun utf8-byte-length (str &optional limit)
   "Return UTF-8 encoded byte length of STR, stopping early once exceeding LIMIT."

@@ -582,4 +582,15 @@
              (compiled (lispm-kernel/plan:compile-plan
                         '(:call :echo :id "e" :value 1))))
         (signals lispm-kernel/plan:plan-effect-error
-          (lispm-kernel/plan:execute-plan compiled :registry custom-reg))))))
+          (lispm-kernel/plan:execute-plan compiled :registry custom-reg)))
+      ;; Regression: strict-par barrier scheduling is independent of parallel branch order.
+      (let ((p1 '(:par (:seq (:perform :write-file :id "w1" :path "a.txt" :content "a")
+                             (:perform :read-file :id "r1" :path "b.txt"))
+                       (:perform :write-file :id "w2" :path "c.txt" :content "c")))
+            (p2 '(:par (:perform :write-file :id "w2" :path "c.txt" :content "c")
+                       (:seq (:perform :write-file :id "w1" :path "a.txt" :content "a")
+                             (:perform :read-file :id "r1" :path "b.txt")))))
+        (let ((c1 (lispm-kernel/plan:compile-plan p1 :root dir :strict-par t))
+              (c2 (lispm-kernel/plan:compile-plan p2 :root dir :strict-par t)))
+          (is (= 2 (length (lispm-kernel/plan:compiled-plan-waves c1))))
+          (is (= 2 (length (lispm-kernel/plan:compiled-plan-waves c2)))))))))
