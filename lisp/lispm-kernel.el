@@ -527,6 +527,46 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
         (cons (nreverse out) t)
       (cons command nil))))
 
+(defun lispm-kernel--env-clears-inherited-plan-p (command)
+  "Return non-nil when `env' COMMAND clears or unsets inherited Plan IR env."
+  (let ((rest (copy-sequence (cdr command)))
+        (opts-done nil)
+        (clears nil)
+        (expansions 0))
+    (while (and rest (not clears))
+      (let ((a (pop rest)))
+        (cond
+         ((not (stringp a)) (setq rest nil))
+         ((and (not opts-done) (equal a "--")) (setq opts-done t))
+         ((and (not opts-done)
+               (or (member a '("-i" "-" "--ignore-environment"
+                               "-uLISPM_KERNEL_EXPERIMENTAL_PLAN"
+                               "--unset=LISPM_KERNEL_EXPERIMENTAL_PLAN"))
+                   (and (string-prefix-p "-" a) (not (string-prefix-p "--" a))
+                        (> (length a) 1) (string-match-p "i" (substring a 1)))))
+          (setq clears t))
+         ((and (not opts-done) (member a '("-u" "--unset")))
+          (when (equal (pop rest) "LISPM_KERNEL_EXPERIMENTAL_PLAN")
+            (setq clears t)))
+         ((and (not opts-done) (< expansions 16) (member a '("-S" "--split-string"))
+               rest (stringp (car rest)))
+          (setq expansions (1+ expansions)
+                rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans (pop rest))) rest)))
+         ((and (not opts-done) (< expansions 16) (string-prefix-p "-S" a) (> (length a) 2))
+          (setq expansions (1+ expansions)
+                rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans (substring a 2))) rest)))
+         ((and (not opts-done) (< expansions 16) (string-prefix-p "--split-string=" a))
+          (setq expansions (1+ expansions)
+                rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans
+                                             (substring a (length "--split-string="))))
+                             rest)))
+         ((and (not opts-done) (lispm-kernel--env-opt-takes-arg-p a))
+          (pop rest))
+         ((and (not opts-done) (string-prefix-p "-" a)) nil)
+         ((string-match-p "=" a) nil)
+         (t (setq rest nil)))))
+    clears))
+
 (defun lispm-kernel-start (program &optional host)
   "Run the kernel PROGRAM and return its runtime.
 PROGRAM is an executable file, or a command list (EXECUTABLE . ARGS) such
@@ -552,6 +592,11 @@ nil for this computer).  Its standard error goes to the buffer
                            (equal (file-name-nondirectory (car base-command)) "env")))
          (env-res (and env-wrapper (lispm-kernel--inject-env-plan base-command)))
          (env-injected (and env-res (cdr env-res)))
+         (_ (when (and env-wrapper (not env-injected)
+                       (lispm-kernel--env-clears-inherited-plan-p base-command))
+              (signal 'lispm-kernel-state-error
+                      (list (format "Cannot inject LISPM_KERNEL_EXPERIMENTAL_PLAN into env -i command: %S"
+                                    program)))))
          (command (cond
                    (env-injected (car env-res))
                    ((and lispm-kernel-experimental-plan

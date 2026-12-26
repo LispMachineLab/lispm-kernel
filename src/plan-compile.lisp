@@ -598,7 +598,15 @@
             (all-handlers (append (plan-call-handlers node) handlers))
             (res-fn (and spec (op-spec-resource-fn spec)))
             ;; `canon-args' already normalized `:path' against ROOT; pass "." to avoid double-rooting.
-            (raw-resource (if res-fn (funcall res-fn canon-args ".") :all))
+            (extracted-res (if res-fn (funcall res-fn canon-args ".") :all))
+            (raw-resource (if (and fs-domain-p
+                                   (not (eq extracted-res :all))
+                                   (not (stringp extracted-res))
+                                   (not (and (consp extracted-res)
+                                             (eq (car extracted-res) :prefix)
+                                             (stringp (cadr extracted-res)))))
+                              :all
+                              extracted-res))
             (handled-p (and spec (find (op-spec-effect spec) all-handlers :key #'first :test #'eq)))
             (eff-handlers (when handled-p (list handled-p)))
             (resource (if (and (not handled-p)
@@ -943,8 +951,11 @@ Signals `plan-type-error' if the combined graph contains a cycle."
       (if (not (plan-call-p item))
           (push (cons :single item) order)
           (let* ((spec (find-op-spec (plan-call-op item) registry))
+                 (has-dynamic-arg (loop for (_k v) on (plan-call-args item) by #'cddr
+                                        thereis (plan-arg-ref-p v)))
                  (mkey (and (op-batchable-p spec)
                             (null (plan-call-handlers item))
+                            (not has-dynamic-arg)
                             (funcall (op-spec-merge-key-fn spec)
                                      (plan-call-op item)
                                      (plan-call-args item)))))
