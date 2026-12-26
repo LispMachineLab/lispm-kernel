@@ -593,4 +593,10 @@
         (let ((c1 (lispm-kernel/plan:compile-plan p1 :root dir :strict-par t))
               (c2 (lispm-kernel/plan:compile-plan p2 :root dir :strict-par t)))
           (is (= 2 (length (lispm-kernel/plan:compiled-plan-waves c1))))
-          (is (= 2 (length (lispm-kernel/plan:compiled-plan-waves c2)))))))))
+          (is (= 2 (length (lispm-kernel/plan:compiled-plan-waves c2))))))
+      ;; Regression: conflict-driven wave shift past a world barrier rechecks post-barrier FS conflicts.
+      (let* ((p '(:par (:seq (:perform :run-shell :id "sh" :command "true")
+                             (:perform :write-file :id "wa" :path "a.txt" :content "a"))
+                       (:perform :read-file :id "rb" :path "b.txt")))
+             (c (lispm-kernel/plan:compile-plan p :root dir)))
+        (is (= 3 (length (lispm-kernel/plan:compiled-plan-waves c))))))))

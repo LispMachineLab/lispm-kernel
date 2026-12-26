@@ -973,17 +973,24 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                                     (error 'plan-effect-error
                                            :left item :right other
                                            :reason "Conflicting operations inside strict par"))))))))
-             (find-last-conflict (item min-wave)
-               (unless (item-pure-call-p item)
-                 (let ((ro-p (item-read-only-call-p item))
-                       (eff-floor (effective-barrier-floor item)))
-                   (loop for widx from (1- (length waves)) downto min-wave
-                         for barrier-before-p = (or initial-world
-                                                    (and eff-floor (< eff-floor (min min-wave widx))))
-                         when (or (not ro-p) (aref wave-has-writer widx))
-                           when (item-conflicts-with-wave-barrier-p
-                                 item (aref waves widx) registry after-world barrier-before-p)
-                             return widx)))))
+             (find-target-wave (item min-wave)
+               (if (item-pure-call-p item)
+                   min-wave
+                   (let ((ro-p (item-read-only-call-p item))
+                         (eff-floor (effective-barrier-floor item))
+                         (candidate min-wave))
+                     (loop
+                       (let ((last-conflict
+                               (loop for widx from (1- (length waves)) downto candidate
+                                     for barrier-before-p = (or initial-world
+                                                                (and eff-floor (< eff-floor (min candidate widx))))
+                                     when (or (not ro-p) (aref wave-has-writer widx))
+                                       when (item-conflicts-with-wave-barrier-p
+                                             item (aref waves widx) registry after-world barrier-before-p)
+                                         return widx)))
+                         (if last-conflict
+                             (setf candidate (1+ last-conflict))
+                             (return candidate))))))))
       (loop for item in sorted
             for idx from 0
             do (checkpoint)
@@ -1013,10 +1020,9 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                          (visit-pred prod)))))
                  (when pred-has-world
                    (setf (gethash item after-world) t))
-                 (unless (item-pure-call-p item)
-                   (check-strict-conflicts item idx min-wave))
-                 (let* ((last-conflict (find-last-conflict item min-wave))
-                        (target-wave (max min-wave (if last-conflict (1+ last-conflict) 0))))
+                 (let ((target-wave (find-target-wave item min-wave)))
+                   (unless (item-pure-call-p item)
+                     (check-strict-conflicts item idx target-wave))
                    (when (item-has-unhandled-world-p item registry)
                      (record-barrier item target-wave))
                    (let ((is-writer (not (item-read-only-call-p item))))
