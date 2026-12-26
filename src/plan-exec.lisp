@@ -352,6 +352,7 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
   (overlay-owner nil :type (or null plan-exec-ctx) :read-only t)
   (plist-indexes (make-hash-table :test #'eq) :type hash-table :read-only t)
   (acc-bytes 0 :type (integer 0))
+  (clone-bytes 0 :type (integer 0))
   (executed-count 0 :type (integer 0))
   (cache-hit-count 0 :type (integer 0))
   (merged-count 0 :type (integer 0))
@@ -881,6 +882,19 @@ Returns (values VALUE HANDLED-P)."
         (multiple-value-bind (v found-p) (gethash fld idx)
           (values v found-p t)))))
 
+(defun record-exec-clone-bytes (ctx datum)
+  "Charge DATUM's storage bytes against CTX's shared execution clone budget (separate from response max-bytes)."
+  (when ctx
+    (let* ((target (or (plan-exec-ctx-budget-owner ctx) ctx))
+           (cap *plan-max-clone-bytes*)
+           (added (estimate-datum-storage-bytes datum cap)))
+      (sb-thread:with-mutex ((plan-exec-ctx-lock target))
+        (let ((next (+ (plan-exec-ctx-clone-bytes target) added)))
+          (when (> next cap)
+            (error 'plan-budget-error
+                   :reason (format nil "Plan execution clone budget (~D bytes) exceeded" cap)))
+          (setf (plan-exec-ctx-clone-bytes target) next))))))
+
 (defun resolve-plan-call (call by-id root registry &optional ctx)
   "Resolve `plan-arg-ref' values in CALL from BY-ID, validate types, and normalize new paths."
   (let* ((args (plan-call-args call))
@@ -938,7 +952,7 @@ Returns (values VALUE HANDLED-P)."
                  (resource (if res-fn
                                (let ((root-arg (if builtin-res-fn-p "." (clone-plan-value root))))
                                  (unless builtin-res-fn-p
-                                   (record-exec-bytes ctx root-arg))
+                                   (record-exec-clone-bytes ctx root-arg))
                                  (funcall res-fn
                                           (if builtin-res-fn-p canon-args (clone-plan-value canon-args))
                                           root-arg))
@@ -1329,7 +1343,8 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                      (unless (gethash assumption checked)
                        (setf (gethash assumption checked) t)
                        (destructuring-bind (raw-path raw-res expected-res expected-dev-ino
-                                            expected-par expected-sdeps expected-anc expected-anc-set)
+                                            expected-par expected-sdeps expected-anc expected-anc-set
+                                            expected-res-anc expected-res-anc-set)
                            assumption
                          (let* ((cur-res
                                   (multiple-value-bind (hit found-p) (gethash raw-res res-memo)
@@ -1367,13 +1382,30 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                                     (if found-p
                                         hit
                                         (setf (gethash raw-path anc-set-memo)
-                                              (existing-ancestor-dev-inodes raw-path))))))
+                                              (existing-ancestor-dev-inodes raw-path)))))
+                                (cur-res-path (resource-path-string cur-res))
+                                (cur-res-anc
+                                  (and (stringp cur-res-path)
+                                       (multiple-value-bind (hit found-p) (gethash cur-res-path anc-memo)
+                                         (if found-p
+                                             hit
+                                             (setf (gethash cur-res-path anc-memo)
+                                                   (nearest-existing-ancestor-identity cur-res-path))))))
+                                (cur-res-anc-set
+                                  (and (stringp cur-res-path)
+                                       (multiple-value-bind (hit found-p) (gethash cur-res-path anc-set-memo)
+                                         (if found-p
+                                             hit
+                                             (setf (gethash cur-res-path anc-set-memo)
+                                                   (existing-ancestor-dev-inodes cur-res-path)))))))
                            (unless (and (equal cur-res expected-res)
                                         (equal cur-par expected-par)
                                         (equal cur-sdeps expected-sdeps)
                                         (equal cur-dev-ino expected-dev-ino)
                                         (equal cur-anc expected-anc)
-                                        (equal cur-anc-set expected-anc-set))
+                                        (equal cur-anc-set expected-anc-set)
+                                        (equal cur-res-anc expected-res-anc)
+                                        (equal cur-res-anc-set expected-res-anc-set))
                              (error 'plan-effect-error
                                     :reason (format nil "Compiled plan filesystem alias/inode changed for ~S; recompile plan"
                                                     raw-path))))))))

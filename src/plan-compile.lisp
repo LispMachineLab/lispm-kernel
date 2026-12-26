@@ -1294,8 +1294,15 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                      (parent-res (resolve-parent-lexical-resource raw-res))
                      (sdeps (collect-symlink-traversal-deps raw-path))
                      (anc-id (nearest-existing-ancestor-identity raw-path))
-                     (anc-set (existing-ancestor-dev-inodes raw-path)))
-                (push (list raw-path raw-res (plan-call-resource leaf) dev-ino parent-res sdeps anc-id anc-set)
+                     (anc-set (existing-ancestor-dev-inodes raw-path))
+                     (resolved-res (plan-call-resource leaf))
+                     (resolved-path (resource-path-string resolved-res))
+                     (res-anc-id (and (stringp resolved-path)
+                                      (nearest-existing-ancestor-identity resolved-path)))
+                     (res-anc-set (and (stringp resolved-path)
+                                       (existing-ancestor-dev-inodes resolved-path))))
+                (push (list raw-path raw-res resolved-res dev-ino parent-res sdeps
+                            anc-id anc-set res-anc-id res-anc-set)
                       fs-assumptions))))))
       (make-compiled-plan
        waves
