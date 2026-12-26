@@ -67,20 +67,34 @@
   (sb-thread:with-mutex ((plan-cache-lock cache))
     (incf (plan-cache-epoch cache))))
 
+(defun unwrap-canonical-list-key (x)
+  "Unwrap a single `:list-tag' wrapper from canonicalized list key X."
+  (if (and (consp x) (eq (car x) :list-tag)) (cdr x) x))
+
 (defun cache-key-matches-path-p (key path)
   "Return true when cache KEY references filesystem PATH (exact or parent directory)."
-  (let ((k (if (and (consp key) (eq (car key) :list-tag)) (cdr key) key)))
-    (and (consp k)
-         (or (and (stringp (cdr k)) (path-prefix-p (cdr k) path))
-             (and (consp (cdr k))
-                  (or (and (stringp (cadr k)) (path-prefix-p (cadr k) path))
-                      (and (valid-plist-p (cdr k))
-                           (let ((kp (getf (cdr k) :path)))
-                             (and (stringp kp) (path-prefix-p kp path))))
-                      (and (consp (cadr k))
-                           (valid-plist-p (cadr k))
-                           (let ((kp (getf (cadr k) :path)))
-                             (and (stringp kp) (path-prefix-p kp path))))))))))
+  (cond
+    ((and (consp key) (eq (car key) :improper-list-tag)
+          (consp (cdr key)) (consp (cddr key)))
+     (let ((head (second key))
+           (tail (third key)))
+       (or (and (stringp tail) (path-prefix-p tail path))
+           (and (consp head) (consp (cdr head))
+                (stringp (second head)) (path-prefix-p (second head) path)))))
+    (t
+     (let ((k (unwrap-canonical-list-key key)))
+       (and (consp k)
+            (or (and (stringp (cdr k)) (path-prefix-p (cdr k) path))
+                (and (consp (cdr k))
+                     (let ((second-item (unwrap-canonical-list-key (cadr k))))
+                       (or (and (stringp second-item) (path-prefix-p second-item path))
+                           (and (valid-plist-p (cdr k))
+                                (let ((kp (getf (cdr k) :path)))
+                                  (and (stringp kp) (path-prefix-p kp path))))
+                           (and (consp second-item)
+                                (valid-plist-p second-item)
+                                (let ((kp (getf second-item :path)))
+                                  (and (stringp kp) (path-prefix-p kp path)))))))))))))
 
 (defun plan-cache-invalidate-path (cache path)
   "Remove cached entries referencing PATH from CACHE, updating retained bytes and epoch."
@@ -917,7 +931,7 @@ Returns (values VALUE HANDLED-P)."
                  (resource (if res-fn
                                (funcall res-fn
                                         (if builtin-res-fn-p canon-args (clone-plan-value canon-args))
-                                        (if builtin-res-fn-p "." (copy-seq root)))
+                                        (if builtin-res-fn-p "." (clone-plan-value root)))
                                :all)))
             (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
                             :canonical-key nil

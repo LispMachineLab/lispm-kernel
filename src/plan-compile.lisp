@@ -647,7 +647,7 @@
             (extracted-res (if (and res-fn (or builtin-res-fn-p (not has-dynamic-arg)))
                                (funcall res-fn
                                         (if builtin-res-fn-p canon-args (clone-plan-value canon-args))
-                                        (if builtin-res-fn-p "." (copy-seq root)))
+                                        (if builtin-res-fn-p "." (clone-plan-value root)))
                                :all))
             (raw-resource (if (and fs-domain-p
                                    (not (eq extracted-res :all))
@@ -1283,7 +1283,7 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                               (and res-fn
                                    (funcall res-fn
                                             (clone-plan-value (plan-call-args leaf))
-                                            (copy-seq ".")))))
+                                            (clone-plan-value ".")))))
                  (raw-path (resource-path-string raw-res)))
             (when (and eff
                        (eq (effect-domain eff) :fs)

@@ -398,35 +398,46 @@ RUNTIME with `lispm-kernel-agent-effect-reply'."
                          (input-json (or (plist-get item :input-json) "{}"))
                          (reserve (* remaining err-len))
                          (avail (max 0 (- max-total-chars used-chars reserve)))
-                         (outcome
+                         (outcome-pair
                           (cond
                            ((not (functionp dispatch-fn))
-                            (cons :error "Editor read batch requires a host dispatch-fn"))
+                            (let ((msg "Editor read batch requires a host dispatch-fn"))
+                              (cons (cons :error msg) (length msg))))
                            ((< avail err-len)
-                            (cons :error err-msg))
+                            (cons (cons :error err-msg) err-len))
                            (t
                             (let* ((raw
                                     (condition-case err
                                         (funcall dispatch-fn tool input-json)
                                       (error (cons :error (error-message-string err)))))
                                    (status (if (consp raw) (car raw) :error))
-                                   (val (if (consp raw) (cdr raw) raw))
-                                   (val-len (cond ((stringp val) (length val))
-                                                  ((null val) 0)
-                                                  (t (length (prin1-to-string val))))))
+                                   (val (let ((raw-v (if (consp raw) (cdr raw) raw)))
+                                          (if (and (fboundp 'lispm-kernel--wire-p)
+                                                   (lispm-kernel--wire-p raw-v 5))
+                                              raw-v
+                                            (format "%s" raw-v))))
+                                   (val-len
+                                    (cond ((stringp val) (length val))
+                                          ((null val) 0)
+                                          (t (let ((print-escape-newlines t)
+                                                   (print-escape-control-characters t)
+                                                   (print-escape-nonascii nil)
+                                                   (print-escape-multibyte nil)
+                                                   (print-length nil)
+                                                   (print-level nil)
+                                                   (print-circle nil)
+                                                   (print-quoted nil)
+                                                   (print-integers-as-characters nil))
+                                               (length (prin1-to-string val)))))))
                               (if (> val-len avail)
-                                  (cons :error err-msg)
-                                (cons status val)))))))
-                    (setq used-chars
-                          (+ used-chars
-                             (let ((v (cdr outcome)))
-                               (cond ((stringp v) (length v))
-                                     ((null v) 0)
-                                     (t (length (prin1-to-string v)))))))
-                    (list :call-id call-id
-                          :key key
-                          :status (car outcome)
-                          :result (cdr outcome))))
+                                  (cons (cons :error err-msg) err-len)
+                                (cons (cons status val) val-len)))))))
+                    (setq used-chars (+ used-chars (cdr outcome-pair)))
+                    (let ((outcome (car outcome-pair)))
+                      (list :call-id call-id
+                            :key key
+                            :status (car outcome)
+                            :result (cdr outcome)))))
                 items)))
           (let ((inhibit-quit t))
             (lispm-kernel-agent-effect-reply runtime session effect-id :ok replies)

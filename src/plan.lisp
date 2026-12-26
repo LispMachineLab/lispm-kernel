@@ -570,8 +570,20 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
           (ib (cached-file-dev-inode path-b)))
       (and (consp ia) (consp ib) (equal ia ib)))))
 
+(defun probe-file-dev-inode (path)
+  "Return `(DEV . INO)' or `:missing' for PATH without inserting missing prefixes into `*plan-fs-id-cache*'."
+  (if *plan-fs-id-cache*
+      (multiple-value-bind (val found-p) (gethash path *plan-fs-id-cache*)
+        (if found-p
+            val
+            (let ((st (file-stamp path :follow t)))
+              (if st (cons (stamp-device st) (stamp-inode st)) :missing))))
+      (let ((st (file-stamp path :follow t)))
+        (if st (cons (stamp-device st) (stamp-inode st)) :missing))))
+
 (defun nearest-existing-ancestor-identity (path)
-  "Return `((DEV . INO) . SUFFIX-SEGMENTS)' for the nearest existing ancestor of PATH, or nil."
+  "Return `((DEV . INO) . SUFFIX-SEGMENTS)' for the nearest existing ancestor of PATH, `:overflow' if
+traversal exceeds 128 components, or nil."
   (when (stringp path)
     (let ((cache-key (and *plan-fs-id-cache* (cons :ancestor-id path))))
       (when cache-key
@@ -584,10 +596,17 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
                         (if (zerop (length trimmed)) "/" trimmed))
                       nil))
              (suffix '())
+             (steps 0)
              (result nil))
         (when cur
           (loop
-            (let ((id (cached-file-dev-inode cur)))
+            (when (zerop (logand steps 31))
+              (checkpoint))
+            (when (>= steps 128)
+              (setf result :overflow)
+              (return))
+            (incf steps)
+            (let ((id (probe-file-dev-inode cur)))
               (when (consp id)
                 (setf result (cons id suffix))
                 (return)))
@@ -603,7 +622,8 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
         result))))
 
 (defun existing-ancestor-dev-inodes (path)
-  "Return a list of `(DEV . INO)' pairs for all existing ancestors of PATH (inclusive)."
+  "Return a list of `(DEV . INO)' pairs for all existing ancestors of PATH (inclusive),
+or `:overflow' if traversal exceeds 128 components."
   (when (stringp path)
     (let ((cache-key (and *plan-fs-id-cache* (cons :ancestor-set path))))
       (when cache-key
@@ -615,10 +635,18 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
                       (let ((trimmed (string-right-trim "/" anchored)))
                         (if (zerop (length trimmed)) "/" trimmed))
                       nil))
-             (ids '()))
+             (ids '())
+             (steps 0)
+             (overflow nil))
         (when cur
           (loop
-            (let ((id (cached-file-dev-inode cur)))
+            (when (zerop (logand steps 31))
+              (checkpoint))
+            (when (>= steps 128)
+              (setf overflow t)
+              (return))
+            (incf steps)
+            (let ((id (probe-file-dev-inode cur)))
               (when (consp id)
                 (pushnew id ids :test #'equal)))
             (when (string= cur "/")
@@ -627,9 +655,10 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
               (unless slash
                 (return))
               (setf cur (if (zerop slash) "/" (subseq cur 0 slash))))))
-        (when cache-key
-          (setf (gethash cache-key *plan-fs-id-cache*) ids))
-        ids))))
+        (let ((result (if overflow :overflow ids)))
+          (when cache-key
+            (setf (gethash cache-key *plan-fs-id-cache*) result))
+          result)))))
 
 (defun suffix-prefix-ci-p (prefix suffix)
   "Return true when path segment list PREFIX is a case/Unicode-folded prefix of SUFFIX."
@@ -638,25 +667,33 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
               prefix suffix)))
 
 (defun same-disk-target-or-prefix-p (path-a path-b)
-  "Return true when PATH-A and PATH-B alias on disk via hard links, bind mounts,
+  "Return boolean true when PATH-A and PATH-B alias on disk via hard links, bind mounts,
 or aliased existing parent directories (including nonexistent leaf targets)."
-  (when (and (stringp path-a) (stringp path-b))
-    (let ((anc-a (nearest-existing-ancestor-identity path-a))
-          (anc-b (nearest-existing-ancestor-identity path-b)))
-      (when (and anc-a anc-b)
-        (let ((id-a (car anc-a))
-              (suf-a (cdr anc-a))
-              (id-b (car anc-b))
-              (suf-b (cdr anc-b)))
-          (or (and (equal id-a id-b)
-                   (or (member ".." suf-a :test #'string=)
-                       (member ".." suf-b :test #'string=)
-                       (suffix-prefix-ci-p suf-a suf-b)
-                       (suffix-prefix-ci-p suf-b suf-a)))
-              (and (null suf-a)
-                   (member id-a (existing-ancestor-dev-inodes path-b) :test #'equal))
-              (and (null suf-b)
-                   (member id-b (existing-ancestor-dev-inodes path-a) :test #'equal))))))))
+  (and (stringp path-a) (stringp path-b)
+       (let ((anc-a (nearest-existing-ancestor-identity path-a))
+             (anc-b (nearest-existing-ancestor-identity path-b)))
+         (cond
+           ((or (eq anc-a :overflow) (eq anc-b :overflow)) t)
+           ((and (consp anc-a) (consp anc-b))
+            (let ((id-a (car anc-a))
+                  (suf-a (cdr anc-a))
+                  (id-b (car anc-b))
+                  (suf-b (cdr anc-b)))
+              (and (or (and (equal id-a id-b)
+                            (or (member ".." suf-a :test #'string=)
+                                (member ".." suf-b :test #'string=)
+                                (suffix-prefix-ci-p suf-a suf-b)
+                                (suffix-prefix-ci-p suf-b suf-a)))
+                       (and (null suf-a)
+                            (let ((ancs-b (existing-ancestor-dev-inodes path-b)))
+                              (or (eq ancs-b :overflow)
+                                  (member id-a ancs-b :test #'equal))))
+                       (and (null suf-b)
+                            (let ((ancs-a (existing-ancestor-dev-inodes path-a)))
+                              (or (eq ancs-a :overflow)
+                                  (member id-b ancs-a :test #'equal)))))
+                   t)))
+           (t nil)))))
 
 (defun volatile-pseudo-path-p (path)
   "Return true when PATH or its resolved target lies under `/proc', `/sys', or `/dev'."
