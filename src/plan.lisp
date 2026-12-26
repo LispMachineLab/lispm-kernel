@@ -1223,7 +1223,8 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
         ((symbolp sym) (intern (string-upcase (symbol-name sym)) :keyword))
         (t (error 'plan-syntax-error
                   :form sym
-                  :reason (format nil "Expected symbol or keyword, got ~S" sym)))))
+                  :reason (format nil "Expected symbol or keyword, got ~A"
+                                  (format-diagnostic-value sym))))))
 
 (defun valid-plist-p (list)
   "Return true when LIST is a proper even-length list with symbol keys."
@@ -1428,7 +1429,8 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
       (t
        (error 'plan-syntax-error
               :form sexp
-              :reason (format nil "Unknown plan combinator ~S" head))))))
+              :reason (format nil "Unknown plan combinator ~A"
+                              (format-diagnostic-value head)))))))
 
 (declaim (ftype (function (t) plan-node) parse-plan))
 

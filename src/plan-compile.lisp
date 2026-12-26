@@ -1045,16 +1045,38 @@ Returns (values WAVES EARLIEST-BARRIER)."
                                        (first members)))))))
       (values out merged))))
 
+(defparameter *plan-max-recovery-depth* 8
+  "Maximum nesting depth of `retry' / `fallback' recovery combinators.")
+
+(defvar *plan-recovery-depth* 0
+  "Current dynamic nesting depth of recovery combinators during compilation.")
+
 (defun validate-recovery-item (item root registry strict-par saw-world)
   "Recursively compile-check `plan-retry' or `plan-fallback' ITEM and retain its schedule."
   (typecase item
     (plan-retry
-     (let ((sub (compile-canonical-node (plan-retry-body item) root registry strict-par '() saw-world)))
-       (make-plan-retry (plan-retry-max-attempts item) (plan-retry-body item) sub)))
+     (let ((*plan-recovery-depth* (1+ *plan-recovery-depth*)))
+       (when (> *plan-recovery-depth* *plan-max-recovery-depth*)
+         (error 'plan-validation-error
+                :reason (format nil "Recovery nesting depth exceeds maximum of ~D"
+                                *plan-max-recovery-depth*)))
+       (let* ((body (plan-retry-body item))
+              (eff (infer-effect-row body :registry registry))
+              (sub (compile-canonical-node body root registry strict-par eff saw-world)))
+         (make-plan-retry (plan-retry-max-attempts item) body sub))))
     (plan-fallback
-     (let ((sub-p (compile-canonical-node (plan-fallback-primary item) root registry strict-par '() saw-world))
-           (sub-b (compile-canonical-node (plan-fallback-backup item) root registry strict-par '() saw-world)))
-       (make-plan-fallback (plan-fallback-primary item) (plan-fallback-backup item) sub-p sub-b)))
+     (let ((*plan-recovery-depth* (1+ *plan-recovery-depth*)))
+       (when (> *plan-recovery-depth* *plan-max-recovery-depth*)
+         (error 'plan-validation-error
+                :reason (format nil "Recovery nesting depth exceeds maximum of ~D"
+                                *plan-max-recovery-depth*)))
+       (let* ((prim (plan-fallback-primary item))
+              (back (plan-fallback-backup item))
+              (eff-p (infer-effect-row prim :registry registry))
+              (eff-b (infer-effect-row back :registry registry))
+              (sub-p (compile-canonical-node prim root registry strict-par eff-p saw-world))
+              (sub-b (compile-canonical-node back root registry strict-par eff-b saw-world)))
+         (make-plan-fallback prim back sub-p sub-b))))
     (t item)))
 
 (defun compile-canonical-node (canon root registry strict-par effect-row &optional initial-world)
