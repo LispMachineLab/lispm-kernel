@@ -340,8 +340,24 @@ Returns (values VALUE HIT-P)."
   (budget-owner nil :type (or null plan-exec-ctx) :read-only t)
   (overlay-owner nil :type (or null plan-exec-ctx) :read-only t)
   (acc-bytes 0 :type (integer 0))
+  (executed-count 0 :type (integer 0))
+  (cache-hit-count 0 :type (integer 0))
   (overlay-key-bytes 0 :type (integer 0))
   (overlay-cache (make-hash-table :test #'eq) :read-only t))
+
+(defun record-exec-attempt (ctx &optional (n 1))
+  "Increment total execution attempts N on CTX's root owner."
+  (let ((owner (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx))))
+    (when owner
+      (sb-thread:with-mutex ((plan-exec-ctx-lock owner))
+        (incf (plan-exec-ctx-executed-count owner) n)))))
+
+(defun record-cache-hit (ctx &optional (n 1))
+  "Increment total cache hits N on CTX's root owner."
+  (let ((owner (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx))))
+    (when owner
+      (sb-thread:with-mutex ((plan-exec-ctx-lock owner))
+        (incf (plan-exec-ctx-cache-hit-count owner) n)))))
 
 (defun record-exec-bytes (ctx datum)
   "Account for DATUM's encoded wire size in CTX; signal `plan-budget-error' once over budget."
@@ -382,7 +398,8 @@ Returns (values VALUE HIT-P)."
     (let ((budget-target (or (plan-exec-ctx-budget-owner parent) parent))
           (overlay-target (or (plan-exec-ctx-overlay-owner parent) parent))
           (child-bytes (sb-thread:with-mutex ((plan-exec-ctx-lock child))
-                         (plan-exec-ctx-acc-bytes child)))
+                         (prog1 (plan-exec-ctx-acc-bytes child)
+                           (setf (plan-exec-ctx-acc-bytes child) 0))))
           (child-ov-bytes (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                             (plan-exec-ctx-overlay-key-bytes child))))
       (when (and (plusp child-ov-bytes)
@@ -778,6 +795,7 @@ Returns (values VALUE HANDLED-P)."
     (multiple-value-bind (hval handled-p)
         (try-apply-effect-handler effective spec ctx root)
       (when handled-p
+        (record-exec-attempt ctx)
         (unless (value-matches-type-p hval (op-spec-out-type spec))
           (error 'plan-type-error
                  :op op
@@ -793,9 +811,11 @@ Returns (values VALUE HANDLED-P)."
     (when cache-read-active
       (multiple-value-bind (cached hit-p) (plan-cache-lookup cache effective spec)
         (when hit-p
+          (record-cache-hit ctx)
           (record-exec-bytes ctx cached)
           (return-from execute-single-call (values (plan-call-id effective) cached t)))))
     (let ((write-op-p (effect-write-p (op-spec-effect spec))))
+      (record-exec-attempt ctx)
       (unwind-protect
            (multiple-value-bind (value observed-stamp)
                (if custom
@@ -847,27 +867,32 @@ Returns (values VALUE HANDLED-P)."
                                                       :max-bytes (plan-exec-ctx-max-bytes ctx)
                                                       :budget-owner root-budget
                                                       :overlay-owner root-overlay))))
-                          (pairs (mapcar #'cons items item-ctxs))
-                          (groups
-                            (handler-case
-                                (parallel-map
-                                 (lambda (pair)
-                                   (handler-bind
-                                       ((plan-budget-error
-                                          (lambda (e)
-                                            (sb-ext:compare-and-swap (car budget-box) nil e))))
-                                     (execute-wave-item (car pair) registry cache executors
-                                                        use-cache inner-threads by-id plan-root
-                                                        (cdr pair) strict-par saw-world)))
-                                 pairs
-                                 :threads threads)
-                              (error (e)
-                                (error (or (car budget-box) e))))))
-                     ;; Merge per-item patches and overlay-key budgets in deterministic item order.
-                     (dolist (ictx item-ctxs)
-                       (when ictx
-                         (merge-exec-ctx ctx ictx)))
-                     groups)
+                          (pairs (mapcar #'cons items item-ctxs)))
+                      (unwind-protect
+                           (let ((groups
+                                   (handler-case
+                                       (parallel-map
+                                        (lambda (pair)
+                                          (handler-bind
+                                              ((plan-budget-error
+                                                 (lambda (e)
+                                                   (sb-ext:compare-and-swap (car budget-box) nil e))))
+                                            (execute-wave-item (car pair) registry cache executors
+                                                               use-cache inner-threads by-id plan-root
+                                                               (cdr pair) strict-par saw-world)))
+                                        pairs
+                                        :threads threads)
+                                     (error (e)
+                                       (error (or (car budget-box) e))))))
+                             ;; Merge per-item patches and budgets in deterministic item order.
+                             (dolist (ictx item-ctxs)
+                               (when ictx
+                                 (merge-exec-ctx ctx ictx)))
+                             groups)
+                        ;; Release any unmerged sibling byte reservations if the wave failed.
+                        (dolist (ictx item-ctxs)
+                          (when ictx
+                            (release-exec-bytes ictx)))))
                    (mapcar (lambda (item)
                              (execute-wave-item item registry cache executors
                                                 use-cache threads by-id plan-root ctx strict-par saw-world))
@@ -931,6 +956,7 @@ Returns (values VALUE HANDLED-P)."
                                    raw-members))
                   (spec (find-op-spec op registry))
                   (write-op-p (and spec (effect-write-p (op-spec-effect spec)))))
+             (record-exec-attempt ctx (length members))
              (unwind-protect
                   (let ((vals (funcall batch-fn
                                        (mapcar (lambda (m) (clone-plan-value (plan-call-args m)))
@@ -1078,16 +1104,13 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
          (triples (execute-scheduled-waves compiled eff-registry cache executors
                                            use-cache threads by-id ctx eff-strict-par))
          (ordered-ids '())
-         (executed 0)
-         (cache-hits 0)
          (sub-deduped 0))
     (dolist (triple triples)
       (destructuring-bind (id _val status) triple
         (declare (ignore _val))
         (push id ordered-ids)
-        (cond ((eq status :deduped) (incf sub-deduped))
-              (status (incf cache-hits))
-              (t (incf executed)))))
+        (when (eq status :deduped)
+          (incf sub-deduped))))
     (dolist (ref (compiled-plan-refs compiled))
       (let* ((id (plan-ref-id ref))
              (target (plan-ref-target-id ref))
@@ -1097,6 +1120,8 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
     (let* ((results (loop for id in (nreverse ordered-ids)
                           collect (list :id (copy-seq id) :value (gethash id by-id))))
            (cstats (compiled-plan-stats compiled))
+           (executed (plan-exec-ctx-executed-count ctx))
+           (cache-hits (plan-exec-ctx-cache-hit-count ctx))
            (response
              (list :ok t
                    :effect-row (copy-list (compiled-plan-effect-row compiled))

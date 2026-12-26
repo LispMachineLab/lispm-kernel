@@ -1109,13 +1109,18 @@ Signals `plan-type-error' if the combined graph contains a cycle."
   "Serialize executable wave ITEM to a wire-safe plist with isolated copies of mutable data."
   (etypecase item
     (plan-call
-     (let ((id (plan-call-id item)))
-       (when charge-fn (funcall charge-fn (+ 40 (wire-string-byte-length id))))
-       (list :kind (if (plan-call-effectful item) :perform :call)
-             :id (copy-seq id)
-             :op (plan-call-op item)
-             :args (wire-safe-args (plan-call-args item) charge-fn)
-             :resource (wire-safe-value (plan-call-resource item) charge-fn))))
+     (let ((id (plan-call-id item))
+           (handlers (plan-call-handlers item)))
+       (when charge-fn
+         (funcall charge-fn (+ 40 (wire-string-byte-length id) (* 24 (length handlers)))))
+       (append
+        (list :kind (if (plan-call-effectful item) :perform :call)
+              :id (copy-seq id)
+              :op (plan-call-op item)
+              :args (wire-safe-args (plan-call-args item) charge-fn)
+              :resource (wire-safe-value (plan-call-resource item) charge-fn))
+        (when handlers
+          (list :handlers (mapcar (lambda (h) (list (first h) (second h))) handlers))))))
     (plan-batch
      (when charge-fn (funcall charge-fn 32))
      (list :kind :batch

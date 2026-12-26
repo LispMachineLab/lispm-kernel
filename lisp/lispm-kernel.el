@@ -237,7 +237,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
 
 (defun lispm-kernel--env-opt-takes-arg-p (tok)
   "Return non-nil when `env' option TOK consumes the following argument."
-  (or (member tok '("-u" "--unset" "-C" "--chdir" "-P" "-a" "--argv0"))
+  (or (member tok '("-u" "--unset" "-C" "--chdir" "-P" "-a" "--argv0" "--env0-from"))
       (and (string-prefix-p "-" tok)
            (not (string-prefix-p "--" tok))
            (> (length tok) 1)
