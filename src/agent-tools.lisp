@@ -1012,7 +1012,7 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
                                               (cond
                                                 ((and is-search (zerop (length v))) "")
                                                 (is-search (agent-resolve-path root v))
-                                                (resolved-path resolved-path)
+                                                (lexical-path lexical-path)
                                                 (t (agent-resolve-path root v))))
                                              (t (agent-canonical-json-value v))))))
          (buf-pair (and (not has-bracket-ref) (assoc "buffer" norm-pairs :test #'string=)))

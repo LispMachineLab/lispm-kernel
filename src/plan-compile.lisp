@@ -143,17 +143,31 @@
                  (:overlay
                   (case (plan-call-op node)
                     (:read-file
-                     (unless (value-matches-type-p "" (op-spec-out-type spec))
-                       (error 'plan-type-error
-                              :op (plan-call-op node)
-                              :reason (format nil ":overlay :read-file returns string, incompatible with ~S"
-                                              (op-spec-out-type spec)))))
+                     (let ((builtin (find-op-spec :read-file *builtin-op-registry*)))
+                       (unless (and builtin
+                                    (schemas-compatible-p (op-spec-in-schema spec)
+                                                          (op-spec-in-schema builtin)))
+                         (error 'plan-type-error
+                                :op (plan-call-op node)
+                                :reason ":overlay :read-file requires built-in input schema"))
+                       (unless (value-matches-type-p "" (op-spec-out-type spec))
+                         (error 'plan-type-error
+                                :op (plan-call-op node)
+                                :reason (format nil ":overlay :read-file returns string, incompatible with ~S"
+                                                (op-spec-out-type spec))))))
                     (:stat-file
-                     (unless (value-matches-type-p '(:exists t :size 0 :mtime 0) (op-spec-out-type spec))
-                       (error 'plan-type-error
-                              :op (plan-call-op node)
-                              :reason (format nil ":overlay :stat-file returns plist, incompatible with ~S"
-                                              (op-spec-out-type spec)))))
+                     (let ((builtin (find-op-spec :stat-file *builtin-op-registry*)))
+                       (unless (and builtin
+                                    (schemas-compatible-p (op-spec-in-schema spec)
+                                                          (op-spec-in-schema builtin)))
+                         (error 'plan-type-error
+                                :op (plan-call-op node)
+                                :reason ":overlay :stat-file requires built-in input schema"))
+                       (unless (value-matches-type-p '(:exists t :size 0 :mtime 0) (op-spec-out-type spec))
+                         (error 'plan-type-error
+                                :op (plan-call-op node)
+                                :reason (format nil ":overlay :stat-file returns plist, incompatible with ~S"
+                                                (op-spec-out-type spec))))))
                     (otherwise
                      (error 'plan-effect-error
                             :left node
@@ -825,9 +839,11 @@ Signals `plan-type-error' if the combined graph contains a cycle."
     (values reads writes)))
 
 (defun items-conflict-with-barrier-p (item-a item-b registry after-world)
-  "Return true when ITEM-A and ITEM-B conflict, conservatively after a `:world' barrier."
+  "Return true when ITEM-A and ITEM-B conflict, conservatively after a `:world' or compound topology barrier."
   (or (items-conflict-p item-a item-b registry)
-      (when (and after-world (or (gethash item-a after-world) (gethash item-b after-world)))
+      (when (or (and after-world (or (gethash item-a after-world) (gethash item-b after-world)))
+                (and (not (plan-call-p item-a)) (item-has-unhandled-world-p item-a registry))
+                (and (not (plan-call-p item-b)) (item-has-unhandled-world-p item-b registry)))
         (multiple-value-bind (ra wa) (item-fs-access-flags item-a registry)
           (multiple-value-bind (rb wb) (item-fs-access-flags item-b registry)
             (or (and wa (or rb wb))
