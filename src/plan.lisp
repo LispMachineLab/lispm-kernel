@@ -771,8 +771,13 @@ Traverses proper list tails iteratively at the same nesting depth."
   (when (and (stringp raw) (> (utf8-byte-length raw *plan-max-path-bytes*) *plan-max-path-bytes*))
     (error 'plan-validation-error
            :reason (format nil "Path exceeds ~D-byte limit" *plan-max-path-bytes*)))
-  (let* ((base (if (and (stringp root) (plusp (length root))) root "."))
-         (joined (if (and (plusp (length raw)) (char= (char raw 0) #\/))
+  (let* ((raw-len (length raw))
+         (dir-req-p (and (plusp raw-len)
+                         (or (char= (char raw (1- raw-len)) #\/)
+                             (and (>= raw-len 2)
+                                  (string= raw "/." :start1 (- raw-len 2))))))
+         (base (if (and (stringp root) (plusp (length root))) root "."))
+         (joined (if (and (plusp raw-len) (char= (char raw 0) #\/))
                      raw
                      (if (string= base "/")
                          (concatenate 'string "/" raw)
@@ -794,24 +799,36 @@ Traverses proper list tails iteratively at the same nesting depth."
                           (pop stack)
                           (unless abs-p (push seg stack))))
                      (t (push seg stack))))
-    (let ((out (format nil "~{~A~^/~}" (nreverse stack))))
-      (cond ((and abs-p (string= out "")) "/")
-            (abs-p (concatenate 'string "/" out))
-            ((string= out "") ".")
-            (t out)))))
+    (let* ((out (format nil "~{~A~^/~}" (nreverse stack)))
+           (norm (cond ((and abs-p (string= out "")) "/")
+                       (abs-p (concatenate 'string "/" out))
+                       ((string= out "") ".")
+                       (t out))))
+      (if (and dir-req-p
+               (not (string= norm "/"))
+               (not (string= norm ".")))
+          (concatenate 'string norm "/")
+          norm))))
+
+(defun strip-trailing-slash (path)
+  "Strip trailing `/' from PATH unless PATH is `/'."
+  (if (and (stringp path) (> (length path) 1))
+      (let ((trimmed (string-right-trim "/" path)))
+        (if (zerop (length trimmed)) "/" trimmed))
+      path))
 
 (defun path-resource (args root)
   "Extract normalized `:path' resource from ARGS relative to ROOT."
   (let ((raw (getf args :path)))
     (if (stringp raw)
-        (normalize-plan-path root raw)
+        (strip-trailing-slash (normalize-plan-path root raw))
         :all)))
 
 (defun dir-resource (args root)
   "Extract directory prefix resource `(:prefix DIR)' from ARGS relative to ROOT."
   (let ((raw (getf args :path)))
     (if (stringp raw)
-        (list :prefix (normalize-plan-path root raw))
+        (list :prefix (strip-trailing-slash (normalize-plan-path root raw)))
         :all)))
 
 (defun buffer-resource (args root)

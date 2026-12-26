@@ -346,7 +346,9 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
   (or (member tok '("-" "-i" "-v" "-0" "--ignore-environment" "--debug" "--null"
                     "--block-signal" "--default-signal" "--ignore-signal"
                     "--list-signal-handling"))
-      (and (string-prefix-p "--" tok) (string-match-p "=" tok))
+      (cl-some (lambda (prefix) (string-prefix-p prefix tok))
+               '("--unset=" "--chdir=" "--argv0=" "--env0-from="
+                 "--block-signal=" "--default-signal=" "--ignore-signal="))
       (and (string-prefix-p "-" tok)
            (not (string-prefix-p "--" tok))
            (> (length tok) 1)

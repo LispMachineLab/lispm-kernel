@@ -136,7 +136,7 @@
        ;; Exclude pseudo-files whose stat reports size 0 yet reads produce non-empty content.
        (not (and (zerop (stamp-size st))
                  (or (and (stringp value) (plusp (length value)))
-                     (and (consp value)
+                     (and (valid-plist-p value)
                           (stringp (getf value :content))
                           (plusp (length (getf value :content)))))))
        (let ((guard *plan-cache-freshness-seconds*))
@@ -287,6 +287,7 @@ Returns (values VALUE HIT-P)."
   (executed-count 0 :type (integer 0))
   (cache-hit-count 0 :type (integer 0))
   (merged-count 0 :type (integer 0))
+  (executed-merged-count 0 :type (integer 0))
   (overlay-key-bytes 0 :type (integer 0))
   (overlay-cache (make-hash-table :test #'eq) :read-only t))
 
@@ -309,6 +310,12 @@ Returns (values VALUE HIT-P)."
   (when (and ctx (plusp n))
     (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
       (incf (plan-exec-ctx-merged-count ctx) n))))
+
+(defun record-executed-merged-count (ctx n)
+  "Increment actually batch-dispatched merged calls N on branch CTX."
+  (when (and ctx (plusp n))
+    (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+      (incf (plan-exec-ctx-executed-merged-count ctx) n))))
 
 (defun record-exec-bytes (ctx datum)
   "Account for DATUM's encoded wire size in CTX; signal `plan-budget-error' once over budget."
@@ -379,9 +386,14 @@ Returns (values VALUE HIT-P)."
                      (reverse (plan-exec-ctx-staged-patches child))))
           (merged (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                     (prog1 (plan-exec-ctx-merged-count child)
-                      (setf (plan-exec-ctx-merged-count child) 0)))))
+                      (setf (plan-exec-ctx-merged-count child) 0))))
+          (exec-merged (sb-thread:with-mutex ((plan-exec-ctx-lock child))
+                         (prog1 (plan-exec-ctx-executed-merged-count child)
+                           (setf (plan-exec-ctx-executed-merged-count child) 0)))))
       (when (plusp merged)
         (record-merged-count parent merged))
+      (when (plusp exec-merged)
+        (record-executed-merged-count parent exec-merged))
       (dolist (p patches)
         (record-staged-patch parent p)))))
 
@@ -953,6 +965,7 @@ Returns (values VALUE HANDLED-P)."
                   (spec (find-op-spec op registry))
                   (write-op-p (and spec (effect-write-p (op-spec-effect spec)))))
              (record-exec-attempt ctx (length members))
+             (record-executed-merged-count ctx (max 0 (1- (length members))))
              (unwind-protect
                   (let ((vals (funcall batch-fn
                                        (mapcar (lambda (m) (clone-plan-value (plan-call-args m)))
@@ -1148,6 +1161,7 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                                 :cache-hits cache-hits
                                 :deduped (+ (getf cstats :deduped 0) sub-deduped)
                                 :merged (+ (getf cstats :merged 0) (plan-exec-ctx-merged-count ctx))
+                                :executed-merged (plan-exec-ctx-executed-merged-count ctx)
                                 :waves (getf cstats :waves 0)))))
       (when (and max-bytes (> (estimate-datum-bytes response max-bytes) max-bytes))
         (error 'plan-budget-error
