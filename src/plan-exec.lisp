@@ -671,7 +671,7 @@ Returns (values VALUE HANDLED-P)."
       (unwind-protect
            (let ((names '())
                  (count 0)
-                 (est-bytes 4))
+                 (est-bytes 2))
              (declare (type fixnum count))
              (loop
                (when (zerop (logand count 255))
@@ -689,7 +689,7 @@ Returns (values VALUE HANDLED-P)."
                                         :reason (format nil "Undecodable entry in directory ~A: ~A"
                                                         path err))))))
                    (when (and name (string/= name ".") (string/= name ".."))
-                     (incf est-bytes (+ 2 (estimate-string-wire-bytes name cap)))
+                     (incf est-bytes (+ 1 (estimate-string-wire-bytes name cap)))
                      (when (> est-bytes cap)
                        (error 'plan-budget-error
                               :reason (format nil "Directory listing exceeds ~D-byte wire budget" cap)))

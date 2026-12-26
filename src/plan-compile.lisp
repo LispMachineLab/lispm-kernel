@@ -422,17 +422,44 @@
       (check-ref-availability-set node forbidden))))
 
 (defun format-diagnostic-value (val &optional (max-chars 200))
-  "Format VAL into a bounded single-line string for error diagnostics."
-  (let* ((*print-length* 8)
-         (*print-level* 4)
-         (*print-pretty* nil)
-         (*print-lines* 1)
-         (s (if (and (stringp val) (> (length val) max-chars))
-                (format nil "~S... (~D chars)" (subseq val 0 max-chars) (length val))
-                (format nil "~S" val))))
-    (if (> (length s) (+ max-chars 32))
-        (concatenate 'string (subseq s 0 (+ max-chars 29)) "...")
-        s)))
+  "Format VAL into a bounded single-line string without allocating unbounded nested text."
+  (labels ((bound-val (x depth)
+             (cond
+               ((stringp x)
+                (let ((cap (if (zerop depth) max-chars 48)))
+                  (if (> (length x) cap)
+                      (format nil "~A... (~D chars)" (subseq x 0 cap) (length x))
+                      x)))
+               ((>= depth 4) '|...|)
+               ((consp x)
+                (loop for cell = x then (cdr cell)
+                      for n from 0
+                      while (consp cell)
+                      if (>= n 8)
+                        collect '|...| into acc and do (return acc)
+                      else
+                        collect (bound-val (car cell) (1+ depth)) into acc
+                      finally (return (if cell
+                                          (nconc acc (bound-val cell (1+ depth)))
+                                          acc))))
+               ((and (vectorp x) (not (stringp x)))
+                (let* ((len (length x))
+                       (take (min len 8))
+                       (out (make-array (if (> len 8) 9 take))))
+                  (dotimes (i take)
+                    (setf (aref out i) (bound-val (aref x i) (1+ depth))))
+                  (when (> len 8)
+                    (setf (aref out 8) '|...|))
+                  out))
+               (t x))))
+    (let* ((*print-length* 8)
+           (*print-level* 4)
+           (*print-pretty* nil)
+           (*print-lines* 1)
+           (s (format nil "~S" (bound-val val 0))))
+      (if (> (length s) (+ max-chars 32))
+          (concatenate 'string (subseq s 0 (+ max-chars 29)) "...")
+          s))))
 
 (defun check-call-schema (call spec &optional env)
   "Validate CALL's keyword arguments and dataflow refs against SPEC's input schema."

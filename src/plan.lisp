@@ -940,6 +940,28 @@ Traverses proper list tails iteratively at the same nesting depth."
                      (subseq path 1 colon1))
               (position #\: path :start (1+ colon1))))))
 
+(defun expand-home-plan-path (path)
+  "Expand leading `~' or `~user' in PATH on the local host, preserving `..' segments."
+  (if (not (and (stringp path) (plusp (length path)) (char= (char path 0) #\~)))
+      path
+      (let* ((slash (position #\/ path :start 1))
+             (user (subseq path 1 slash))
+             (tail (if slash (subseq path slash) ""))
+             (home (if (zerop (length user))
+                       (let ((env-home (sb-posix:getenv "HOME")))
+                         (cond ((and (stringp env-home) (plusp (length env-home))) env-home)
+                               (t (let ((pw (ignore-errors (sb-posix:getpwuid (sb-posix:getuid)))))
+                                    (and pw (sb-posix:passwd-dir pw))))))
+                       (let ((pw (ignore-errors (sb-posix:getpwnam user))))
+                         (and pw (sb-posix:passwd-dir pw))))))
+        (unless (and (stringp home) (plusp (length home)))
+          (error 'plan-validation-error
+                 :reason (format nil "Cannot expand home-relative path ~S" path)))
+        (let ((trimmed (string-right-trim "/" home)))
+          (if (zerop (length trimmed))
+              (if (plusp (length tail)) tail "/")
+              (concatenate 'string trimmed tail))))))
+
 (defun normalize-plan-path (root raw &key (collapse-dotdot t))
   "Resolve RAW path against ROOT lexically without filesystem side effects.
 When COLLAPSE-DOTDOT is nil, preserve `..' segments so OS symlink traversal is not altered."
@@ -949,12 +971,13 @@ When COLLAPSE-DOTDOT is nil, preserve `..' segments so OS symlink traversal is n
   (when (and (stringp raw) (> (utf8-byte-length raw *plan-max-path-bytes*) *plan-max-path-bytes*))
     (error 'plan-validation-error
            :reason (format nil "Path exceeds ~D-byte limit" *plan-max-path-bytes*)))
-  (let* ((raw-len (length raw))
+  (let* ((raw (expand-home-plan-path raw))
+         (raw-len (length raw))
          (dir-req-p (and (plusp raw-len)
                          (or (char= (char raw (1- raw-len)) #\/)
                              (and (>= raw-len 2)
                                   (string= raw "/." :start1 (- raw-len 2))))))
-         (base (if (and (stringp root) (plusp (length root))) root "."))
+         (base (expand-home-plan-path (if (and (stringp root) (plusp (length root))) root ".")))
          (joined (if (and (plusp raw-len) (char= (char raw 0) #\/))
                      raw
                      (if (string= base "/")
