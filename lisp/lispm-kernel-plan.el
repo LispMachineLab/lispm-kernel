@@ -169,24 +169,33 @@ Preserves `..' segments so the kernel resolves symlink traversals on disk."
     (unless (stringp raw)
       (signal 'lispm-kernel-wire-error
               (list (format "Plan root must be a string: %S" raw))))
-    (if-let* ((remote (file-remote-p raw)))
-        (progn
-          (unless (lispm-kernel-same-host-p runtime raw)
+    (cond
+     ((file-remote-p raw)
+      (unless (lispm-kernel-same-host-p runtime raw)
+        (signal 'lispm-kernel-state-error
+                (list (format "Plan root %S does not match kernel host" raw))))
+      (lispm-kernel-plan--expand-tilde-preserving-dotdot
+       (lispm-kernel-local-path raw) (file-remote-p raw)))
+     ((string-prefix-p "~" raw)
+      (if (lispm-kernel-same-host-p runtime "/")
+          (lispm-kernel-plan--expand-tilde-preserving-dotdot raw nil)
+        (let ((base-dir (or default-directory ".")))
+          (unless (lispm-kernel-same-host-p runtime base-dir)
             (signal 'lispm-kernel-state-error
-                    (list (format "Plan root %S does not match kernel host" raw))))
-          (lispm-kernel-plan--expand-tilde-preserving-dotdot
-           (lispm-kernel-local-path raw) remote))
+                    (list (format "Plan root %S does not match kernel host" base-dir))))
+          (lispm-kernel-plan--expand-tilde-preserving-dotdot raw (file-remote-p base-dir)))))
+     ((file-name-absolute-p raw)
+      (unless (lispm-kernel-same-host-p runtime raw)
+        (signal 'lispm-kernel-state-error
+                (list (format "Plan root %S does not match kernel host" raw))))
+      raw)
+     (t
       (let ((base-dir (or default-directory ".")))
         (unless (lispm-kernel-same-host-p runtime base-dir)
           (signal 'lispm-kernel-state-error
                   (list (format "Plan root %S does not match kernel host" base-dir))))
-        (cond
-         ((string-prefix-p "~" raw)
-          (lispm-kernel-plan--expand-tilde-preserving-dotdot raw (file-remote-p base-dir)))
-         ((file-name-absolute-p raw) raw)
-         ((equal raw ".")
-          (lispm-kernel-local-path base-dir))
-         (t
+        (if (equal raw ".")
+            (lispm-kernel-local-path base-dir)
           (concat (file-name-as-directory (lispm-kernel-local-path base-dir)) raw)))))))
 
 (defun lispm-kernel-plan--local-path (runtime path)
