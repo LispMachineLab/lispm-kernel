@@ -625,7 +625,7 @@ editor and unknown tools route to `:editor' with `:ask'."
 
 (defstruct (agent-effect (:constructor make-agent-effect
                           (id call-id kind tool input-json deadline
-                              &optional batch-call-ids batch-items))
+                              &optional batch-call-ids batch-items timeout))
                          (:copier nil))
   "One outstanding Kernel -> Emacs `editor-effect-request' (single or batched)."
   (id 0 :type integer :read-only t)
@@ -635,7 +635,8 @@ editor and unknown tools route to `:editor' with `:ask'."
   (input-json "{}" :type string :read-only t)
   (deadline 0 :type integer :read-only t)
   (batch-call-ids '() :type list :read-only t)
-  (batch-items '() :type list :read-only t))
+  (batch-items '() :type list :read-only t)
+  (timeout nil :type (or null real) :read-only t))
 
 (defstruct (agent-call (:constructor make-agent-call
                         (id wire-id name input-json host approval))

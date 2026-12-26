@@ -287,7 +287,10 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                  kind
                                  (agent-call-name call)
                                  (agent-call-input-json call)
-                                 (agent-deadline-sec timeout))))
+                                 (agent-deadline-sec timeout)
+                                 nil
+                                 nil
+                                 timeout)))
     (incf (agent-manager-next-effect-id mgr))
     (when (member (lispm-kernel/plan:op-spec-effect
                    (agent-tool-plan-spec (agent-call-name call)))
@@ -326,7 +329,8 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                  "{}"
                                  (agent-deadline-sec timeout)
                                  call-ids
-                                 items)))
+                                 items
+                                 timeout)))
     (incf (agent-manager-next-effect-id mgr))
     (dolist (c calls)
       (setf (agent-call-status c) :awaiting-effect
@@ -1071,7 +1075,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                              (list (agent-effect-call-id eff))))
              (msg (format nil "Editor effect ~A timed out after ~As"
                           (agent-effect-tool eff)
-                          (or (agent-actor-effect-timeout actor) *agent-effect-timeout*))))
+                          (or (agent-effect-timeout eff)
+                              (agent-actor-effect-timeout actor)
+                              *agent-effect-timeout*))))
         (remhash eid (agent-turn-effects-by-id turn))
         (let* ((primary-call (gethash (agent-effect-call-id eff) (agent-turn-calls-by-id turn)))
                (wire-cid (if primary-call (agent-call-wire-id primary-call) (agent-effect-call-id eff))))

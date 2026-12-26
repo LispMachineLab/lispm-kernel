@@ -132,8 +132,9 @@
                   (unless (value-matches-type-p config (op-spec-out-type spec))
                     (error 'plan-type-error
                            :op (plan-call-op node)
-                           :reason (format nil ":mock value ~S does not match output type ~S of ~S"
-                                           config (op-spec-out-type spec) (plan-call-op node)))))
+                           :reason (format nil ":mock value ~A does not match output type ~S of ~S"
+                                           (format-diagnostic-value config)
+                                           (op-spec-out-type spec) (plan-call-op node)))))
                  (:stage-patch
                   (unless (value-matches-type-p t (op-spec-out-type spec))
                     (error 'plan-type-error
@@ -1185,6 +1186,8 @@ Returns (values WAVES EARLIEST-BARRIER)."
 
 ;;;; S-expression serialization (wire-safe for Emacs)
 
+(declaim (ftype (function (compiled-plan t) list) compiled-plan-to-sexp-with-charge))
+
 (defun plan-item-to-sexp (item &optional charge-fn)
   "Serialize executable wave ITEM to a wire-safe plist with isolated copies of mutable data."
   (etypecase item
@@ -1216,12 +1219,18 @@ Returns (values WAVES EARLIEST-BARRIER)."
      (when charge-fn (funcall charge-fn 24))
      (list :kind :retry
            :max (plan-retry-max-attempts item)
-           :body (plan-item-to-sexp (plan-retry-body item) charge-fn)))
+           :body (if (plan-retry-compiled-body item)
+                     (compiled-plan-to-sexp-with-charge (plan-retry-compiled-body item) charge-fn)
+                     (plan-item-to-sexp (plan-retry-body item) charge-fn))))
     (plan-fallback
      (when charge-fn (funcall charge-fn 24))
      (list :kind :fallback
-           :primary (plan-item-to-sexp (plan-fallback-primary item) charge-fn)
-           :backup (plan-item-to-sexp (plan-fallback-backup item) charge-fn)))
+           :primary (if (plan-fallback-compiled-primary item)
+                        (compiled-plan-to-sexp-with-charge (plan-fallback-compiled-primary item) charge-fn)
+                        (plan-item-to-sexp (plan-fallback-primary item) charge-fn))
+           :backup (if (plan-fallback-compiled-backup item)
+                       (compiled-plan-to-sexp-with-charge (plan-fallback-compiled-backup item) charge-fn)
+                       (plan-item-to-sexp (plan-fallback-backup item) charge-fn))))
     (plan-par
      (when charge-fn (funcall charge-fn 16))
      (list :kind :par
@@ -1233,6 +1242,33 @@ Returns (values WAVES EARLIEST-BARRIER)."
            :children (mapcar (lambda (c) (plan-item-to-sexp c charge-fn))
                              (plan-seq-children item))))))
 
+(defun compiled-plan-to-sexp-with-charge (plan charge)
+  "Serialize COMPILED-PLAN using optional incremental byte accumulator CHARGE."
+  (when charge
+    (funcall charge (+ 64
+                       (wire-string-byte-length (compiled-plan-root plan))
+                       (* 16 (length (compiled-plan-effect-row plan)))
+                       (* 16 (length (compiled-plan-stats plan))))))
+  (list :root (copy-seq (compiled-plan-root plan))
+        :effect-row (copy-list (compiled-plan-effect-row plan))
+        :stats (copy-list (compiled-plan-stats plan))
+        :refs (mapcar (lambda (r)
+                        (let ((id (plan-ref-id r))
+                              (tid (plan-ref-target-id r)))
+                          (when charge
+                            (funcall charge (+ 24
+                                               (wire-string-byte-length id)
+                                               (wire-string-byte-length tid))))
+                          (list :id (copy-seq id)
+                                :target-id (copy-seq tid))))
+                      (compiled-plan-refs plan))
+        :waves (mapcar (lambda (w)
+                         (when charge (funcall charge 24))
+                         (list :index (plan-wave-index w)
+                               :items (mapcar (lambda (it) (plan-item-to-sexp it charge))
+                                              (plan-wave-items w))))
+                       (compiled-plan-waves plan))))
+
 (defun compiled-plan-to-sexp (plan &key max-bytes)
   "Serialize COMPILED-PLAN to an isolated plain plist readable by Emacs, enforcing MAX-BYTES incrementally."
   (let* ((acc 0)
@@ -1243,31 +1279,7 @@ Returns (values WAVES EARLIEST-BARRIER)."
                        (error 'plan-budget-error
                               :reason (format nil "Compiled plan response exceeds ~D-byte wire budget"
                                               max-bytes)))))))
-    (when charge
-      (funcall charge (+ 64
-                         (wire-string-byte-length (compiled-plan-root plan))
-                         (* 16 (length (compiled-plan-effect-row plan)))
-                         (* 16 (length (compiled-plan-stats plan))))))
-    (let ((payload
-            (list :root (copy-seq (compiled-plan-root plan))
-                  :effect-row (copy-list (compiled-plan-effect-row plan))
-                  :stats (copy-list (compiled-plan-stats plan))
-                  :refs (mapcar (lambda (r)
-                                  (let ((id (plan-ref-id r))
-                                        (tid (plan-ref-target-id r)))
-                                    (when charge
-                                      (funcall charge (+ 24
-                                                         (wire-string-byte-length id)
-                                                         (wire-string-byte-length tid))))
-                                    (list :id (copy-seq id)
-                                          :target-id (copy-seq tid))))
-                                (compiled-plan-refs plan))
-                  :waves (mapcar (lambda (w)
-                                   (when charge (funcall charge 24))
-                                   (list :index (plan-wave-index w)
-                                         :items (mapcar (lambda (it) (plan-item-to-sexp it charge))
-                                                        (plan-wave-items w))))
-                                 (compiled-plan-waves plan)))))
+    (let ((payload (compiled-plan-to-sexp-with-charge plan charge)))
       (when (and max-bytes (> (estimate-datum-bytes payload max-bytes) max-bytes))
         (error 'plan-budget-error
                :reason (format nil "Compiled plan response exceeds ~D-byte wire budget" max-bytes)))

@@ -479,8 +479,8 @@ Returns (values VALUE HANDLED-P)."
              (unless (value-matches-type-p config (op-spec-out-type spec))
                (error 'plan-type-error
                       :op op
-                      :reason (format nil ":mock value ~S does not match output type ~S of ~S"
-                                      config (op-spec-out-type spec) op)))
+                      :reason (format nil ":mock value ~A does not match output type ~S of ~S"
+                                      (format-diagnostic-value config) (op-spec-out-type spec) op)))
              (return (values (clone-plan-value config) t)))
             (:stage-patch
              (let* ((args (plan-call-args call))
@@ -1000,8 +1000,8 @@ Returns (values VALUE HANDLED-P)."
                         (unless (value-matches-type-p val (op-spec-out-type spec))
                           (error 'plan-type-error
                                  :op op
-                                 :reason (format nil "Batch executor result ~S does not match output type ~S of ~S"
-                                                 val (op-spec-out-type spec) op))))
+                                 :reason (format nil "Batch executor result ~A does not match output type ~S of ~S"
+                                                 (format-diagnostic-value val) (op-spec-out-type spec) op))))
                       (record-exec-bytes ctx val))
                     (mapcar (lambda (call val) (list (plan-call-id call) val nil)) members vals))
                (when (and cache write-op-p)
@@ -1222,8 +1222,8 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                      (unless (value-matches-type-p config (op-spec-out-type spec))
                        (error 'plan-type-error
                               :op op
-                              :reason (format nil ":mock value ~S does not match output type ~S of ~S"
-                                              config (op-spec-out-type spec) op))))
+                              :reason (format nil ":mock value ~A does not match output type ~S of ~S"
+                                              (format-diagnostic-value config) (op-spec-out-type spec) op))))
                     (:stage-patch
                      (unless (value-matches-type-p t (op-spec-out-type spec))
                        (error 'plan-type-error
