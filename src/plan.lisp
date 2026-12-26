@@ -307,6 +307,87 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
            (if (eq resolved :dangling) :all (list :prefix resolved))))
         (t res)))
 
+(declaim (ftype (function (t t) string) normalize-plan-path)
+         (ftype (function (t) t) strip-trailing-slash))
+
+(defun collect-symlink-traversal-deps (path)
+  "Return intermediate symlink and target paths traversed while resolving PATH, or `:all' on loop."
+  (when (stringp path)
+    (let ((cache-key (and *plan-fs-id-cache* (cons :sym-deps path))))
+      (when cache-key
+        (multiple-value-bind (hit found-p) (gethash cache-key *plan-fs-id-cache*)
+          (when found-p
+            (return-from collect-symlink-traversal-deps hit))))
+      (let ((deps '())
+            (cur-path (strip-trailing-slash path))
+            (hops 0))
+        (block walk
+          (loop
+            (checkpoint)
+            (let* ((abs-p (and (plusp (length cur-path)) (char= (char cur-path 0) #\/)))
+                   (segs (remove-if (lambda (s) (zerop (length s)))
+                                    (loop for start = 0 then (and sep (1+ sep))
+                                          for sep = (and start (position #\/ cur-path :start start))
+                                          while start
+                                          collect (subseq cur-path start sep))))
+                   (prefix (if abs-p "" nil))
+                   (expanded nil))
+              (loop for tail on segs
+                    for seg = (car tail)
+                    do (setf prefix
+                             (cond ((null prefix) seg)
+                                   ((string= prefix "") (concatenate 'string "/" seg))
+                                   (t (concatenate 'string prefix "/" seg))))
+                       (let ((lst (ignore-errors (sb-posix:lstat prefix))))
+                         (when (and lst (sb-posix:s-islnk (sb-posix:stat-mode lst)))
+                           (incf hops)
+                           (when (> hops 32)
+                             (setf deps :all)
+                             (return-from walk))
+                           (pushnew prefix deps :test #'string=)
+                           (let ((target (ignore-errors (sb-posix:readlink prefix))))
+                             (unless (stringp target)
+                               (setf deps :all)
+                               (return-from walk))
+                             (let* ((slash (position #\/ prefix :from-end t))
+                                    (parent (cond ((null slash) ".")
+                                                  ((zerop slash) "/")
+                                                  (t (subseq prefix 0 slash))))
+                                    (resolved-target (strip-trailing-slash
+                                                      (normalize-plan-path parent target)))
+                                    (rest-segs (cdr tail)))
+                               (pushnew resolved-target deps :test #'string=)
+                               (setf cur-path
+                                     (if rest-segs
+                                         (if (string= resolved-target "/")
+                                             (format nil "/~{~A~^/~}" rest-segs)
+                                             (format nil "~A/~{~A~^/~}" resolved-target rest-segs))
+                                         resolved-target)
+                                     expanded t))
+                             (return)))))
+              (unless expanded
+                (return-from walk)))))
+        (let ((result (if (eq deps :all) :all (nreverse deps))))
+          (when cache-key
+            (setf (gethash cache-key *plan-fs-id-cache*) result))
+          result)))))
+
+(defun symlink-deps-overlap-resource-p (deps res)
+  "Return true when mutating RES (at or above a dependency) may invalidate DEPS."
+  (cond
+    ((null deps) nil)
+    ((eq deps :all) t)
+    ((or (null res) (eq res :all)) t)
+    (t
+     (let ((rp (resource-path-string res)))
+       (if (not (stringp rp))
+           t
+           (some (lambda (dep)
+                   (or (not (eq (path-absolute-p dep) (path-absolute-p rp)))
+                       (path-prefix-p rp dep)
+                       (path-prefix-ci-p rp dep)))
+                 deps))))))
+
 (defun resolve-parent-lexical-path (path)
   "Resolve PATH's parent directory on disk while preserving its original final component."
   (let ((cache-key (and *plan-fs-id-cache* (cons :parent-lex path))))
@@ -637,12 +718,18 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
                (let ((res-a (plan-call-resource call-a))
                      (res-b (plan-call-resource call-b))
                      (par-a (resolve-parent-lexical-resource lex-a))
-                     (par-b (resolve-parent-lexical-resource lex-b)))
+                     (par-b (resolve-parent-lexical-resource lex-b))
+                     (sdeps-a (collect-symlink-traversal-deps (resource-path-string lex-a)))
+                     (sdeps-b (collect-symlink-traversal-deps (resource-path-string lex-b))))
                  (or (resources-overlap-p res-a res-b :check-disk t :fs-p is-fs)
                      (resources-overlap-p lex-a lex-b :check-disk nil :fs-p is-fs)
                      (resources-overlap-p par-a par-b :check-disk nil :fs-p is-fs)
                      (resources-overlap-p par-a res-b :check-disk nil :fs-p is-fs)
-                     (resources-overlap-p res-a par-b :check-disk nil :fs-p is-fs)))
+                     (resources-overlap-p res-a par-b :check-disk nil :fs-p is-fs)
+                     (symlink-deps-overlap-resource-p sdeps-a res-b)
+                     (symlink-deps-overlap-resource-p sdeps-a lex-b)
+                     (symlink-deps-overlap-resource-p sdeps-b res-a)
+                     (symlink-deps-overlap-resource-p sdeps-b lex-a)))
                (resources-overlap-p lex-a lex-b
                                     :check-disk nil
                                     :fs-p is-fs)))))))

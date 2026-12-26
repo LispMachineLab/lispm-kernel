@@ -312,10 +312,11 @@ Returns (values VALUE HIT-P)."
       (incf (plan-exec-ctx-merged-count ctx) n))))
 
 (defun record-executed-merged-count (ctx n)
-  "Increment actually batch-dispatched merged calls N on branch CTX."
-  (when (and ctx (plusp n))
-    (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
-      (incf (plan-exec-ctx-executed-merged-count ctx) n))))
+  "Increment actually batch-dispatched merged calls N on CTX's root owner."
+  (let ((owner (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx))))
+    (when (and owner (plusp n))
+      (sb-thread:with-mutex ((plan-exec-ctx-lock owner))
+        (incf (plan-exec-ctx-executed-merged-count owner) n)))))
 
 (defun record-exec-bytes (ctx datum)
   "Account for DATUM's encoded wire size in CTX; signal `plan-budget-error' once over budget."
@@ -386,14 +387,9 @@ Returns (values VALUE HIT-P)."
                      (reverse (plan-exec-ctx-staged-patches child))))
           (merged (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                     (prog1 (plan-exec-ctx-merged-count child)
-                      (setf (plan-exec-ctx-merged-count child) 0))))
-          (exec-merged (sb-thread:with-mutex ((plan-exec-ctx-lock child))
-                         (prog1 (plan-exec-ctx-executed-merged-count child)
-                           (setf (plan-exec-ctx-executed-merged-count child) 0)))))
+                      (setf (plan-exec-ctx-merged-count child) 0)))))
       (when (plusp merged)
         (record-merged-count parent merged))
-      (when (plusp exec-merged)
-        (record-executed-merged-count parent exec-merged))
       (dolist (p patches)
         (record-staged-patch parent p)))))
 
@@ -487,10 +483,13 @@ Returns (values VALUE HANDLED-P)."
                                       config (op-spec-out-type spec) op)))
              (return (values (clone-plan-value config) t)))
             (:stage-patch
-             (let ((patch (list :id (plan-call-id call)
-                                :op op
-                                :path (clone-plan-value (plan-call-resource call))
-                                :args (clone-plan-value (plan-call-args call)))))
+             (let* ((args (plan-call-args call))
+                    (patch-path (or (and (stringp (getf args :path)) (getf args :path))
+                                    (plan-call-resource call)))
+                    (patch (list :id (plan-call-id call)
+                                 :op op
+                                 :path (clone-plan-value patch-path)
+                                 :args (clone-plan-value args))))
                (record-exec-bytes ctx patch)
                (record-staged-patch ctx patch)
                (return (values t t))))
