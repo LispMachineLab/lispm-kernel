@@ -648,6 +648,25 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                (return-from utf8-byte-length bytes)))
     bytes))
 
+(defun wire-string-byte-length (str &optional limit)
+  "Return encoded wire UTF-8 byte length of STR matching `write-string-datum', stopping once > LIMIT."
+  (let ((bytes 2))
+    (loop for ch across str
+          for code = (char-code ch)
+          do (incf bytes (cond ((or (char= ch #\") (char= ch #\\)
+                                    (char= ch #\Newline) (char= ch #\Return)
+                                    (char= ch #\Page))
+                                2)
+                               ((char= ch #\Tab) 1)
+                               ((< code 32) 4)
+                               ((< code #x80) 1)
+                               ((< code #x800) 2)
+                               ((< code #x10000) 3)
+                               (t 4)))
+             (when (and limit (> bytes limit))
+               (return-from wire-string-byte-length bytes)))
+    bytes))
+
 (defun tramp-qualified-path-p (path)
   "Return true when PATH looks like an unresolved Emacs TRAMP path (`/method:host:local')."
   (and (stringp path)

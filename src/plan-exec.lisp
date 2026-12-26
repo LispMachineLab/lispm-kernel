@@ -40,22 +40,8 @@
   "Aggregate byte budget for `:plan-run' wire payloads before scheduler serialization.")
 
 (defun estimate-string-wire-bytes (str limit)
-  "Return encoded UTF-8 wire byte length of STR including quotes and escapes, stopping once > LIMIT."
-  (let ((total 2))
-    (loop for ch across str
-          for code = (char-code ch)
-          do (incf total
-                   (cond ((or (char= ch #\") (char= ch #\\)
-                              (char= ch #\Newline) (char= ch #\Return) (char= ch #\Tab))
-                          2)
-                         ((or (< code 32) (= code 127)) 4)
-                         ((< code #x80) 1)
-                         ((< code #x800) 2)
-                         ((< code #x10000) 3)
-                         (t 4)))
-             (when (> total limit)
-               (return-from estimate-string-wire-bytes total)))
-    total))
+  "Return encoded UTF-8 wire byte length of STR matching `write-string-datum', stopping once > LIMIT."
+  (wire-string-byte-length str limit))
 
 (defun estimate-datum-bytes (datum limit)
   "Return approximate serialized wire byte size of DATUM, stopping once > LIMIT.

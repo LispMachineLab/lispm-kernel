@@ -528,23 +528,6 @@
   (loop for (k v) on args by #'cddr
         append (list k (canonical-key-value v))))
 
-(defun wire-string-byte-length (str)
-  "Return wire-encoded UTF-8 byte length of STR matching `write-string-datum' escapes."
-  (let ((bytes 2))
-    (loop for ch across str
-          for code = (char-code ch)
-          do (incf bytes (cond ((<= code #x7f)
-                                (cond ((or (char= ch #\") (char= ch #\\)
-                                           (char= ch #\Newline) (char= ch #\Return)
-                                           (char= ch #\Tab))
-                                       2)
-                                      ((or (< code #x20) (= code #x7f)) 4)
-                                      (t 1)))
-                               ((<= code #x7ff) 2)
-                               ((<= code #xffff) 3)
-                               (t 4))))
-    bytes))
-
 (defun wire-safe-value (val &optional charge-fn)
   "Deep-copy VAL for serialization, rendering `plan-arg-ref' and charging bytes incrementally."
   (cond
@@ -1040,9 +1023,12 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                                   (or (null res-path)
                                       (volatile-pseudo-path-p res-path)
                                       (volatile-pseudo-path-p (getf (plan-call-args item) :path))))))
+                         (staged-write
+                           (find :stage-patch (plan-call-handlers item) :key #'second :test #'eq))
                          (can-cse (and (op-idempotent-p spec)
                                        (not fs-after-world)
-                                       (not volatile-read)))
+                                       (not volatile-read)
+                                       (not staged-write)))
                          (prior (and can-cse (gethash ckey seen))))
                     (if prior
                         (progn
