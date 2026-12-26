@@ -69,17 +69,18 @@
 
 (defun cache-key-matches-path-p (key path)
   "Return true when cache KEY references filesystem PATH (exact or parent directory)."
-  (and (consp key)
-       (or (and (stringp (cdr key)) (path-prefix-p (cdr key) path))
-           (and (consp (cdr key))
-                (or (and (stringp (cadr key)) (path-prefix-p (cadr key) path))
-                    (and (valid-plist-p (cdr key))
-                         (let ((kp (getf (cdr key) :path)))
-                           (and (stringp kp) (path-prefix-p kp path))))
-                    (and (consp (cadr key))
-                         (valid-plist-p (cadr key))
-                         (let ((kp (getf (cadr key) :path)))
-                           (and (stringp kp) (path-prefix-p kp path)))))))))
+  (let ((k (if (and (consp key) (eq (car key) :list-tag)) (cdr key) key)))
+    (and (consp k)
+         (or (and (stringp (cdr k)) (path-prefix-p (cdr k) path))
+             (and (consp (cdr k))
+                  (or (and (stringp (cadr k)) (path-prefix-p (cadr k) path))
+                      (and (valid-plist-p (cdr k))
+                           (let ((kp (getf (cdr k) :path)))
+                             (and (stringp kp) (path-prefix-p kp path))))
+                      (and (consp (cadr k))
+                           (valid-plist-p (cadr k))
+                           (let ((kp (getf (cadr k) :path)))
+                             (and (stringp kp) (path-prefix-p kp path))))))))))
 
 (defun plan-cache-invalidate-path (cache path)
   "Remove cached entries referencing PATH from CACHE, updating retained bytes and epoch."
@@ -244,45 +245,57 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
   (sb-thread:with-mutex ((plan-cache-lock cache))
     (plan-cache-epoch cache)))
 
+(defun bounded-file-cache-key (key)
+  "Clone and canonicalize KEY under the cache item budget; return (values CKEY OK-P)."
+  (handler-case
+      (values (canonical-key-value
+               (clone-plan-value key :max-bytes *plan-cache-max-item-bytes*))
+              t)
+    ((or plan-budget-error plan-syntax-error) ()
+      (values nil nil))))
+
 (defun plan-cache-get-file (key path &optional (cache *kernel-plan-cache*))
   "Look up KEY in CACHE validated against PATH's current `file-stamp' and epoch outside lock.
 Returns (values VALUE HIT-P)."
-  (let ((ckey (canonical-key-value key))
-        (entry nil)
-        (cur-epoch 0))
-    (sb-thread:with-mutex ((plan-cache-lock cache))
-      (setf entry (gethash ckey (plan-cache-entries cache))
-            cur-epoch (plan-cache-epoch cache)))
-    (when (and entry (cache-entry-stamp entry))
-      (let ((cur (and (eql (cache-entry-epoch entry) cur-epoch)
-                      (file-stamp path :follow t))))
-        (if (and cur
-                 (stamp= cur (cache-entry-stamp entry))
-                 (stamp-safe-for-reuse-p cur path (cache-entry-value entry)))
-            (values (clone-cache-value (cache-entry-value entry)) t)
-            (progn
-              (plan-cache-evict-if-same cache ckey entry)
-              (values nil nil)))))))
+  (multiple-value-bind (ckey ok-p) (bounded-file-cache-key key)
+    (unless ok-p
+      (return-from plan-cache-get-file (values nil nil)))
+    (let ((entry nil)
+          (cur-epoch 0))
+      (sb-thread:with-mutex ((plan-cache-lock cache))
+        (setf entry (gethash ckey (plan-cache-entries cache))
+              cur-epoch (plan-cache-epoch cache)))
+      (when (and entry (cache-entry-stamp entry))
+        (let ((cur (and (eql (cache-entry-epoch entry) cur-epoch)
+                        (file-stamp path :follow t))))
+          (if (and cur
+                   (stamp= cur (cache-entry-stamp entry))
+                   (stamp-safe-for-reuse-p cur path (cache-entry-value entry)))
+              (values (clone-cache-value (cache-entry-value entry)) t)
+              (progn
+                (plan-cache-evict-if-same cache ckey entry)
+                (values nil nil))))))))
 
 (defun plan-cache-put-file (key path stamp value &optional cache (read-epoch nil))
   "Store VALUE for KEY in CACHE validated by file STAMP of PATH.
 When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the read started."
-  (let ((cache (or cache *kernel-plan-cache*))
-        (ckey (canonical-key-value key)))
+  (let ((cache (or cache *kernel-plan-cache*)))
     (when (stamp-safe-for-reuse-p stamp path value)
-      (let ((ebytes (+ (estimate-datum-storage-bytes ckey *plan-cache-max-item-bytes*)
-                       (estimate-datum-storage-bytes value *plan-cache-max-item-bytes*))))
-        (unless (> ebytes *plan-cache-max-item-bytes*)
-          (handler-case
-              (let ((ep (or read-epoch
-                            (sb-thread:with-mutex ((plan-cache-lock cache))
-                              (plan-cache-epoch cache))))
-                    (stored (clone-cache-value value)))
-                (plan-cache-store-entry
-                 cache ckey
-                 (make-cache-entry stored stamp ep ebytes)
-                 read-epoch))
-            (plan-budget-error () nil))))))
+      (multiple-value-bind (ckey ok-p) (bounded-file-cache-key key)
+        (when ok-p
+          (let ((ebytes (+ (estimate-datum-storage-bytes ckey *plan-cache-max-item-bytes*)
+                           (estimate-datum-storage-bytes value *plan-cache-max-item-bytes*))))
+            (unless (> ebytes *plan-cache-max-item-bytes*)
+              (handler-case
+                  (let ((ep (or read-epoch
+                                (sb-thread:with-mutex ((plan-cache-lock cache))
+                                  (plan-cache-epoch cache))))
+                        (stored (clone-cache-value value)))
+                    (plan-cache-store-entry
+                     cache ckey
+                     (make-cache-entry stored stamp ep ebytes)
+                     read-epoch))
+                (plan-budget-error () nil))))))))
   value)
 
 (defun plan-cache-invalidate-kernel-path (path)

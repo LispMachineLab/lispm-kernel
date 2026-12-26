@@ -645,7 +645,9 @@
             ;; Built-in extractors read `:path' (already normalized against ROOT), so pass "." to
             ;; avoid double-rooting. Custom extractors may resolve non-`:path' fields against ROOT.
             (extracted-res (if (and res-fn (or builtin-res-fn-p (not has-dynamic-arg)))
-                               (funcall res-fn canon-args (if builtin-res-fn-p "." root))
+                               (funcall res-fn
+                                        (if builtin-res-fn-p canon-args (clone-plan-value canon-args))
+                                        (if builtin-res-fn-p "." root))
                                :all))
             (raw-resource (if (and fs-domain-p
                                    (not (eq extracted-res :all))
@@ -1141,7 +1143,7 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                             (not has-dynamic-arg)
                             (funcall (op-spec-merge-key-fn spec)
                                      (plan-call-op item)
-                                     (plan-call-args item)))))
+                                     (clone-plan-value (plan-call-args item))))))
             (if mkey
                 (let ((bucket-key (cons (plan-call-op item) mkey)))
                   (unless (gethash bucket-key groups)

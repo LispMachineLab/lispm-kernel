@@ -386,42 +386,49 @@ RUNTIME with `lispm-kernel-agent-effect-reply'."
          (err-len (length err-msg))
          (used-chars 0)
          (remaining (length items))
-         (replies
-          (mapcar
-           (lambda (item)
-             (setq remaining (1- remaining))
-             (let* ((call-id (plist-get item :call-id))
-                    (key (plist-get item :key))
-                    (tool (plist-get item :tool))
-                    (input-json (or (plist-get item :input-json) "{}"))
-                    (reserve (* remaining err-len))
-                    (avail (max 0 (- max-total-chars used-chars reserve)))
-                    (outcome
-                     (cond
-                      ((not (functionp dispatch-fn))
-                       (cons :error "Editor read batch requires a host dispatch-fn"))
-                      ((< avail err-len)
-                       (cons :error err-msg))
-                      (t
-                       (let* ((raw
-                               (condition-case err
-                                   (funcall dispatch-fn tool input-json)
-                                 (error (cons :error (error-message-string err)))))
-                              (status (if (consp raw) (car raw) :error))
-                              (text (let ((v (if (consp raw) (cdr raw) raw)))
-                                      (cond ((stringp v) v)
-                                            ((null v) "")
-                                            (t (format "%s" v))))))
-                         (if (> (length text) avail)
-                             (cons :error err-msg)
-                           (cons status text)))))))
-               (setq used-chars (+ used-chars (length (cdr outcome))))
-               (list :call-id call-id
-                     :key key
-                     :status (car outcome)
-                     :result (cdr outcome))))
-           items)))
-    (lispm-kernel-agent-effect-reply runtime session effect-id :ok replies)))
+         (replied nil))
+    (unwind-protect
+        (let ((replies
+               (mapcar
+                (lambda (item)
+                  (setq remaining (1- remaining))
+                  (let* ((call-id (plist-get item :call-id))
+                         (key (plist-get item :key))
+                         (tool (plist-get item :tool))
+                         (input-json (or (plist-get item :input-json) "{}"))
+                         (reserve (* remaining err-len))
+                         (avail (max 0 (- max-total-chars used-chars reserve)))
+                         (outcome
+                          (cond
+                           ((not (functionp dispatch-fn))
+                            (cons :error "Editor read batch requires a host dispatch-fn"))
+                           ((< avail err-len)
+                            (cons :error err-msg))
+                           (t
+                            (let* ((raw
+                                    (condition-case err
+                                        (funcall dispatch-fn tool input-json)
+                                      (error (cons :error (error-message-string err)))))
+                                   (status (if (consp raw) (car raw) :error))
+                                   (text (let ((v (if (consp raw) (cdr raw) raw)))
+                                           (cond ((stringp v) v)
+                                                 ((null v) "")
+                                                 (t (format "%s" v))))))
+                              (if (> (length text) avail)
+                                  (cons :error err-msg)
+                                (cons status text)))))))
+                    (setq used-chars (+ used-chars (length (cdr outcome))))
+                    (list :call-id call-id
+                          :key key
+                          :status (car outcome)
+                          :result (cdr outcome))))
+                items)))
+          (setq replied t)
+          (lispm-kernel-agent-effect-reply runtime session effect-id :ok replies))
+      (unless replied
+        (ignore-errors
+          (lispm-kernel-agent-effect-reply
+           runtime session effect-id :error "Editor read batch interrupted"))))))
 
 (provide 'lispm-kernel-plan)
 
