@@ -622,6 +622,9 @@
          (contains-plan-arg-ref-p (cdr val))))
     (t nil)))
 
+(defvar *compile-overlay-key-bytes* nil
+  "Dynamic single-element cons cell `(BYTES)' tracking aggregate overlay key bytes during compilation.")
+
 (defun canonicalize-with-handlers (node root registry handlers)
   "Normalize NODE, pushing lexical effect HANDLERS onto leaf `plan-call' nodes."
   (etypecase node
@@ -680,15 +683,32 @@
     (plan-handle
      (let* ((strat (plan-handle-strategy node))
             (raw-cfg (plan-handle-config node))
-            (snap-cfg (if (and (eq strat :overlay) (listp raw-cfg))
-                          (mapcar (lambda (entry)
-                                    (if (and (consp entry) (stringp (car entry)))
-                                        (let ((k (normalize-plan-path root (car entry) :expand-home t))
-                                              (v (if (consp (cdr entry)) (cadr entry) (cdr entry))))
-                                          (cons k (clone-plan-value v)))
-                                        (clone-plan-value entry)))
-                                  raw-cfg)
-                          (clone-plan-value raw-cfg)))
+            (snap-cfg
+              (if (and (eq strat :overlay) (listp raw-cfg))
+                  (let ((count 0)
+                        (acc '()))
+                    (dolist (entry raw-cfg)
+                      (when (zerop (logand count 255))
+                        (checkpoint))
+                      (incf count)
+                      (when (> count *plan-max-overlay-entries*)
+                        (error 'plan-budget-error
+                               :reason (format nil "Overlay handler exceeds ~D-entry limit"
+                                               *plan-max-overlay-entries*)))
+                      (if (and (consp entry) (stringp (car entry)))
+                          (let ((k (normalize-plan-path root (car entry) :expand-home t))
+                                (v (if (consp (cdr entry)) (cadr entry) (cdr entry))))
+                            (when *compile-overlay-key-bytes*
+                              (incf (car *compile-overlay-key-bytes*)
+                                    (utf8-byte-length k *plan-max-overlay-key-bytes*))
+                              (when (> (car *compile-overlay-key-bytes*) *plan-max-overlay-key-bytes*)
+                                (error 'plan-budget-error
+                                       :reason (format nil "Aggregate overlay normalized keys exceed ~D-byte limit"
+                                                       *plan-max-overlay-key-bytes*))))
+                            (push (cons k (clone-plan-value v)) acc))
+                          (push (clone-plan-value entry) acc)))
+                    (nreverse acc))
+                  (clone-plan-value raw-cfg)))
             (frame (list (plan-handle-effect node) strat snap-cfg)))
        (canonicalize-with-handlers (plan-handle-body node) root registry (cons frame handlers))))
     (plan-retry
@@ -1014,6 +1034,31 @@ Returns (values WAVES NEW-BARRIER-INFO)."
     (values (map 'list #'nreverse waves)
             (when earliest-wave (list earliest-wave earliest-owner second-wave)))))
 
+(defun merge-barrier-info (old new)
+  "Monotonically combine barrier summaries OLD and NEW `(EARLIEST OWNER SECOND)'."
+  (cond
+    ((null old) new)
+    ((null new) old)
+    (t
+     (destructuring-bind (e1 o1 s1) old
+       (destructuring-bind (e2 o2 s2) new
+         (let ((e nil) (o nil) (s nil))
+           (flet ((add (w owner)
+                    (when w
+                      (cond
+                        ((or (null e) (< w e))
+                         (setf s e e w o owner))
+                        ((= w e)
+                         (unless (and o owner (not (eq o :multiple)) (eq o owner))
+                           (setf o :multiple)))
+                        ((or (null s) (< w s))
+                         (setf s w))))))
+             (add e1 o1)
+             (add s1 :multiple)
+             (add e2 o2)
+             (add s2 :multiple))
+           (when e (list e o s))))))))
+
 (defun schedule-items (items seq-edges registry strict-par &optional initial-world)
   "Partition ITEMS into ordered waves honoring `seq' barriers, dataflow deps, and conflicts."
   (when (> (length items) *plan-max-items*)
@@ -1021,12 +1066,15 @@ Returns (values WAVES NEW-BARRIER-INFO)."
            :reason (format nil "Plan exceeds maximum of ~D scheduled items" *plan-max-items*)))
   (let ((sorted (topo-sort-items items seq-edges))
         (barrier-info (when initial-world (list -1 :multiple nil))))
-    (loop
-      (multiple-value-bind (waves next-info)
-          (schedule-items-pass sorted seq-edges registry strict-par initial-world barrier-info)
-        (if (equal next-info barrier-info)
-            (return waves)
-            (setf barrier-info next-info))))))
+    (loop for pass from 0 below 8
+          do (multiple-value-bind (waves next-info)
+                 (schedule-items-pass sorted seq-edges registry strict-par initial-world barrier-info)
+               (let ((merged (merge-barrier-info barrier-info next-info)))
+                 (if (equal merged barrier-info)
+                     (return waves)
+                     (setf barrier-info merged))))
+          finally (return (values (schedule-items-pass sorted seq-edges registry strict-par
+                                                       initial-world (list 0 :multiple nil)))))))
 
 (defun rewrite-item-aliases (item alias-map)
   "Rewrite any `plan-arg-ref' inside ITEM whose target was deduplicated via ALIAS-MAP."
@@ -1258,6 +1306,7 @@ Returns (values WAVES NEW-BARRIER-INFO)."
            :reason (format nil "Plan :root must be a non-empty string, got ~A"
                            (format-diagnostic-value root))))
   (let* ((*plan-fs-id-cache* (or *plan-fs-id-cache* (make-hash-table :test #'equal)))
+         (*compile-overlay-key-bytes* (list 0))
          (snap-root (copy-seq (expand-home-plan-path root)))
          (ast (parse-plan sexp))
          (checked (type-check-plan ast :registry registry))

@@ -277,6 +277,12 @@
 (defparameter *plan-max-path-bytes* 4096
   "Maximum permitted byte length of a single normalized plan path argument.")
 
+(defparameter *plan-max-overlay-entries* 1024
+  "Maximum number of entries permitted in one `:overlay' handler config.")
+
+(defparameter *plan-max-overlay-key-bytes* (* 1 1024 1024)
+  "Maximum aggregate UTF-8 byte length of normalized keys across overlay indices in one plan.")
+
 (defun resolve-disk-path-with-ancestor (path)
   "Resolve existing symlink aliases in PATH using native namestrings, walking up ancestors.
 Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32 hops."

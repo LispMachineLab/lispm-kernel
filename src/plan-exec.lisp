@@ -285,12 +285,6 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
 
 ;;;; Execution context & fail-closed algebraic effect handlers
 
-(defparameter *plan-max-overlay-entries* 1024
-  "Maximum entries permitted in a single `:overlay' handler configuration.")
-
-(defparameter *plan-max-overlay-key-bytes* (* 1 1024 1024)
-  "Maximum aggregate normalized key bytes retained by a single `:overlay' index.")
-
 (defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes budget-owner overlay-owner))
                           (:copier nil))
   "Thread-safe execution context collecting staged patches, wire budgets, and overlay indexes."
@@ -433,14 +427,16 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
               (error 'plan-budget-error
                      :reason (format nil "Aggregate overlay normalized keys exceed ~D-byte limit"
                                      *plan-max-overlay-key-bytes*)))
-            (setf (gethash norm-k tbl) (vector v nil nil))))))
+            (setf (gethash norm-k tbl)
+                  (vector v nil (cons (make-array 16 :adjustable t :fill-pointer 0) 0)
+                          (sb-thread:make-mutex :name "overlay-cell")))))))
     (when ctx
       (setf (plan-exec-ctx-overlay-key-bytes ctx) key-bytes))
     tbl))
 
 (defun overlay-lookup (config path root &optional ctx)
   "Look up already-normalized PATH in `:overlay' CONFIG, caching the normalized index in CTX.
-Returns (values VALUE FOUND-P CELL) where CELL is `[VAL UTF8-BYTES LINE-STARTS]'."
+Returns (values VALUE FOUND-P CELL) where CELL is `[VAL UTF8-BYTES (STARTS . NEXT-POS) LOCK]'."
   (let ((norm-target (and (stringp path) (normalize-plan-path "." path)))
         (ov-ctx (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx))))
     (if (not norm-target)
@@ -456,63 +452,78 @@ Returns (values VALUE FOUND-P CELL) where CELL is `[VAL UTF8-BYTES LINE-STARTS]'
                 (values (svref cell 0) t cell)
                 (values nil nil nil)))))))
 
-(defun overlay-line-starts (text &optional cell)
-  "Return a simple-vector of 0-based line start character indices in TEXT, cached in CELL."
-  (or (and cell (svref cell 2))
-      (let* ((len (length text))
-             (starts (make-array 16 :adjustable t :fill-pointer 0))
-             (pos 0)
-             (count 0))
-        (loop while (< pos len)
-              do (when (zerop (logand (incf count) 1023))
-                   (checkpoint))
-                 (vector-push-extend pos starts)
-                 (let ((nl (position #\Newline text :start pos)))
-                   (if nl
-                       (setf pos (1+ nl))
-                       (return))))
-        (let ((vec (coerce starts 'simple-vector)))
-          (when cell
-            (setf (svref cell 2) vec))
-          vec))))
+(defun overlay-slice-line-starts (text start-idx limit &optional cell)
+  "Incrementally extend cached line-start indices in CELL up to START-IDX+LIMIT+1 under mutex.
+Returns an isolated simple-vector of line start offsets for the requested window (plus end sentinel)."
+  (let ((len (length text))
+        (needed (+ start-idx limit 1)))
+    (flet ((extend-and-copy (state)
+             (let ((starts (car state))
+                   (pos (cdr state))
+                   (count 0))
+               (loop while (and (< pos len) (< (fill-pointer starts) needed))
+                     do (when (zerop (logand (incf count) 1023))
+                          (checkpoint))
+                        (vector-push-extend pos starts)
+                        (let ((nl (position #\Newline text :start pos)))
+                          (if nl
+                              (setf pos (1+ nl))
+                              (setf pos len))))
+               (setf (cdr state) pos)
+               (let ((avail (fill-pointer starts)))
+                 (if (< start-idx avail)
+                     (let* ((end-idx (min avail needed))
+                            (n (- end-idx start-idx))
+                            (snap (make-array n)))
+                       (dotimes (i n)
+                         (setf (svref snap i) (aref starts (+ start-idx i))))
+                       snap)
+                     #())))))
+      (if cell
+          (sb-thread:with-mutex ((svref cell 3))
+            (extend-and-copy (svref cell 2)))
+          (extend-and-copy (cons (make-array 16 :adjustable t :fill-pointer 0) 0))))))
 
 (defun slice-string-lines (text offset limit max-bytes &optional cell)
   "Slice TEXT by 1-based OFFSET, LIMIT, and exact UTF-8 MAX-BYTES matching `read-forward-lines'."
   (let* ((len (length text))
-         (starts (overlay-line-starts text cell))
-         (total-lines (length starts))
          (start-idx (1- offset))
+         (window (overlay-slice-line-starts text start-idx limit cell))
+         (wlen (length window))
+         (take (min limit wlen))
          (kept '())
          (kept-bytes 0))
-    (when (< start-idx total-lines)
-      (loop for li from start-idx below (min total-lines (+ start-idx limit))
-            for pos = (svref starts li)
-            for next-pos = (if (< (1+ li) total-lines) (svref starts (1+ li)) len)
-            for end = (if (and (> next-pos pos) (char= (char text (1- next-pos)) #\Newline))
-                          (1- next-pos)
-                          next-pos)
-            for trim-end = (if (and (> end pos) (char= (char text (1- end)) #\Return))
-                               (1- end)
-                               end)
-            do (when (zerop (logand (- li start-idx) 255))
-                 (checkpoint))
-               (let* ((sep-bytes (if kept 1 0))
-                      (rem (- max-bytes kept-bytes sep-bytes))
-                      (seg-bytes 0))
-                 (when (< rem 0)
-                   (error 'plan-budget-error
-                          :reason (format nil "Overlay read exceeds ~D-byte line/read budget" max-bytes)))
-                 (loop for idx from pos below trim-end
-                       for code = (char-code (char text idx))
-                       do (incf seg-bytes (cond ((< code #x80) 1)
-                                                ((< code #x800) 2)
-                                                ((< code #x10000) 3)
-                                                (t 4)))
-                          (when (> seg-bytes rem)
-                            (error 'plan-budget-error
-                                   :reason (format nil "Overlay read exceeds ~D-byte line/read budget" max-bytes))))
-                 (push (subseq text pos trim-end) kept)
-                 (incf kept-bytes (+ seg-bytes sep-bytes)))))
+    (loop for i from 0 below take
+          for pos = (svref window i)
+          for next-pos = (if (< (1+ i) wlen)
+                             (svref window (1+ i))
+                             (let ((nl (position #\Newline text :start pos)))
+                               (if nl (1+ nl) len)))
+          for end = (if (and (> next-pos pos) (char= (char text (1- next-pos)) #\Newline))
+                        (1- next-pos)
+                        next-pos)
+          for trim-end = (if (and (> end pos) (char= (char text (1- end)) #\Return))
+                             (1- end)
+                             end)
+          do (when (zerop (logand i 255))
+               (checkpoint))
+             (let* ((sep-bytes (if kept 1 0))
+                    (rem (- max-bytes kept-bytes sep-bytes))
+                    (seg-bytes 0))
+               (when (< rem 0)
+                 (error 'plan-budget-error
+                        :reason (format nil "Overlay read exceeds ~D-byte line/read budget" max-bytes)))
+               (loop for idx from pos below trim-end
+                     for code = (char-code (char text idx))
+                     do (incf seg-bytes (cond ((< code #x80) 1)
+                                              ((< code #x800) 2)
+                                              ((< code #x10000) 3)
+                                              (t 4)))
+                        (when (> seg-bytes rem)
+                          (error 'plan-budget-error
+                                 :reason (format nil "Overlay read exceeds ~D-byte line/read budget" max-bytes))))
+               (push (subseq text pos trim-end) kept)
+               (incf kept-bytes (+ seg-bytes sep-bytes))))
     (format nil "~{~A~^~%~}" (nreverse kept))))
 
 (defun try-apply-effect-handler (call spec ctx root)
