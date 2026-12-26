@@ -1092,11 +1092,12 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                  (let ((checked (make-hash-table :test #'equal))
                        (res-memo (make-hash-table :test #'equal))
                        (par-memo (make-hash-table :test #'equal))
+                       (sdeps-memo (make-hash-table :test #'equal))
                        (stamp-memo (make-hash-table :test #'equal)))
                    (dolist (assumption (compiled-plan-fs-assumptions compiled))
                      (unless (gethash assumption checked)
                        (setf (gethash assumption checked) t)
-                       (destructuring-bind (raw-path raw-res expected-res expected-dev-ino expected-par)
+                       (destructuring-bind (raw-path raw-res expected-res expected-dev-ino expected-par expected-sdeps)
                            assumption
                          (let* ((cur-res
                                   (multiple-value-bind (hit found-p) (gethash raw-res res-memo)
@@ -1110,6 +1111,12 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                                         hit
                                         (setf (gethash raw-res par-memo)
                                               (resolve-parent-lexical-resource raw-res)))))
+                                (cur-sdeps
+                                  (multiple-value-bind (hit found-p) (gethash raw-path sdeps-memo)
+                                    (if found-p
+                                        hit
+                                        (setf (gethash raw-path sdeps-memo)
+                                              (collect-symlink-traversal-deps raw-path)))))
                                 (cur-dev-ino
                                   (multiple-value-bind (hit found-p) (gethash raw-path stamp-memo)
                                     (if found-p
@@ -1119,6 +1126,7 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                                                 (and st (cons (stamp-device st) (stamp-inode st)))))))))
                            (unless (and (equal cur-res expected-res)
                                         (equal cur-par expected-par)
+                                        (equal cur-sdeps expected-sdeps)
                                         (equal cur-dev-ino expected-dev-ino))
                              (error 'plan-effect-error
                                     :reason (format nil "Compiled plan filesystem alias/inode changed for ~S; recompile plan"

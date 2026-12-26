@@ -1148,8 +1148,9 @@ Returns (values WAVES EARLIEST-BARRIER)."
                        (not (find eff (plan-call-handlers leaf) :key #'first :test #'eq)))
               (let* ((cached-id (cached-file-dev-inode raw-path))
                      (dev-ino (and (consp cached-id) cached-id))
-                     (parent-res (resolve-parent-lexical-resource raw-res)))
-                (push (list raw-path raw-res (plan-call-resource leaf) dev-ino parent-res)
+                     (parent-res (resolve-parent-lexical-resource raw-res))
+                     (sdeps (collect-symlink-traversal-deps raw-path)))
+                (push (list raw-path raw-res (plan-call-resource leaf) dev-ino parent-res sdeps)
                       fs-assumptions))))))
       (make-compiled-plan
        waves

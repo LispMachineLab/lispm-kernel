@@ -311,62 +311,87 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
          (ftype (function (t) t) strip-trailing-slash))
 
 (defun collect-symlink-traversal-deps (path)
-  "Return intermediate symlink and target paths traversed while resolving PATH, or `:all' on loop."
+  "Return absolute intermediate symlink and target paths traversed while resolving PATH, or `:all' on loop."
   (when (stringp path)
     (let ((cache-key (and *plan-fs-id-cache* (cons :sym-deps path))))
       (when cache-key
         (multiple-value-bind (hit found-p) (gethash cache-key *plan-fs-id-cache*)
           (when found-p
             (return-from collect-symlink-traversal-deps hit))))
-      (let ((deps '())
-            (cur-path (strip-trailing-slash path))
-            (hops 0))
-        (block walk
-          (loop
-            (checkpoint)
-            (let* ((abs-p (and (plusp (length cur-path)) (char= (char cur-path 0) #\/)))
-                   (segs (remove-if (lambda (s) (zerop (length s)))
-                                    (loop for start = 0 then (and sep (1+ sep))
-                                          for sep = (and start (position #\/ cur-path :start start))
-                                          while start
-                                          collect (subseq cur-path start sep))))
-                   (prefix (if abs-p "" nil))
-                   (expanded nil))
-              (loop for tail on segs
-                    for seg = (car tail)
-                    do (setf prefix
-                             (cond ((null prefix) seg)
-                                   ((string= prefix "") (concatenate 'string "/" seg))
-                                   (t (concatenate 'string prefix "/" seg))))
-                       (let ((lst (ignore-errors (sb-posix:lstat prefix))))
-                         (when (and lst (sb-posix:s-islnk (sb-posix:stat-mode lst)))
-                           (incf hops)
-                           (when (> hops 32)
-                             (setf deps :all)
-                             (return-from walk))
-                           (pushnew prefix deps :test #'string=)
-                           (let ((target (ignore-errors (sb-posix:readlink prefix))))
-                             (unless (stringp target)
-                               (setf deps :all)
-                               (return-from walk))
-                             (let* ((slash (position #\/ prefix :from-end t))
-                                    (parent (cond ((null slash) ".")
-                                                  ((zerop slash) "/")
-                                                  (t (subseq prefix 0 slash))))
-                                    (resolved-target (strip-trailing-slash
-                                                      (normalize-plan-path parent target)))
-                                    (rest-segs (cdr tail)))
-                               (pushnew resolved-target deps :test #'string=)
-                               (setf cur-path
-                                     (if rest-segs
-                                         (if (string= resolved-target "/")
-                                             (format nil "/~{~A~^/~}" rest-segs)
-                                             (format nil "~A/~{~A~^/~}" resolved-target rest-segs))
-                                         resolved-target)
-                                     expanded t))
-                             (return)))))
-              (unless expanded
-                (return-from walk)))))
+      (let* ((trimmed (strip-trailing-slash path))
+             (cur-path
+               (if (path-absolute-p trimmed)
+                   trimmed
+                   (let ((cwd (resolve-disk-path-with-ancestor ".")))
+                     (if (and (stringp cwd) (path-absolute-p cwd))
+                         (cond ((string= trimmed ".") cwd)
+                               ((string= cwd "/") (concatenate 'string "/" trimmed))
+                               (t (concatenate 'string (string-right-trim "/" cwd) "/" trimmed)))
+                         nil))))
+             (deps (if cur-path '() :all))
+             (hops 0))
+        (when cur-path
+          (block walk
+            (loop
+              (checkpoint)
+              (let ((segs (remove-if (lambda (s) (zerop (length s)))
+                                     (loop for start = 0 then (and sep (1+ sep))
+                                           for sep = (and start (position #\/ cur-path :start start))
+                                           while start
+                                           collect (subseq cur-path start sep))))
+                    (prefix-stack '())
+                    (expanded nil))
+                (labels ((stack->path (stk)
+                           (if (null stk)
+                               "/"
+                               (format nil "/~{~A~^/~}" (reverse stk)))))
+                  (loop for tail on segs
+                        for seg = (car tail)
+                        do (cond
+                             ((string= seg ".") nil)
+                             ((string= seg "..")
+                              (when prefix-stack
+                                (pop prefix-stack)))
+                             (t
+                              (push seg prefix-stack)
+                              (let* ((cur (stack->path prefix-stack))
+                                     (lst (ignore-errors (sb-posix:lstat cur))))
+                                (when (and lst (sb-posix:s-islnk (sb-posix:stat-mode lst)))
+                                  (incf hops)
+                                  (when (> hops 32)
+                                    (setf deps :all)
+                                    (return-from walk))
+                                  (pushnew cur deps :test #'string=)
+                                  (let ((target (ignore-errors (sb-posix:readlink cur))))
+                                    (unless (stringp target)
+                                      (setf deps :all)
+                                      (return-from walk))
+                                    ;; Do NOT collapse `..' before inspecting intermediate symlinks in TARGET.
+                                    (let* ((parent (stack->path (cdr prefix-stack)))
+                                           (raw-target
+                                             (if (path-absolute-p target)
+                                                 target
+                                                 (if (string= parent "/")
+                                                     (concatenate 'string "/" target)
+                                                     (concatenate 'string parent "/" target))))
+                                           (rest-segs (cdr tail)))
+                                      (unless (or (search "/../" raw-target)
+                                                  (and (>= (length raw-target) 3)
+                                                       (string= raw-target "/.."
+                                                                :start1 (- (length raw-target) 3))))
+                                        (pushnew (strip-trailing-slash
+                                                  (normalize-plan-path "/" raw-target))
+                                                 deps :test #'string=))
+                                      (setf cur-path
+                                            (if rest-segs
+                                                (format nil "~A/~{~A~^/~}"
+                                                        (string-right-trim "/" raw-target)
+                                                        rest-segs)
+                                                raw-target)
+                                            expanded t))
+                                    (return)))))))
+                  (unless expanded
+                    (return-from walk)))))))
         (let ((result (if (eq deps :all) :all (nreverse deps))))
           (when cache-key
             (setf (gethash cache-key *plan-fs-id-cache*) result))

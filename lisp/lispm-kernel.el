@@ -507,7 +507,8 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
          ((and (not opts-done) (lispm-kernel--env-opt-takes-arg-p tok))
           (lispm-kernel--env-opt-note-short env-state tok)
           (setq need-operand (if (lispm-kernel--env-opt-is-unset-p tok) 'unset t)))
-         ((and (not opts-done) (member tok '("-i" "-" "--ignore-environment")))
+         ((or (equal tok "-")
+              (and (not opts-done) (member tok '("-i" "--ignore-environment"))))
           (lispm-kernel--env-state-note-clear env-state))
          ((and (not opts-done) (string-prefix-p "--unset=" tok))
           (lispm-kernel--env-state-note-unset env-state (substring tok (length "--unset="))))
@@ -644,7 +645,8 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                     (lispm-kernel--env-state-note-unset env-state operand))
                   (push operand out))
               (setq need-operand (if unset-p 'unset t)))))
-         ((and (not opts-done) (member a '("-i" "-" "--ignore-environment")))
+         ((or (equal a "-")
+              (and (not opts-done) (member a '("-i" "--ignore-environment"))))
           (lispm-kernel--env-state-note-clear env-state)
           (push a out))
          ((and (not opts-done) (string-prefix-p "--unset=" a))
@@ -691,10 +693,11 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
           (when (eq (aref a 1) ?i)
             (setq clears t))
           (push (concat "-" (substring a 2)) rest))
-         ((and (not opts-done)
-               (member a '("-i" "-" "--ignore-environment"
-                           "-uLISPM_KERNEL_EXPERIMENTAL_PLAN"
-                           "--unset=LISPM_KERNEL_EXPERIMENTAL_PLAN")))
+         ((or (equal a "-")
+              (and (not opts-done)
+                   (member a '("-i" "--ignore-environment"
+                               "-uLISPM_KERNEL_EXPERIMENTAL_PLAN"
+                               "--unset=LISPM_KERNEL_EXPERIMENTAL_PLAN"))))
           (setq clears t))
          ((and (not opts-done) (member a '("-u" "--unset")))
           (let ((var (pop rest)))
