@@ -606,8 +606,10 @@
     (let* ((outer-dir (uiop:ensure-directory-pathname outer))
            (ws (namestring (merge-pathnames "ws/" outer-dir)))
            (git-dir (namestring (merge-pathnames "ws/.git/" outer-dir)))
+           (priv-dir (namestring (merge-pathnames "ws/private/" outer-dir)))
            (ok-file (namestring (merge-pathnames "ws/hello.txt" outer-dir)))
            (denied-file (namestring (merge-pathnames "ws/.git/config" outer-dir)))
+           (priv-file (namestring (merge-pathnames "ws/private/secret.txt" outer-dir)))
            (outside-file (namestring (merge-pathnames "secret/token.txt" outer-dir)))
            (escape-link (namestring (merge-pathnames "ws/escape.txt" outer-dir)))
            (new-file (namestring (merge-pathnames "ws/new.txt" outer-dir)))
@@ -615,15 +617,17 @@
            (st-file (namestring (merge-pathnames "ws/st.txt" outer-dir))))
       (ensure-directories-exist ok-file)
       (ensure-directories-exist denied-file)
+      (ensure-directories-exist priv-file)
       (ensure-directories-exist outside-file)
       (with-open-file (s ok-file :direction :output :if-exists :supersede) (write-string "hello-sandbox" s))
       (with-open-file (s denied-file :direction :output :if-exists :supersede) (write-string "git-secret" s))
+      (with-open-file (s priv-file :direction :output :if-exists :supersede) (write-string "private-secret" s))
       (with-open-file (s outside-file :direction :output :if-exists :supersede) (write-string "outside-secret" s))
       (sb-posix:symlink outside-file escape-link)
       (let ((policy (lispm-kernel/plan:make-algebraic-sandbox
                      :root ws
                      :allowed-roots (list ws)
-                     :deny-paths (list git-dir)
+                     :deny-paths (list git-dir priv-dir)
                      :allow-effects '(:read-fs)
                      :stage-writes t)))
         ;; 1. In-root read + auto-staged write succeed under :allow-effects (:read-fs) + :stage-writes t.
@@ -751,4 +755,39 @@
         (lispm-kernel/plan:execute-plan
          '(:perform :run-shell :id "sh" :command "true")
          :root ws :sandbox routed :cache cache :use-cache t)
-        (is (> (lispm-kernel/plan::plan-cache-current-epoch cache) epoch-before))))))
+        (is (> (lispm-kernel/plan::plan-cache-current-epoch cache) epoch-before)))
+      ;; 6. Missing :world-router fails statically BEFORE earlier :write-file executor runs.
+      (let ((wrote-p nil)
+            (execs (make-hash-table :test #'eq))
+            (ws-unrouted (lispm-kernel/plan:make-algebraic-sandbox :root ws :preset :workspace)))
+        (setf (gethash :write-file execs)
+              (lambda (_args) (declare (ignore _args)) (setf wrote-p t) t))
+        (signals lispm-kernel/plan:algebraic-sandbox-error
+          (lispm-kernel/plan:execute-plan
+           `(:seq (:perform :write-file :id "w" :path ,(namestring (merge-pathnames "ws/early.txt" outer-dir)) :content "x")
+                  (:perform :run-shell :id "sh" :command "true"))
+           :root ws :sandbox ws-unrouted :executors execs :use-cache nil))
+        (is (null wrote-p)))
+      ;; 7. Custom operator with (:prefix DIR) resource is validated against sandbox roots.
+      (let ((reg (make-hash-table :test #'eq))
+            (execs (make-hash-table :test #'eq))
+            (policy (lispm-kernel/plan:make-algebraic-sandbox :root ws :preset :read-only)))
+        (setf (gethash :scan-tree reg)
+              (lispm-kernel/plan:make-op-spec
+               :name :scan-tree
+               :in-schema (list (lispm-kernel/plan:make-arg-spec :dir :string t))
+               :out-type :string
+               :effect :read-fs
+               :resource-fn (lambda (args root)
+                              (declare (ignore root))
+                              (list :prefix (getf args :dir)))))
+        (setf (gethash :scan-tree execs)
+              (lambda (_args) (declare (ignore _args)) "scanned"))
+        (let ((ok-res (lispm-kernel/plan:execute-plan
+                       `(:perform :scan-tree :id "t1" :dir ,ws)
+                       :root ws :registry reg :executors execs :sandbox policy :use-cache nil)))
+          (is (string= "scanned" (plan-test-result-by-id ok-res "t1"))))
+        (signals lispm-kernel/plan:algebraic-sandbox-error
+          (lispm-kernel/plan:execute-plan
+           `(:perform :scan-tree :id "t2" :dir ,sub-dir)
+           :root ws :registry reg :executors execs :sandbox policy :use-cache nil))))))

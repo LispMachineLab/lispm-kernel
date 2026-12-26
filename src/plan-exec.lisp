@@ -1637,7 +1637,6 @@ Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMEN
                                        :root eff-root
                                        :strict-par (and strict-par t)))
                (_ (verify-wire-plan-executable compiled))
-               (_sb (when policy (verify-algebraic-sandbox compiled policy)))
                (payload (execute-plan compiled
                                       :root eff-root
                                       :use-cache (and use-cache t)
@@ -1645,7 +1644,7 @@ Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMEN
                                       :threads threads
                                       :max-bytes *plan-max-wire-bytes*
                                       :sandbox policy)))
-          (declare (ignore _ _sb))
+          (declare (ignore _))
           (when (> (estimate-datum-bytes payload *plan-max-wire-bytes*) *plan-max-wire-bytes*)
             (error 'plan-budget-error
                    :reason (format nil "Plan response exceeds ~D-byte wire budget"

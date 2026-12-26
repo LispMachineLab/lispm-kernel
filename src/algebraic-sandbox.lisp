@@ -390,14 +390,14 @@ and fails closed under path-restricted policies when no resource can be determin
                  (not mocked-p))
         (let* ((args (plan-call-args call))
                (raw-path (getf args :path))
-               (res (plan-call-resource call))
+               (res-path (resource-path-string (plan-call-resource call)))
                (paths '()))
           (cond
             ((stringp raw-path) (push raw-path paths))
             ((and (null raw-path) (eq op :search-files) (stringp plan-root))
              (push plan-root paths)))
-          (when (and (stringp res) (not (member res paths :test #'string=)))
-            (push res paths))
+          (when (and (stringp res-path) (not (member res-path paths :test #'string=)))
+            (push res-path paths))
           (dolist (p paths)
             (check-algebraic-sandbox-path p policy nil op nil))
           (when (and (null paths)
@@ -425,10 +425,15 @@ and fails closed under path-restricted policies when no resource can be determin
                  (member :write-fs (compiled-plan-effect-row compiled) :test #'eq))
         (error 'algebraic-sandbox-error
                :reason "Precompiled plan contains unhandled :write-fs under sandbox :stage-writes t; recompile with sandbox or wrap in :stage-patch"))
-      (when (and (member :world (compiled-plan-effect-row compiled) :test #'eq)
-                 (eq (algebraic-sandbox-policy-world-policy policy) :deny))
-        (error 'algebraic-sandbox-error
-               :reason "Plan uses :world effect which is denied by sandbox :world-policy :deny"))
+      (when (member :world (compiled-plan-effect-row compiled) :test #'eq)
+        (case (algebraic-sandbox-policy-world-policy policy)
+          (:deny
+           (error 'algebraic-sandbox-error
+                  :reason "Plan uses :world effect which is denied by sandbox :world-policy :deny"))
+          (:route
+           (unless (algebraic-sandbox-policy-world-router policy)
+             (error 'algebraic-sandbox-error
+                    :reason "Plan uses :world effect under :world-policy :route without a registered :world-router (fail-closed)")))))
       (labels ((check-compiled (cp)
                  (dolist (wave (compiled-plan-waves cp))
                    (dolist (item (plan-wave-items wave))
