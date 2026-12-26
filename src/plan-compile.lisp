@@ -1314,6 +1314,8 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                            (format-diagnostic-value root))))
   (let* ((*plan-fs-id-cache* (or *plan-fs-id-cache* (make-hash-table :test #'equal)))
          (*compile-overlay-key-bytes* (list 0))
+         (*plan-clone-budget-nodes* (or *plan-clone-budget-nodes* (list *plan-max-clone-nodes*)))
+         (*plan-clone-budget-bytes* (or *plan-clone-budget-bytes* (list *plan-max-clone-bytes*)))
          (snap-root (copy-seq (expand-home-plan-path root)))
          (ast (parse-plan sexp))
          (checked (type-check-plan ast :registry registry))

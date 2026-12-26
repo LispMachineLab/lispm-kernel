@@ -900,6 +900,12 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
 (defparameter *plan-max-clone-depth* 64
   "Maximum nesting depth allowed in `clone-plan-value' (aligned with wire depth limit).")
 
+(defvar *plan-clone-budget-nodes* nil
+  "Optional 1-element cons `(REMAINING)' bounding aggregate `clone-plan-value' nodes.")
+
+(defvar *plan-clone-budget-bytes* nil
+  "Optional 1-element cons `(REMAINING)' bounding aggregate `clone-plan-value' bytes.")
+
 (defun string-storage-bytes (s)
   "Return approximate heap byte size of string S (1 byte/char for base-string, 4 for general string)."
   (* (length s) (if (typep s 'base-string) 1 4)))
@@ -911,24 +917,38 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
 Signals `plan-syntax-error' on circular lists or vectors, and `plan-budget-error'
 when expanding shared structure exceeds MAX-NODES, MAX-BYTES, or MAX-DEPTH.
 Traverses list tails iteratively so flat lists do not consume stack proportional to length."
-  (cond
-    ((stringp datum)
-     (when (and max-bytes (> (string-storage-bytes datum) max-bytes))
-       (error 'plan-budget-error
-              :reason (format nil "Plan value string exceeds ~D-byte clone budget" max-bytes)))
-     (copy-seq datum))
-    ((not (or (consp datum) (vectorp datum))) datum)
-    (t
-     (let ((active (make-hash-table :test #'eq))
-           (nodes 0)
-           (bytes 0))
-       (labels ((charge (dn db)
-                  (incf nodes dn)
-                  (incf bytes db)
-                  (when (or (and max-nodes (> nodes max-nodes))
-                            (and max-bytes (> bytes max-bytes)))
-                    (error 'plan-budget-error
-                           :reason "Plan value expansion exceeds maximum clone budget")))
+  (flet ((charge-shared (dn db)
+           (when *plan-clone-budget-nodes*
+             (decf (car *plan-clone-budget-nodes*) dn)
+             (when (minusp (car *plan-clone-budget-nodes*))
+               (error 'plan-budget-error
+                      :reason "Aggregate plan value cloning exceeds maximum node budget")))
+           (when *plan-clone-budget-bytes*
+             (decf (car *plan-clone-budget-bytes*) db)
+             (when (minusp (car *plan-clone-budget-bytes*))
+               (error 'plan-budget-error
+                      :reason "Aggregate plan value cloning exceeds maximum byte budget")))))
+    (cond
+      ((stringp datum)
+       (let ((sb (string-storage-bytes datum)))
+         (when (and max-bytes (> sb max-bytes))
+           (error 'plan-budget-error
+                  :reason (format nil "Plan value string exceeds ~D-byte clone budget" max-bytes)))
+         (charge-shared 1 (+ 16 sb)))
+       (copy-seq datum))
+      ((not (or (consp datum) (vectorp datum))) datum)
+      (t
+       (let ((active (make-hash-table :test #'eq))
+             (nodes 0)
+             (bytes 0))
+         (labels ((charge (dn db)
+                    (incf nodes dn)
+                    (incf bytes db)
+                    (when (or (and max-nodes (> nodes max-nodes))
+                              (and max-bytes (> bytes max-bytes)))
+                      (error 'plan-budget-error
+                             :reason "Plan value expansion exceeds maximum clone budget"))
+                    (charge-shared dn db))
                 (clone-rec (x depth)
                   (when (and max-depth (> depth max-depth))
                     (error 'plan-budget-error
@@ -982,7 +1002,42 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                          (dolist (c visited-cells)
                            (remhash c active)))))
                     (t x))))
-         (clone-rec datum 0))))))
+         (clone-rec datum 0)))))))
+
+(defun estimate-datum-storage-bytes (datum &optional (limit most-positive-fixnum))
+  "Estimate heap storage bytes retained by DATUM, stopping early once exceeding LIMIT."
+  (let ((total 0))
+    (labels ((walk (x depth)
+               (when (> total limit)
+                 (return-from estimate-datum-storage-bytes total))
+               (when (> depth 64)
+                 (incf total (1+ limit))
+                 (return-from estimate-datum-storage-bytes total))
+               (cond
+                 ((stringp x)
+                  (incf total (+ 16 (string-storage-bytes x))))
+                 ((symbolp x)
+                  (incf total 16))
+                 ((integerp x)
+                  (incf total (if (typep x 'fixnum) 8 (+ 16 (ceiling (integer-length x) 8)))))
+                 ((vectorp x)
+                  (incf total (+ 16 (* 8 (length x))))
+                  (loop for item across x
+                        do (walk item (1+ depth))
+                           (when (> total limit)
+                             (return-from estimate-datum-storage-bytes total))))
+                 ((consp x)
+                  (loop for cur = x then (cdr cur)
+                        while (consp cur)
+                        do (incf total 16)
+                           (walk (car cur) (1+ depth))
+                           (when (> total limit)
+                             (return-from estimate-datum-storage-bytes total))
+                        finally (when cur
+                                  (walk cur (1+ depth)))))
+                 (t (incf total 16)))))
+      (walk datum 0)
+      total)))
 
 (defun utf8-byte-length (str &optional limit)
   "Return UTF-8 encoded byte length of STR, stopping early once exceeding LIMIT."

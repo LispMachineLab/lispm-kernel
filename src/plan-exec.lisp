@@ -213,8 +213,8 @@ When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the rea
                    (when (and (eq eff :read-fs) spath)
                      (file-stamp spath :follow t)))))
       (unless (and (eq eff :read-fs) (not (stamp-safe-for-reuse-p st spath value)))
-        (let ((ebytes (+ (estimate-datum-bytes ckey *plan-cache-max-item-bytes*)
-                         (estimate-datum-bytes value *plan-cache-max-item-bytes*))))
+        (let ((ebytes (+ (estimate-datum-storage-bytes ckey *plan-cache-max-item-bytes*)
+                         (estimate-datum-storage-bytes value *plan-cache-max-item-bytes*))))
           (unless (> ebytes *plan-cache-max-item-bytes*)
             (handler-case
                 (let ((ep (or read-epoch
@@ -260,8 +260,8 @@ Returns (values VALUE HIT-P)."
 When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the read started."
   (let ((cache (or cache *kernel-plan-cache*)))
     (when (stamp-safe-for-reuse-p stamp path value)
-      (let ((ebytes (+ (estimate-datum-bytes key *plan-cache-max-item-bytes*)
-                       (estimate-datum-bytes value *plan-cache-max-item-bytes*))))
+      (let ((ebytes (+ (estimate-datum-storage-bytes key *plan-cache-max-item-bytes*)
+                       (estimate-datum-storage-bytes value *plan-cache-max-item-bytes*))))
         (unless (> ebytes *plan-cache-max-item-bytes*)
           (handler-case
               (let ((ep (or read-epoch
