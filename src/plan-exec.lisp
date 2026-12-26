@@ -950,12 +950,14 @@ Returns (values VALUE HANDLED-P)."
                                        (eq res-fn #'dir-resource)
                                        (eq res-fn #'buffer-resource)))
                  (resource (if res-fn
-                               (let ((root-arg (if builtin-res-fn-p "." (clone-plan-value root))))
-                                 (unless builtin-res-fn-p
-                                   (record-exec-clone-bytes ctx root-arg))
-                                 (funcall res-fn
-                                          (if builtin-res-fn-p canon-args (clone-plan-value canon-args))
-                                          root-arg))
+                               (if builtin-res-fn-p
+                                   (funcall res-fn canon-args ".")
+                                   (progn
+                                     (record-exec-clone-bytes ctx canon-args)
+                                     (record-exec-clone-bytes ctx root)
+                                     (funcall res-fn
+                                              (clone-plan-value canon-args)
+                                              (clone-plan-value root))))
                                :all)))
             (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
                             :canonical-key nil

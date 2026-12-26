@@ -372,10 +372,44 @@ GENERATION, PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
                          :on-result on-result
                          :timeout timeout)))
 
+(defun lispm-kernel-plan--integer-min-digits (n max-chars)
+  "Return a lower bound on decimal digits of integer N, capped past MAX-CHARS."
+  (let ((a (abs n)))
+    (cond
+     ((fixnump a) 1)
+     ((not (zerop (ash a (- (* 4 (1+ max-chars)))))) (1+ max-chars))
+     (t
+      (let ((lo 0)
+            (hi (* 4 (1+ max-chars))))
+        (while (< lo hi)
+          (let ((mid (/ (+ lo hi) 2)))
+            (if (zerop (ash a (- mid)))
+                (setq hi mid)
+              (setq lo (1+ mid)))))
+        (max 1 (/ (* lo 3) 10)))))))
+
+(defun lispm-kernel-plan--bounded-format-s (datum max-chars)
+  "Format DATUM like `%s' with cycle safety, aborting past MAX-CHARS.
+Return the formatted string, or nil if output would exceed MAX-CHARS."
+  (with-temp-buffer
+    (catch 'lispm-kernel-plan--overflow
+      (let* ((count 0)
+             (print-length nil)
+             (print-level nil)
+             (print-circle t)
+             (standard-output
+              (lambda (ch)
+                (setq count (1+ count))
+                (when (> count max-chars)
+                  (throw 'lispm-kernel-plan--overflow nil))
+                (insert ch))))
+        (princ datum))
+      (buffer-string))))
+
 (defun lispm-kernel-plan--batch-wire-classify (datum max-chars &optional depth acc)
   "Classify DATUM for a batch effect reply as `ok', `oversized', or `unsafe'.
 Enforces `lispm-kernel--wire-p', the 256-char kernel symbol limit, and a
-lower-bound printed length check against MAX-CHARS before copying."
+representation-neutral lower-bound length check against MAX-CHARS."
   (let* ((depth (or depth 0))
          (box (or acc (cons 0 nil))))
     (cond
@@ -384,12 +418,12 @@ lower-bound printed length check against MAX-CHARS before copying."
       (setcar box (+ (car box) (if datum 1 3)))
       (if (> (car box) max-chars) 'oversized 'ok))
      ((integerp datum)
-      (setcar box (+ (car box) 1))
+      (setcar box (+ (car box) (lispm-kernel-plan--integer-min-digits datum max-chars)))
       (if (> (car box) max-chars) 'oversized 'ok))
      ((stringp datum)
       (let ((min-len (if (multibyte-string-p datum)
-                         (+ 2 (length datum))
-                       (+ 2 (/ (length datum) 4)))))
+                         (length datum)
+                       (/ (length datum) 4))))
         (setcar box (+ (car box) min-len))
         (if (> (car box) max-chars) 'oversized 'ok)))
      ((symbolp datum)
@@ -515,14 +549,10 @@ RUNTIME with `lispm-kernel-agent-effect-reply'."
                                          (cons (cons :error err-msg) err-len)
                                        (cons (cons status val) val-len))))
                                   (_
-                                   (let* ((val (let ((print-length nil)
-                                                     (print-level nil)
-                                                     (print-circle t))
-                                                 (format "%s" raw-v)))
-                                          (val-len (length val)))
-                                     (if (> val-len avail)
+                                   (let ((val (lispm-kernel-plan--bounded-format-s raw-v avail)))
+                                     (if (null val)
                                          (cons (cons :error err-msg) err-len)
-                                       (cons (cons status val) val-len))))))))))))
+                                       (cons (cons status val) (length val)))))))))))))
                     (setq used-chars (+ used-chars (cdr outcome-pair)))
                     (let ((outcome (car outcome-pair)))
                       (list :call-id call-id
