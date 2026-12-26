@@ -710,6 +710,19 @@ Returns (values VALUE HANDLED-P)."
 
 ;;;; Dataflow resolution, branch-isolated recovery, and wave execution
 
+(defun format-diagnostic-value (val &optional (max-chars 200))
+  "Format VAL into a bounded single-line string for error diagnostics."
+  (let* ((*print-length* 8)
+         (*print-level* 4)
+         (*print-pretty* nil)
+         (*print-lines* 1)
+         (s (if (and (stringp val) (> (length val) max-chars))
+                (format nil "~S... (~D chars)" (subseq val 0 max-chars) (length val))
+                (format nil "~S" val))))
+    (if (> (length s) (+ max-chars 32))
+        (concatenate 'string (subseq s 0 (+ max-chars 29)) "...")
+        s)))
+
 (defun resolve-plan-call (call by-id root registry)
   "Resolve `plan-arg-ref' values in CALL from BY-ID, validate types, and normalize new paths."
   (let* ((args (plan-call-args call))
@@ -741,8 +754,8 @@ Returns (values VALUE HANDLED-P)."
                                                               found)
                                                             (error 'plan-type-error
                                                                    :op (plan-call-op call) :field k
-                                                                   :reason (format nil "Expected plist from ~S for :field ~S, got ~S"
-                                                                                   tid fld val)))
+                                                                   :reason (format nil "Expected plist from ~S for :field ~S, got ~A"
+                                                                                   tid fld (format-diagnostic-value val))))
                                                         val)))
                                               ;; Normalize newly substituted :path values once for fs-domain ops.
                                               (if (and (eq k :path) (stringp extracted)
@@ -805,8 +818,8 @@ Returns (values VALUE HANDLED-P)."
         (unless (value-matches-type-p hval (op-spec-out-type spec))
           (error 'plan-type-error
                  :op op
-                 :reason (format nil "Handler result ~S does not match output type ~S of ~S"
-                                 hval (op-spec-out-type spec) op)))
+                 :reason (format nil "Handler result ~A does not match output type ~S of ~S"
+                                 (format-diagnostic-value hval) (op-spec-out-type spec) op)))
         (record-exec-bytes ctx hval)
         (return-from execute-single-call (values (plan-call-id effective) hval nil))))
     (unless custom
@@ -830,8 +843,8 @@ Returns (values VALUE HANDLED-P)."
              (unless (value-matches-type-p value (op-spec-out-type spec))
                (error 'plan-type-error
                       :op op
-                      :reason (format nil "Executor result ~S does not match output type ~S of ~S"
-                                      value (op-spec-out-type spec) op)))
+                      :reason (format nil "Executor result ~A does not match output type ~S of ~S"
+                                      (format-diagnostic-value value) (op-spec-out-type spec) op)))
              (record-exec-bytes ctx value)
              (when (and use-cache cache cache-read-active (not write-op-p))
                (plan-cache-store cache effective spec value observed-stamp))
@@ -865,6 +878,7 @@ Returns (values VALUE HANDLED-P)."
              (item-results
                (if multi
                    (let* ((budget-box (cons nil nil))
+                          (err-box (cons nil nil))
                           (root-budget (and ctx (or (plan-exec-ctx-budget-owner ctx) ctx)))
                           (root-overlay (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx)))
                           (item-ctxs (loop repeat (length items)
@@ -873,38 +887,44 @@ Returns (values VALUE HANDLED-P)."
                                                       :max-bytes (plan-exec-ctx-max-bytes ctx)
                                                       :budget-owner root-budget
                                                       :overlay-owner root-overlay))))
-                          (pairs (mapcar #'cons items item-ctxs)))
+                          (entries (loop for it in items
+                                         for ictx in item-ctxs
+                                         for idx from 0
+                                         collect (list it ictx idx))))
                       (unwind-protect
                            (let ((groups
                                    (handler-case
                                        (parallel-map
-                                        (lambda (pair)
-                                          (handler-bind
-                                              ((plan-budget-error
-                                                 (lambda (e)
-                                                   (sb-ext:compare-and-swap (car budget-box) nil e))))
-                                            (if speculative-p
-                                                (handler-case
-                                                    (execute-wave-item (car pair) registry cache executors
-                                                                       use-cache inner-threads by-id plan-root
-                                                                       (cdr pair) strict-par saw-world)
-                                                  (plan-budget-error (e) (error e))
-                                                  (error (e) (list :speculative-error e)))
-                                                (execute-wave-item (car pair) registry cache executors
-                                                                   use-cache inner-threads by-id plan-root
-                                                                   (cdr pair) strict-par saw-world))))
-                                        pairs
+                                        (lambda (entry)
+                                          (destructuring-bind (it ictx idx) entry
+                                            (handler-bind
+                                                ((plan-budget-error
+                                                   (lambda (e)
+                                                     (sb-ext:compare-and-swap (car budget-box) nil e))))
+                                              (if speculative-p
+                                                  (handler-case
+                                                      (execute-wave-item it registry cache executors
+                                                                         use-cache inner-threads by-id plan-root
+                                                                         ictx strict-par saw-world)
+                                                    (plan-budget-error (e) (error e))
+                                                    (error (e)
+                                                      (loop for cur = (car err-box)
+                                                            while (or (null cur) (< idx (car cur)))
+                                                            until (eq cur (sb-ext:compare-and-swap
+                                                                           (car err-box) cur (cons idx e))))
+                                                      nil))
+                                                  (execute-wave-item it registry cache executors
+                                                                     use-cache inner-threads by-id plan-root
+                                                                     ictx strict-par saw-world)))))
+                                        entries
                                         :threads threads)
                                      (error (e)
                                        (error (or (car budget-box) e))))))
                              (when speculative-p
                                (when (car budget-box)
                                  (error (car budget-box)))
-                               (let ((first-err (find-if (lambda (g)
-                                                           (and (consp g) (eq (car g) :speculative-error)))
-                                                         groups)))
-                                 (when first-err
-                                   (error (second first-err)))))
+                               (when (car err-box)
+                                 (error (cdr (car err-box)))))
                              ;; Merge per-item patches and budgets in deterministic item order.
                              (dolist (ictx item-ctxs)
                                (when ictx

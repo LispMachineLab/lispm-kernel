@@ -120,6 +120,9 @@
     (dolist (field in-schema)
       (check-type field arg-spec)
       (let ((k (arg-spec-key field)))
+        (when (eq k :id)
+          (error 'plan-validation-error
+                 :reason (format nil "Operator ~S cannot declare reserved input schema key :id" name)))
         (when (member k seen-keys :test #'eq)
           (error 'plan-validation-error
                  :reason (format nil "Operator ~S declares duplicate input schema key ~S" name k)))

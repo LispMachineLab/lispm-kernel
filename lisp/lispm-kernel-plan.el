@@ -178,10 +178,10 @@ Normalizes empty or home-relative remote localnames to `~' before expanding."
 (defun lispm-kernel-plan--local-root (runtime root)
   "Validate ROOT against RUNTIME's host and return its host-local path.
 Preserves `..' segments so the kernel resolves symlink traversals on disk."
-  (let ((raw (or root ".")))
-    (unless (stringp raw)
+  (let ((raw (if (null root) "." root)))
+    (unless (and (stringp raw) (> (length raw) 0))
       (signal 'lispm-kernel-wire-error
-              (list (format "Plan root must be a string: %S" raw))))
+              (list (format "Plan root must be a non-empty string: %S" raw))))
     (cond
      ((file-remote-p raw)
       (unless (lispm-kernel-same-host-p runtime raw)
@@ -202,17 +202,17 @@ Preserves `..' segments so the kernel resolves symlink traversals on disk."
                 (list (format "Plan root %S does not match kernel host" raw))))
       raw)
      (t
-      (let* ((base-dir (or default-directory "."))
-             (base-remote (file-remote-p base-dir))
-             (base-local (if base-remote
-                             (lispm-kernel-plan--raw-tramp-localname base-dir base-remote)
-                           base-dir)))
+      (let ((base-dir (or default-directory ".")))
         (unless (lispm-kernel-same-host-p runtime base-dir)
           (signal 'lispm-kernel-state-error
                   (list (format "Plan root %S does not match kernel host" base-dir))))
-        (if (equal raw ".")
-            base-local
-          (concat (file-name-as-directory base-local) raw)))))))
+        (let* ((base-remote (file-remote-p base-dir))
+               (base-local (if base-remote
+                               (lispm-kernel-plan--raw-tramp-localname base-dir base-remote)
+                             base-dir)))
+          (if (equal raw ".")
+              base-local
+            (concat (file-name-as-directory base-local) raw))))))))
 
 (defun lispm-kernel-plan--local-path (runtime path)
   "Validate PATH against RUNTIME's host when remote and return host-local path.
