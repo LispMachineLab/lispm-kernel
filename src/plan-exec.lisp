@@ -867,14 +867,11 @@ Returns (values VALUE HANDLED-P)."
                    (let* ((budget-box (cons nil nil))
                           (root-budget (and ctx (or (plan-exec-ctx-budget-owner ctx) ctx)))
                           (root-overlay (and ctx (or (plan-exec-ctx-overlay-owner ctx) ctx)))
-                          (item-ctxs (loop for it in items
+                          (item-ctxs (loop repeat (length items)
                                            collect (when ctx
                                                      (make-plan-exec-ctx
                                                       :max-bytes (plan-exec-ctx-max-bytes ctx)
-                                                      :budget-owner (if (or (plan-retry-p it)
-                                                                            (plan-fallback-p it))
-                                                                        nil
-                                                                        root-budget)
+                                                      :budget-owner root-budget
                                                       :overlay-owner root-overlay))))
                           (pairs (mapcar #'cons items item-ctxs)))
                       (unwind-protect

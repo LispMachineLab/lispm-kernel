@@ -157,7 +157,7 @@ When FIELD is non-nil, it must be a keyword projecting a field from a
              (tail (match-string 2 path))
              (home (lispm-kernel-local-path
                     (if remote-prefix
-                        (expand-file-name head remote-prefix)
+                        (expand-file-name (concat remote-prefix head))
                       (expand-file-name head)))))
         (concat (directory-file-name home) tail))
     path))
