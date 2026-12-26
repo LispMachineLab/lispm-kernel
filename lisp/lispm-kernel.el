@@ -170,7 +170,77 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
 
 ;;;; Starting and stopping
 
-(defun lispm-kernel--tokenize-env-s-spans (spec)
+(defun lispm-kernel--env-state-make ()
+  "Create mutable env vector `[INH-CLEARED INH-OVR NEXT-CLEARED NEXT-OVR]'."
+  (vector nil nil nil nil))
+
+(defun lispm-kernel--env-state-lookup (state var)
+  "Resolve VAR against inherited env STATE, falling back to `getenv'."
+  (if (null state)
+      (getenv var)
+    (let ((entry (assoc var (aref state 1))))
+      (cond
+       (entry (cdr entry))
+       ((aref state 0) nil)
+       (t (getenv var))))))
+
+(defun lispm-kernel--env-state-note-clear (state)
+  "Record `-i' / `--ignore-environment' in env STATE."
+  (when state
+    (aset state 2 t)
+    (aset state 3 nil)))
+
+(defun lispm-kernel--env-state-note-unset (state var)
+  "Record `-u VAR' / `--unset=VAR' in env STATE."
+  (when (and state (stringp var))
+    (aset state 3 (cons (cons var nil) (aref state 3)))))
+
+(defun lispm-kernel--env-state-note-assign (state arg)
+  "Record `NAME=VAL' assignment ARG in env STATE."
+  (when (and state (stringp arg))
+    (when-let* ((eq-pos (string-match "=" arg)))
+      (aset state 3 (cons (cons (substring arg 0 eq-pos) (substring arg (1+ eq-pos)))
+                          (aref state 3))))))
+
+(defun lispm-kernel--env-state-enter-nested (state)
+  "Promote accumulated child env into inherited env for a nested `env' in STATE."
+  (when state
+    (aset state 0 (aref state 2))
+    (aset state 1 (copy-alist (aref state 3)))))
+
+(defun lispm-kernel--env-opt-is-unset-p (tok)
+  "Return non-nil when `env' option TOK takes an unset variable operand."
+  (or (member tok '("-u" "--unset"))
+      (and (string-prefix-p "-" tok)
+           (not (string-prefix-p "--" tok))
+           (> (length tok) 1)
+           (eq (aref tok (1- (length tok))) ?u)
+           (let ((k 1) (n (1- (length tok))) (ok t))
+             (while (and ok (< k n))
+               (unless (memq (aref tok k) '(?i ?v ?0))
+                 (setq ok nil))
+               (setq k (1+ k)))
+             ok))))
+
+(defun lispm-kernel--env-opt-note-short (state tok)
+  "Apply short option cluster TOK flags (`-i', attached `-uVAR') to env STATE."
+  (when (and state (string-prefix-p "-" tok) (not (string-prefix-p "--" tok)))
+    (let ((k 1) (n (length tok)) (done nil))
+      (while (and (< k n) (not done))
+        (let ((ch (aref tok k)))
+          (cond
+           ((eq ch ?i)
+            (lispm-kernel--env-state-note-clear state)
+            (setq k (1+ k)))
+           ((memq ch '(?v ?0))
+            (setq k (1+ k)))
+           ((eq ch ?u)
+            (when (< (1+ k) n)
+              (lispm-kernel--env-state-note-unset state (substring tok (1+ k))))
+            (setq done t))
+           (t (setq done t))))))))
+
+(defun lispm-kernel--tokenize-env-s-spans (spec &optional env-state)
   "Tokenize `env -S' SPEC into `((START END . EXPANDED-TOKEN) ...)'."
   (let ((i 0)
         (len (length spec))
@@ -211,7 +281,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                        (var (and (string-match "\\`{\\([A-Za-z_][A-Za-z0-9_]*\\)}" sub)
                                  (match-string 1 sub)))
                        (adv (match-end 0))
-                       (val (or (and var (getenv var)) "")))
+                       (val (or (and var (lispm-kernel--env-state-lookup env-state var)) "")))
                   (dotimes (j (length val))
                     (push (aref val j) buf))
                   (setq i (+ i 1 adv) end i)))
@@ -268,7 +338,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                   (t (setq k n)))))
              hit))))
 
-(defun lispm-kernel--splice-nested-raw (spec raw-start raw-end opts-done depth)
+(defun lispm-kernel--splice-nested-raw (spec raw-start raw-end opts-done depth &optional env-state)
   "Splice Plan IR env into nested `-S' raw slice [RAW-START, RAW-END) of SPEC."
   (let ((raw (substring spec raw-start raw-end)))
     (cond
@@ -278,7 +348,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
       (let ((inner (substring raw 1 (1- (length raw)))))
         (if (string-match-p "\\\\" inner)
             (list spec 'nested-s opts-done nil)
-          (let ((sub (lispm-kernel--splice-env-s-plan inner opts-done nil (1+ depth))))
+          (let ((sub (lispm-kernel--splice-env-s-plan inner opts-done nil (1+ depth) env-state)))
             (if (eq (nth 1 sub) t)
                 (list (concat (substring spec 0 (1+ raw-start))
                               (nth 0 sub)
@@ -289,7 +359,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
       (list spec 'nested-s opts-done nil))
      ((and (not (string-match-p "'" raw))
            (not (string-match-p "\\\\" raw)))
-      (let ((sub (lispm-kernel--splice-env-s-plan raw opts-done nil (1+ depth))))
+      (let ((sub (lispm-kernel--splice-env-s-plan raw opts-done nil (1+ depth) env-state)))
         (if (eq (nth 1 sub) t)
             (list (concat (substring spec 0 raw-start)
                           "'" (nth 0 sub) "'"
@@ -298,9 +368,9 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
           (list spec (nth 1 sub) (nth 2 sub) (nth 3 sub)))))
      (t (list spec 'nested-s opts-done nil)))))
 
-(defun lispm-kernel--splice-env-s-plan (spec opts-done need-operand &optional depth)
+(defun lispm-kernel--splice-env-s-plan (spec opts-done need-operand &optional depth env-state)
   "Splice Plan IR env into `env -S' SPEC; return (SPEC STATUS OPTS-DONE NEED-OP)."
-  (let ((spans (lispm-kernel--tokenize-env-s-spans spec))
+  (let ((spans (lispm-kernel--tokenize-env-s-spans spec env-state))
         (d (or depth 0))
         (insert-pos nil)
         (spliced-spec nil)
@@ -315,7 +385,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
          (need-split
           (setq need-split nil)
           (if (< d 8)
-              (let ((res (lispm-kernel--splice-nested-raw spec pos end opts-done d)))
+              (let ((res (lispm-kernel--splice-nested-raw spec pos end opts-done d env-state)))
                 (pcase (nth 1 res)
                   ('t (setq spliced-spec (nth 0 res)))
                   ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
@@ -323,10 +393,13 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                   (_ (setq opts-done (nth 2 res) need-operand (nth 3 res)))))
             (setq nested-s t)))
          (need-operand
+          (when (eq need-operand 'unset)
+            (lispm-kernel--env-state-note-unset env-state tok))
           (setq need-operand nil))
          ((and (not opts-done) (equal tok "--"))
           (setq opts-done t))
          ((and (not opts-done) (lispm-kernel--env-token-is-split-p tok))
+          (lispm-kernel--env-opt-note-short env-state tok)
           (if (< d 8)
               (let* ((raw-tok (substring spec pos end))
                      (quoted-tok (and (>= (length raw-tok) 2)
@@ -344,7 +417,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                   (if spans
                       (let* ((nxt (pop spans))
                              (res (lispm-kernel--splice-nested-raw
-                                   spec (car nxt) (cadr nxt) opts-done d)))
+                                   spec (car nxt) (cadr nxt) opts-done d env-state)))
                         (pcase (nth 1 res)
                           ('t (setq spliced-spec (nth 0 res)))
                           ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
@@ -355,14 +428,14 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                   (let* ((val-start (+ tok-start (length "--split-string=")))
                          (res (if quoted-tok
                                   (let ((sub (lispm-kernel--splice-env-s-plan
-                                              (substring spec val-start tok-end) opts-done nil (1+ d))))
+                                              (substring spec val-start tok-end) opts-done nil (1+ d) env-state)))
                                     (if (eq (nth 1 sub) t)
                                         (list (concat (substring spec 0 val-start)
                                                       (nth 0 sub)
                                                       (substring spec tok-end))
                                               t (nth 2 sub) (nth 3 sub))
                                       (list spec (nth 1 sub) (nth 2 sub) (nth 3 sub))))
-                                (lispm-kernel--splice-nested-raw spec val-start tok-end opts-done d))))
+                                (lispm-kernel--splice-nested-raw spec val-start tok-end opts-done d env-state))))
                     (pcase (nth 1 res)
                       ('t (setq spliced-spec (nth 0 res)))
                       ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
@@ -375,18 +448,18 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                                ((< val-start tok-end)
                                 (if quoted-tok
                                     (let ((sub (lispm-kernel--splice-env-s-plan
-                                                (substring spec val-start tok-end) opts-done nil (1+ d))))
+                                                (substring spec val-start tok-end) opts-done nil (1+ d) env-state)))
                                       (if (eq (nth 1 sub) t)
                                           (list (concat (substring spec 0 val-start)
                                                         (nth 0 sub)
                                                         (substring spec tok-end))
                                                 t (nth 2 sub) (nth 3 sub))
                                         (list spec (nth 1 sub) (nth 2 sub) (nth 3 sub))))
-                                  (lispm-kernel--splice-nested-raw spec val-start tok-end opts-done d)))
+                                  (lispm-kernel--splice-nested-raw spec val-start tok-end opts-done d env-state)))
                                (spans
                                 (let ((nxt (pop spans)))
                                   (lispm-kernel--splice-nested-raw
-                                   spec (car nxt) (cadr nxt) opts-done d)))
+                                   spec (car nxt) (cadr nxt) opts-done d env-state)))
                                (t (list spec 'need-split opts-done nil)))))
                     (pcase (nth 1 res)
                       ('t (setq spliced-spec (nth 0 res)))
@@ -396,13 +469,19 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                  (t (setq nested-s t))))
             (setq nested-s t)))
          ((and (not opts-done) (lispm-kernel--env-opt-takes-arg-p tok))
-          (setq need-operand t))
+          (lispm-kernel--env-opt-note-short env-state tok)
+          (setq need-operand (if (lispm-kernel--env-opt-is-unset-p tok) 'unset t)))
+         ((and (not opts-done) (member tok '("-i" "-" "--ignore-environment")))
+          (lispm-kernel--env-state-note-clear env-state))
+         ((and (not opts-done) (string-prefix-p "--unset=" tok))
+          (lispm-kernel--env-state-note-unset env-state (substring tok (length "--unset="))))
          ((and (not opts-done) (string-prefix-p "-" tok))
-          nil)
+          (lispm-kernel--env-opt-note-short env-state tok))
          ((string-match-p "=" tok)
-          nil)
+          (lispm-kernel--env-state-note-assign env-state tok))
          ((equal (file-name-nondirectory tok) "env")
-          (setq opts-done nil))
+          (setq opts-done nil)
+          (lispm-kernel--env-state-enter-nested env-state))
          (t
           (setq insert-pos pos)))))
     (cond
@@ -428,6 +507,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
         (need-split nil)
         (inserted nil)
         (nested-s nil)
+        (env-state (lispm-kernel--env-state-make))
         (out (list (car command))))
     (while (and rest (not nested-s))
       (let ((a (pop rest)))
@@ -436,7 +516,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
          (need-split
           (setq need-split nil)
           (if (stringp a)
-              (let ((res (lispm-kernel--splice-env-s-plan a opts-done need-operand)))
+              (let ((res (lispm-kernel--splice-env-s-plan a opts-done need-operand 0 env-state)))
                 (pcase (nth 1 res)
                   ('nested-s (setq nested-s t))
                   ('need-split
@@ -451,6 +531,8 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                          need-operand (nth 3 res)))))
             (setq nested-s t)))
          (need-operand
+          (when (eq need-operand 'unset)
+            (lispm-kernel--env-state-note-unset env-state a))
           (setq need-operand nil)
           (push a out))
          ((not (stringp a))
@@ -462,13 +544,15 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                (not (string-prefix-p "--" a))
                (> (length a) 2)
                (memq (aref a 1) '(?i ?v ?0)))
+          (when (eq (aref a 1) ?i)
+            (lispm-kernel--env-state-note-clear env-state))
           (push (substring a 0 2) out)
           (push (concat "-" (substring a 2)) rest))
          ((and (not opts-done) (equal a "--"))
           (setq opts-done t)
           (push a out))
          ((and (not opts-done) (member a '("-S" "--split-string")) rest (stringp (car rest)))
-          (let ((res (lispm-kernel--splice-env-s-plan (pop rest) opts-done need-operand)))
+          (let ((res (lispm-kernel--splice-env-s-plan (pop rest) opts-done need-operand 0 env-state)))
             (pcase (nth 1 res)
               ('nested-s (setq nested-s t))
               ('need-split
@@ -484,7 +568,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                (setq opts-done (nth 2 res)
                      need-operand (nth 3 res))))))
          ((and (not opts-done) (string-prefix-p "-S" a) (> (length a) 2))
-          (let ((res (lispm-kernel--splice-env-s-plan (substring a 2) opts-done need-operand)))
+          (let ((res (lispm-kernel--splice-env-s-plan (substring a 2) opts-done need-operand 0 env-state)))
             (pcase (nth 1 res)
               ('nested-s (setq nested-s t))
               ('need-split
@@ -499,7 +583,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                      need-operand (nth 3 res))))))
          ((and (not opts-done) (string-prefix-p "--split-string=" a))
           (let ((res (lispm-kernel--splice-env-s-plan
-                      (substring a (length "--split-string=")) opts-done need-operand)))
+                      (substring a (length "--split-string=")) opts-done need-operand 0 env-state)))
             (pcase (nth 1 res)
               ('nested-s (setq nested-s t))
               ('need-split
@@ -513,16 +597,30 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                (setq opts-done (nth 2 res)
                      need-operand (nth 3 res))))))
          ((and (not opts-done) (lispm-kernel--env-opt-takes-arg-p a))
+          (lispm-kernel--env-opt-note-short env-state a)
           (push a out)
-          (if rest
-              (push (pop rest) out)
-            (setq need-operand t)))
+          (let ((unset-p (lispm-kernel--env-opt-is-unset-p a)))
+            (if rest
+                (let ((operand (pop rest)))
+                  (when unset-p
+                    (lispm-kernel--env-state-note-unset env-state operand))
+                  (push operand out))
+              (setq need-operand (if unset-p 'unset t)))))
+         ((and (not opts-done) (member a '("-i" "-" "--ignore-environment")))
+          (lispm-kernel--env-state-note-clear env-state)
+          (push a out))
+         ((and (not opts-done) (string-prefix-p "--unset=" a))
+          (lispm-kernel--env-state-note-unset env-state (substring a (length "--unset=")))
+          (push a out))
          ((and (not opts-done) (string-prefix-p "-" a))
+          (lispm-kernel--env-opt-note-short env-state a)
           (push a out))
          ((string-match-p "=" a)
+          (lispm-kernel--env-state-note-assign env-state a)
           (push a out))
          ((equal (file-name-nondirectory a) "env")
           (setq opts-done nil)
+          (lispm-kernel--env-state-enter-nested env-state)
           (push a out))
          (t
           (push "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" out)
@@ -537,7 +635,8 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
   (let ((rest (copy-sequence (cdr command)))
         (opts-done nil)
         (clears nil)
-        (expansions 0))
+        (expansions 0)
+        (env-state (lispm-kernel--env-state-make)))
     (while (and rest (not clears))
       (let ((a (pop rest)))
         (cond
@@ -557,26 +656,34 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                            "--unset=LISPM_KERNEL_EXPERIMENTAL_PLAN")))
           (setq clears t))
          ((and (not opts-done) (member a '("-u" "--unset")))
-          (when (equal (pop rest) "LISPM_KERNEL_EXPERIMENTAL_PLAN")
-            (setq clears t)))
+          (let ((var (pop rest)))
+            (if (equal var "LISPM_KERNEL_EXPERIMENTAL_PLAN")
+                (setq clears t)
+              (lispm-kernel--env-state-note-unset env-state var))))
+         ((and (not opts-done) (string-prefix-p "-u" a) (> (length a) 2))
+          (lispm-kernel--env-state-note-unset env-state (substring a 2)))
+         ((and (not opts-done) (string-prefix-p "--unset=" a))
+          (lispm-kernel--env-state-note-unset env-state (substring a (length "--unset="))))
          ((and (not opts-done) (< expansions 16) (member a '("-S" "--split-string"))
                rest (stringp (car rest)))
           (setq expansions (1+ expansions)
-                rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans (pop rest))) rest)))
+                rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans (pop rest) env-state)) rest)))
          ((and (not opts-done) (< expansions 16) (string-prefix-p "-S" a) (> (length a) 2))
           (setq expansions (1+ expansions)
-                rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans (substring a 2))) rest)))
+                rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans (substring a 2) env-state)) rest)))
          ((and (not opts-done) (< expansions 16) (string-prefix-p "--split-string=" a))
           (setq expansions (1+ expansions)
                 rest (append (mapcar #'cddr (lispm-kernel--tokenize-env-s-spans
-                                             (substring a (length "--split-string="))))
+                                             (substring a (length "--split-string=")) env-state))
                              rest)))
          ((and (not opts-done) (lispm-kernel--env-opt-takes-arg-p a))
           (pop rest))
          ((and (not opts-done) (string-prefix-p "-" a)) nil)
-         ((string-match-p "=" a) nil)
+         ((string-match-p "=" a)
+          (lispm-kernel--env-state-note-assign env-state a))
          ((equal (file-name-nondirectory a) "env")
-          (setq opts-done nil))
+          (setq opts-done nil)
+          (lispm-kernel--env-state-enter-nested env-state))
          (t (setq rest nil)))))
     clears))
 
