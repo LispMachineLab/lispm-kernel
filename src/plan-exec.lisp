@@ -70,14 +70,16 @@
 (defun cache-key-matches-path-p (key path)
   "Return true when cache KEY references filesystem PATH (exact or parent directory)."
   (and (consp key)
-       (or (and (stringp (second key)) (path-prefix-p (second key) path))
-           (and (valid-plist-p (cdr key))
-                (let ((kp (getf (cdr key) :path)))
-                  (and (stringp kp) (path-prefix-p kp path))))
-           (and (consp (second key))
-                (valid-plist-p (second key))
-                (let ((kp (getf (second key) :path)))
-                  (and (stringp kp) (path-prefix-p kp path)))))))
+       (or (and (stringp (cdr key)) (path-prefix-p (cdr key) path))
+           (and (consp (cdr key))
+                (or (and (stringp (cadr key)) (path-prefix-p (cadr key) path))
+                    (and (valid-plist-p (cdr key))
+                         (let ((kp (getf (cdr key) :path)))
+                           (and (stringp kp) (path-prefix-p kp path))))
+                    (and (consp (cadr key))
+                         (valid-plist-p (cadr key))
+                         (let ((kp (getf (cadr key) :path)))
+                           (and (stringp kp) (path-prefix-p kp path)))))))))
 
 (defun plan-cache-invalidate-path (cache path)
   "Remove cached entries referencing PATH from CACHE, updating retained bytes and epoch."
@@ -735,17 +737,20 @@ Returns (values VALUE HANDLED-P)."
                                         v))))
                ;; Already-sorted plist; share immutable values until exposed to mutable boundaries.
                (canon-args resolved-raw)
-               (res-fn (and spec (op-spec-resource-fn spec)))
-               (resource (if res-fn (funcall res-fn canon-args ".") :all))
                (handlers (plan-call-handlers call))
-               (resolved (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
-                                         :canonical-key (list* (plan-call-op call) (canonical-key-args canon-args)
-                                                               (when handlers (list :handlers handlers)))
-                                         :resource resource
+               (pre-call (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
+                                         :resource :all
                                          :effectful (plan-call-effectful call)
                                          :handlers handlers)))
-          (check-call-schema resolved spec)
-          resolved))))
+          (check-call-schema pre-call spec)
+          (let* ((res-fn (and spec (op-spec-resource-fn spec)))
+                 (resource (if res-fn (funcall res-fn canon-args ".") :all)))
+            (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
+                            :canonical-key (list* (plan-call-op call) (canonical-key-args canon-args)
+                                                  (when handlers (list :handlers handlers)))
+                            :resource resource
+                            :effectful (plan-call-effectful call)
+                            :handlers handlers))))))
 
 (defun copy-result-table (src)
   "Return a shallow copy of hash-table SRC."

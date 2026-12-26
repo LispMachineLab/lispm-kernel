@@ -544,11 +544,17 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
          ((not (stringp a)) (setq rest nil))
          ((and (not opts-done) (equal a "--")) (setq opts-done t))
          ((and (not opts-done)
-               (or (member a '("-i" "-" "--ignore-environment"
-                               "-uLISPM_KERNEL_EXPERIMENTAL_PLAN"
-                               "--unset=LISPM_KERNEL_EXPERIMENTAL_PLAN"))
-                   (and (string-prefix-p "-" a) (not (string-prefix-p "--" a))
-                        (> (length a) 1) (string-match-p "i" (substring a 1)))))
+               (string-prefix-p "-" a)
+               (not (string-prefix-p "--" a))
+               (> (length a) 2)
+               (memq (aref a 1) '(?i ?v ?0)))
+          (when (eq (aref a 1) ?i)
+            (setq clears t))
+          (push (concat "-" (substring a 2)) rest))
+         ((and (not opts-done)
+               (member a '("-i" "-" "--ignore-environment"
+                           "-uLISPM_KERNEL_EXPERIMENTAL_PLAN"
+                           "--unset=LISPM_KERNEL_EXPERIMENTAL_PLAN")))
           (setq clears t))
          ((and (not opts-done) (member a '("-u" "--unset")))
           (when (equal (pop rest) "LISPM_KERNEL_EXPERIMENTAL_PLAN")

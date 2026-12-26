@@ -607,10 +607,14 @@
             (all-handlers (append (plan-call-handlers node) handlers))
             (has-dynamic-arg (contains-plan-arg-ref-p canon-args))
             (res-fn (and spec (op-spec-resource-fn spec)))
+            (builtin-res-fn-p (or (eq res-fn #'path-resource)
+                                  (eq res-fn #'dir-resource)
+                                  (eq res-fn #'buffer-resource)))
             ;; `canon-args' already normalized `:path' against ROOT; pass "." to avoid double-rooting.
-            ;; Never invoke `res-fn' on unresolved `plan-arg-ref' structs, which could stringify into
-            ;; a bogus resource key instead of conservatively falling back to `:all'.
-            (extracted-res (if (and res-fn (not has-dynamic-arg))
+            ;; Built-in extractors check `stringp' on their target key and return `:all' if that key
+            ;; is a `plan-arg-ref', preserving known paths when sibling args (e.g. `:content') are
+            ;; dynamic. For custom extractors with any unresolved ref, conservatively fall back to `:all'.
+            (extracted-res (if (and res-fn (or builtin-res-fn-p (not has-dynamic-arg)))
                                (funcall res-fn canon-args ".")
                                :all))
             (raw-resource (if (and fs-domain-p
