@@ -309,22 +309,31 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
 
 (defun resolve-parent-lexical-path (path)
   "Resolve PATH's parent directory on disk while preserving its original final component."
-  (let* ((trimmed (string-right-trim "/" path))
-         (slash (position #\/ trimmed :from-end t)))
-    (if (null slash)
-        (let ((resolved-cwd (resolve-disk-path-with-ancestor ".")))
-          (cond ((not (stringp resolved-cwd)) :all)
-                ((or (zerop (length trimmed)) (string= trimmed ".")) resolved-cwd)
-                ((string= resolved-cwd "/") (concatenate 'string "/" trimmed))
-                (t (concatenate 'string (string-right-trim "/" resolved-cwd) "/" trimmed))))
-        (let* ((parent (if (zerop slash) "/" (subseq trimmed 0 slash)))
-               (base (subseq trimmed (1+ slash)))
-               (resolved-parent (resolve-disk-path-with-ancestor parent)))
-          (if (not (stringp resolved-parent))
-              :all
-              (if (string= resolved-parent "/")
-                  (concatenate 'string "/" base)
-                  (concatenate 'string (string-right-trim "/" resolved-parent) "/" base)))))))
+  (let ((cache-key (and *plan-fs-id-cache* (cons :parent-lex path))))
+    (when cache-key
+      (multiple-value-bind (hit found-p) (gethash cache-key *plan-fs-id-cache*)
+        (when found-p
+          (return-from resolve-parent-lexical-path hit))))
+    (let* ((trimmed (string-right-trim "/" path))
+           (slash (position #\/ trimmed :from-end t))
+           (result
+             (if (null slash)
+                 (let ((resolved-cwd (resolve-disk-path-with-ancestor ".")))
+                   (cond ((not (stringp resolved-cwd)) :all)
+                         ((or (zerop (length trimmed)) (string= trimmed ".")) resolved-cwd)
+                         ((string= resolved-cwd "/") (concatenate 'string "/" trimmed))
+                         (t (concatenate 'string (string-right-trim "/" resolved-cwd) "/" trimmed))))
+                 (let* ((parent (if (zerop slash) "/" (subseq trimmed 0 slash)))
+                        (base (subseq trimmed (1+ slash)))
+                        (resolved-parent (resolve-disk-path-with-ancestor parent)))
+                   (if (not (stringp resolved-parent))
+                       :all
+                       (if (string= resolved-parent "/")
+                           (concatenate 'string "/" base)
+                           (concatenate 'string (string-right-trim "/" resolved-parent) "/" base)))))))
+      (when cache-key
+        (setf (gethash cache-key *plan-fs-id-cache*) result))
+      result)))
 
 (defun resolve-parent-lexical-resource (res)
   "Resolve parent directories in filesystem resource RES while keeping the final entry name."

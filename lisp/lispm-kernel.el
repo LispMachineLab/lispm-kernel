@@ -328,7 +328,17 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
           (setq opts-done t))
          ((and (not opts-done) (lispm-kernel--env-token-is-split-p tok))
           (if (< d 8)
-              (let ((raw-tok (substring spec pos end)))
+              (let* ((raw-tok (substring spec pos end))
+                     (quoted-tok (and (>= (length raw-tok) 2)
+                                      (memq (aref raw-tok 0) '(?' ?\"))
+                                      (eq (aref raw-tok (1- (length raw-tok))) (aref raw-tok 0))
+                                      (not (string-match-p "\\\\" (substring raw-tok 1 (1- (length raw-tok)))))
+                                      (not (and (eq (aref raw-tok 0) ?\")
+                                                (string-match-p "\\${[A-Za-z_][A-Za-z0-9_]*}"
+                                                                (substring raw-tok 1 (1- (length raw-tok))))))))
+                     (tok-start (if quoted-tok (1+ pos) pos))
+                     (tok-end (if quoted-tok (1- end) end))
+                     (eff-tok (if quoted-tok (substring raw-tok 1 (1- (length raw-tok))) raw-tok)))
                 (cond
                  ((member tok '("-S" "--split-string"))
                   (if spans
@@ -341,20 +351,38 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
                           ('nested-s (setq nested-s t))
                           (_ (setq opts-done (nth 2 res) need-operand (nth 3 res)))))
                     (setq need-split t)))
-                 ((string-prefix-p "--split-string=" raw-tok)
-                  (let ((res (lispm-kernel--splice-nested-raw
-                              spec (+ pos (length "--split-string=")) end opts-done d)))
+                 ((string-prefix-p "--split-string=" eff-tok)
+                  (let* ((val-start (+ tok-start (length "--split-string=")))
+                         (res (if quoted-tok
+                                  (let ((sub (lispm-kernel--splice-env-s-plan
+                                              (substring spec val-start tok-end) opts-done nil (1+ d))))
+                                    (if (eq (nth 1 sub) t)
+                                        (list (concat (substring spec 0 val-start)
+                                                      (nth 0 sub)
+                                                      (substring spec tok-end))
+                                              t (nth 2 sub) (nth 3 sub))
+                                      (list spec (nth 1 sub) (nth 2 sub) (nth 3 sub))))
+                                (lispm-kernel--splice-nested-raw spec val-start tok-end opts-done d))))
                     (pcase (nth 1 res)
                       ('t (setq spliced-spec (nth 0 res)))
                       ('need-split (setq need-split t opts-done (nth 2 res) need-operand (nth 3 res)))
                       ('nested-s (setq nested-s t))
                       (_ (setq opts-done (nth 2 res) need-operand (nth 3 res))))))
-                 ((string-match "\\`-[iv0]*S" raw-tok)
+                 ((string-match "\\`-[iv0]*S" eff-tok)
                   (let* ((plen (match-end 0))
+                         (val-start (+ tok-start plen))
                          (res (cond
-                               ((< (+ pos plen) end)
-                                (lispm-kernel--splice-nested-raw
-                                 spec (+ pos plen) end opts-done d))
+                               ((< val-start tok-end)
+                                (if quoted-tok
+                                    (let ((sub (lispm-kernel--splice-env-s-plan
+                                                (substring spec val-start tok-end) opts-done nil (1+ d))))
+                                      (if (eq (nth 1 sub) t)
+                                          (list (concat (substring spec 0 val-start)
+                                                        (nth 0 sub)
+                                                        (substring spec tok-end))
+                                                t (nth 2 sub) (nth 3 sub))
+                                        (list spec (nth 1 sub) (nth 2 sub) (nth 3 sub))))
+                                  (lispm-kernel--splice-nested-raw spec val-start tok-end opts-done d)))
                                (spans
                                 (let ((nxt (pop spans)))
                                   (lispm-kernel--splice-nested-raw

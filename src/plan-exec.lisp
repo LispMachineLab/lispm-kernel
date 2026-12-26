@@ -759,7 +759,17 @@ Returns (values VALUE HANDLED-P)."
   (let* ((effective (if by-id (resolve-plan-call call by-id root registry) call))
          (op (plan-call-op effective))
          (spec (find-op-spec op registry))
-         (custom (and executors (gethash op executors)))
+         (scalar-custom (and executors (gethash op executors)))
+         (batch-custom (and (null scalar-custom) executors (gethash (cons :batch op) executors)))
+         (custom (or scalar-custom
+                     (when batch-custom
+                       (lambda (args)
+                         (let ((vals (funcall batch-custom (list args))))
+                           (unless (and (listp vals) (= (length vals) 1))
+                             (error 'plan-effect-error
+                                    :reason (format nil "Batch executor for ~S returned ~D results for 1 member"
+                                                    op (if (listp vals) (length vals) 0))))
+                           (first vals))))))
          ;; Isolate custom executors and non-default registries from read caching.
          (builtin-spec (find-op-spec op *builtin-op-registry*))
          (matches-builtin (and builtin-spec
