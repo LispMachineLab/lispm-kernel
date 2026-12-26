@@ -306,20 +306,26 @@ buffer visibility, formatting, and revision semantics.  Replies once to
 RUNTIME with `lispm-kernel-agent-effect-reply'."
   (let* ((items (plist-get payload :items))
          (max-total-chars 262144)
+         (err-msg "Editor read batch output budget exceeded")
+         (err-len (length err-msg))
          (used-chars 0)
+         (remaining (length items))
          (replies
           (mapcar
            (lambda (item)
+             (setq remaining (1- remaining))
              (let* ((call-id (plist-get item :call-id))
                     (key (plist-get item :key))
                     (tool (plist-get item :tool))
                     (input-json (or (plist-get item :input-json) "{}"))
+                    (reserve (* remaining err-len))
+                    (avail (max 0 (- max-total-chars used-chars reserve)))
                     (outcome
                      (cond
                       ((not (functionp dispatch-fn))
                        (cons :error "Editor read batch requires a host dispatch-fn"))
-                      ((>= used-chars max-total-chars)
-                       (cons :error "Editor read batch output budget exceeded"))
+                      ((< avail err-len)
+                       (cons :error err-msg))
                       (t
                        (let* ((raw
                                (condition-case err
@@ -328,10 +334,10 @@ RUNTIME with `lispm-kernel-agent-effect-reply'."
                               (status (if (consp raw) (car raw) :error))
                               (text (let ((v (if (consp raw) (cdr raw) raw)))
                                       (if (stringp v) v (prin1-to-string v)))))
-                         (if (> (+ used-chars (length text)) max-total-chars)
-                             (cons :error "Editor read batch output budget exceeded")
-                           (setq used-chars (+ used-chars (length text)))
+                         (if (> (length text) avail)
+                             (cons :error err-msg)
                            (cons status text)))))))
+               (setq used-chars (+ used-chars (length (cdr outcome))))
                (list :call-id call-id
                      :key key
                      :status (car outcome)

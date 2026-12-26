@@ -542,11 +542,13 @@ Returns (values VALUE HANDLED-P)."
                       (trim-len (if (and (plusp len) (= (aref line-buf (1- len)) 13))
                                     (1- len)
                                     len))
-                      (added (+ trim-len (if kept 1 0))))
+                      (text (octets-text line-buf 0 trim-len))
+                      (text-bytes (utf8-byte-length text max-bytes))
+                      (added (+ text-bytes (if kept 1 0))))
                  (when (> (+ kept-bytes added) max-bytes)
                    (error 'plan-budget-error
                           :reason (format nil "File read exceeds ~D-byte line/read budget" max-bytes)))
-                 (push (octets-text line-buf 0 trim-len) kept)
+                 (push text kept)
                  (incf kept-count)
                  (incf kept-bytes added)
                  (when (>= kept-count limit)
@@ -731,8 +733,8 @@ Returns (values VALUE HANDLED-P)."
                                                   (normalize-plan-path root extracted)
                                                   extracted))))
                                         v))))
-               ;; Already-literal paths were normalized during canonicalization; do not re-prepend root.
-               (canon-args (canonicalize-call-args resolved-raw root :normalize-paths nil))
+               ;; Already-sorted plist; share immutable values until exposed to mutable boundaries.
+               (canon-args resolved-raw)
                (res-fn (and spec (op-spec-resource-fn spec)))
                (resource (if res-fn (funcall res-fn canon-args ".") :all))
                (handlers (plan-call-handlers call))
@@ -1058,17 +1060,25 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                           :reason "Compiled plan was not validated with :strict-par t"))
                  (let ((checked (make-hash-table :test #'equal))
                        (res-memo (make-hash-table :test #'equal))
+                       (par-memo (make-hash-table :test #'equal))
                        (stamp-memo (make-hash-table :test #'equal)))
                    (dolist (assumption (compiled-plan-fs-assumptions compiled))
                      (unless (gethash assumption checked)
                        (setf (gethash assumption checked) t)
-                       (destructuring-bind (raw-path raw-res expected-res expected-dev-ino) assumption
+                       (destructuring-bind (raw-path raw-res expected-res expected-dev-ino expected-par)
+                           assumption
                          (let* ((cur-res
                                   (multiple-value-bind (hit found-p) (gethash raw-res res-memo)
                                     (if found-p
                                         hit
                                         (setf (gethash raw-res res-memo)
                                               (resolve-disk-resource raw-res)))))
+                                (cur-par
+                                  (multiple-value-bind (hit found-p) (gethash raw-res par-memo)
+                                    (if found-p
+                                        hit
+                                        (setf (gethash raw-res par-memo)
+                                              (resolve-parent-lexical-resource raw-res)))))
                                 (cur-dev-ino
                                   (multiple-value-bind (hit found-p) (gethash raw-path stamp-memo)
                                     (if found-p
@@ -1077,6 +1087,7 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                                           (setf (gethash raw-path stamp-memo)
                                                 (and st (cons (stamp-device st) (stamp-inode st)))))))))
                            (unless (and (equal cur-res expected-res)
+                                        (equal cur-par expected-par)
                                         (equal cur-dev-ino expected-dev-ino))
                              (error 'plan-effect-error
                                     :reason (format nil "Compiled plan filesystem alias/inode changed for ~S; recompile plan"

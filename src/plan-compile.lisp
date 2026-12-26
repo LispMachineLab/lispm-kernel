@@ -1071,8 +1071,9 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                 (when res-fn
                   (let* ((raw-res (funcall res-fn (plan-call-args leaf) "."))
                          (cached-id (cached-file-dev-inode raw-path))
-                         (dev-ino (and (consp cached-id) cached-id)))
-                    (push (list raw-path raw-res (plan-call-resource leaf) dev-ino)
+                         (dev-ino (and (consp cached-id) cached-id))
+                         (parent-res (resolve-parent-lexical-resource raw-res)))
+                    (push (list raw-path raw-res (plan-call-resource leaf) dev-ino parent-res)
                           fs-assumptions))))))))
       (make-compiled-plan
        waves
