@@ -163,11 +163,19 @@ When EXPECTED-EPOCH is non-nil, skip insertion if CACHE's epoch advanced during 
   "Return a deep copy of mutable list, string, and vector structure in DATUM."
   (clone-plan-value datum))
 
+(defun plan-call-effective-cache-key (call)
+  "Return CALL's canonical cache key, computing it lazily when CALL was resolved at runtime."
+  (or (plan-call-canonical-key call)
+      (let ((handlers (plan-call-handlers call)))
+        (list* (plan-call-op call)
+               (canonical-key-args (plan-call-args call))
+               (when handlers (list :handlers handlers))))))
+
 (defun plan-cache-lookup (cache call spec)
   "Look up CALL in CACHE without holding the mutex across `stat' syscalls.
 Returns (values VALUE HIT-P)."
   (when (op-cacheable-p spec)
-    (let ((ckey (plan-call-canonical-key call))
+    (let ((ckey (plan-call-effective-cache-key call))
           (entry nil)
           (cur-epoch 0))
       (sb-thread:with-mutex ((plan-cache-lock cache))
@@ -205,7 +213,7 @@ Returns (values VALUE HIT-P)."
   "Store VALUE for CALL in CACHE with OBSERVED-STAMP (never re-statting negative or coarse results).
 When READ-EPOCH is non-nil, skip storing if CACHE's epoch advanced since the read started."
   (when (op-cacheable-p spec)
-    (let* ((ckey (plan-call-canonical-key call))
+    (let* ((ckey (plan-call-effective-cache-key call))
            (eff (op-spec-effect spec))
            (spath (call-stamp-path call))
            (st (if stamp-supplied-p
@@ -886,8 +894,7 @@ Returns (values VALUE HANDLED-P)."
                                        (eq res-fn #'buffer-resource)))
                  (resource (if res-fn (funcall res-fn canon-args (if builtin-res-fn-p "." root)) :all)))
             (make-plan-call (plan-call-id call) (plan-call-op call) canon-args
-                            :canonical-key (list* (plan-call-op call) (canonical-key-args canon-args)
-                                                  (when handlers (list :handlers handlers)))
+                            :canonical-key nil
                             :resource resource
                             :effectful (plan-call-effectful call)
                             :handlers handlers))))))
@@ -939,6 +946,14 @@ Returns (values VALUE HANDLED-P)."
         (error 'plan-effect-error
                :reason (format nil "Custom spec for ~S (~S / ~S) requires an explicit executor"
                                op (op-spec-host spec) (op-spec-effect spec)))))
+    (when (and cache-read-active (null (plan-call-canonical-key effective)) (op-cacheable-p spec))
+      (setf effective
+            (make-plan-call (plan-call-id effective) (plan-call-op effective)
+                            (plan-call-args effective)
+                            :canonical-key (plan-call-effective-cache-key effective)
+                            :resource (plan-call-resource effective)
+                            :effectful (plan-call-effectful effective)
+                            :handlers (plan-call-handlers effective))))
     (when cache-read-active
       (multiple-value-bind (cached hit-p) (plan-cache-lookup cache effective spec)
         (when hit-p

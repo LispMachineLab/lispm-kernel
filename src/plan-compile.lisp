@@ -663,7 +663,7 @@
                           raw-resource))
             (key (list* op (canonical-key-args canon-args)
                         (when eff-handlers (list :handlers eff-handlers)))))
-       (make-plan-call (copy-seq (plan-call-id node)) op canon-args
+       (make-plan-call (clone-plan-value (plan-call-id node)) op canon-args
                        :canonical-key key
                        :resource resource
                        :lexical-resource raw-resource

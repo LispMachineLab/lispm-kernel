@@ -936,6 +936,11 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                   :reason (format nil "Plan value string exceeds ~D-byte clone budget" max-bytes)))
          (charge-shared 1 (+ 16 sb)))
        (copy-seq datum))
+      ((plan-arg-ref-p datum)
+       (make-plan-arg-ref
+        (clone-plan-value (plan-arg-ref-target-id datum)
+                          :max-nodes max-nodes :max-bytes max-bytes :max-depth max-depth)
+        (plan-arg-ref-field datum)))
       ((not (or (consp datum) (vectorp datum))) datum)
       (t
        (let ((active (make-hash-table :test #'eq))
@@ -954,6 +959,10 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                     (error 'plan-budget-error
                            :reason (format nil "Plan value nesting exceeds maximum depth ~D" max-depth)))
                   (cond
+                    ((plan-arg-ref-p x)
+                     (charge 1 32)
+                     (make-plan-arg-ref (clone-rec (plan-arg-ref-target-id x) (1+ depth))
+                                        (plan-arg-ref-field x)))
                     ((stringp x)
                      (charge 1 (+ 16 (string-storage-bytes x)))
                      (copy-seq x))
@@ -1395,7 +1404,7 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
           (error 'plan-syntax-error
                  :form val
                  :reason "REF requires a non-empty string target ID"))
-        (let ((target (copy-seq (first rest)))
+        (let ((target (clone-plan-value (first rest)))
               (tail (rest rest)))
           (cond
             ((null tail) (make-plan-arg-ref target))

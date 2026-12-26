@@ -831,36 +831,37 @@ Rejects inconsistent `(:key :call-id)' pairs and ambiguous duplicate replies."
     (let ((by-key '())
           (by-wire '()))
       (dolist (e items)
-        (when (agent-valid-plist-p e)
-          (let ((claims-cid nil)
-                (claims-other-key nil)
-                (claims-wire nil)
-                (claims-other-wire nil)
-                (has-key nil))
-            (loop for (k v) on e by #'cddr
-                  do (cond
-                       ((eq k :key)
-                        (setf has-key t)
-                        (if (equal v cid)
-                            (setf claims-cid t)
-                            (setf claims-other-key t)))
-                       ((eq k :call-id)
-                        (if (equal v wire-id)
-                            (setf claims-wire t)
-                            (setf claims-other-wire t)))))
-            (cond
-              ;; Any entry claiming this call's :key must be complete and consistent.
-              (claims-cid
-               (when (or claims-other-key claims-other-wire
-                         (not (complete-reply-p e)))
-                 (return-from agent-find-batch-reply-item nil))
-               (push e by-key))
-              ;; Any entry claiming this call's unique :call-id must not contradict :key and must be complete.
-              ((and unique-wire-p claims-wire)
-               (when (or has-key claims-other-wire
-                         (not (complete-reply-p e)))
-                 (return-from agent-find-batch-reply-item nil))
-               (push e by-wire))))))
+        (unless (agent-valid-plist-p e)
+          (return-from agent-find-batch-reply-item nil))
+        (let ((claims-cid nil)
+              (claims-other-key nil)
+              (claims-wire nil)
+              (claims-other-wire nil)
+              (has-key nil))
+          (loop for (k v) on e by #'cddr
+                do (cond
+                     ((eq k :key)
+                      (setf has-key t)
+                      (if (equal v cid)
+                          (setf claims-cid t)
+                          (setf claims-other-key t)))
+                     ((eq k :call-id)
+                      (if (equal v wire-id)
+                          (setf claims-wire t)
+                          (setf claims-other-wire t)))))
+          (cond
+            ;; Any entry claiming this call's :key must be complete and consistent.
+            (claims-cid
+             (when (or claims-other-key claims-other-wire
+                       (not (complete-reply-p e)))
+               (return-from agent-find-batch-reply-item nil))
+             (push e by-key))
+            ;; Any entry claiming this call's unique :call-id must not contradict :key and must be complete.
+            ((and unique-wire-p claims-wire)
+             (when (or has-key claims-other-wire
+                       (not (complete-reply-p e)))
+               (return-from agent-find-batch-reply-item nil))
+             (push e by-wire)))))
       (cond
         ((and by-key by-wire) nil)
         ((= (length by-key) 1) (first by-key))
