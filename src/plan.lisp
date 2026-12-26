@@ -1252,7 +1252,8 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
               (tail (rest rest)))
           (cond
             ((null tail) (make-plan-arg-ref target))
-            ((and (= (length tail) 2) (form-tag-p (first tail) "FIELD"))
+            ((and (consp tail) (consp (cdr tail)) (null (cddr tail))
+                  (form-tag-p (first tail) "FIELD"))
              (make-plan-arg-ref target (normalize-keyword (second tail))))
             (t
              (error 'plan-syntax-error

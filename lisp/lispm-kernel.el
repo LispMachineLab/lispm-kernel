@@ -265,7 +265,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
         (stop nil)
         (tokens '()))
     (while (and (< i len) (not stop))
-      (while (and (< i len) (memq (aref spec i) '(?\s ?\t ?\n ?\r)))
+      (while (and (< i len) (memq (aref spec i) '(?\s ?\t ?\n ?\r ?\v ?\f)))
         (setq i (1+ i)))
       (cond
        ((>= i len) nil)
@@ -279,7 +279,7 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
               (quoted-seen nil)
               (tok-done nil))
           (while (and (< i len) (not stop) (not tok-done)
-                      (or quote-ch (not (memq (aref spec i) '(?\s ?\t ?\n ?\r)))))
+                      (or quote-ch (not (memq (aref spec i) '(?\s ?\t ?\n ?\r ?\v ?\f)))))
             (let ((ch (aref spec i)))
               (cond
                ((and (eq quote-ch ?') (eq ch ?\\) (< (1+ i) len)

@@ -1170,7 +1170,8 @@ Returns (values VALUE HANDLED-P)."
 (defun execute-plan (plan-or-sexp &key (root "." root-supplied-p)
                                        (registry *default-op-registry* registry-supplied-p)
                                        (cache *kernel-plan-cache*) (use-cache t)
-                                       executors (strict-par nil) (threads 4) max-bytes)
+                                       executors (strict-par nil) (threads 4)
+                                       (max-bytes *plan-max-wire-bytes*))
   "Compile (if needed) and execute PLAN-OR-SEXP across `lispm-kernel' parallel waves.
 Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :stats ...)."
   (let* ((executors (normalize-executors-table executors))
@@ -1254,6 +1255,7 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
       (let* ((id (plan-ref-id ref))
              (target (plan-ref-target-id ref))
              (val (gethash target by-id)))
+        (record-exec-bytes ctx val)
         (setf (gethash id by-id) val)
         (push id ordered-ids)))
     (let* ((results (loop for id in (nreverse ordered-ids)
