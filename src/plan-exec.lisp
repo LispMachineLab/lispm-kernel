@@ -1246,9 +1246,10 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
       (if (and (stringp root) (plusp (length root)))
           root
           (error 'plan-validation-error
-                 :reason (format nil "Invalid :root ~S; expected non-empty string" root)))))
+                 :reason (format nil "Invalid :root ~A; expected non-empty string"
+                                 (format-diagnostic-value root))))))
 
-(define-job (plan-compile :class :cpu) (input)
+(define-job (plan-compile :class :io) (input)
   "Type-check, effect-check, canonicalize, deduplicate, fuse, and wave-schedule `:plan'.
 Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMENTAL_PLAN=1')."
   (unless *experimental-plan*

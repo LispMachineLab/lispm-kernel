@@ -25,6 +25,46 @@
 
 (in-package #:lispm-kernel/plan)
 
+(defun format-diagnostic-value (val &optional (max-chars 200))
+  "Format VAL into a bounded single-line string without allocating unbounded nested text."
+  (labels ((bound-val (x depth)
+             (cond
+               ((stringp x)
+                (let ((cap (if (zerop depth) max-chars 48)))
+                  (if (> (length x) cap)
+                      (format nil "~A... (~D chars)" (subseq x 0 cap) (length x))
+                      x)))
+               ((>= depth 4) '|...|)
+               ((consp x)
+                (loop for cell = x then (cdr cell)
+                      for n from 0
+                      while (consp cell)
+                      if (>= n 8)
+                        collect '|...| into acc and do (return acc)
+                      else
+                        collect (bound-val (car cell) (1+ depth)) into acc
+                      finally (return (if cell
+                                          (nconc acc (bound-val cell (1+ depth)))
+                                          acc))))
+               ((and (vectorp x) (not (stringp x)))
+                (let* ((len (length x))
+                       (take (min len 8))
+                       (out (make-array (if (> len 8) 9 take))))
+                  (dotimes (i take)
+                    (setf (aref out i) (bound-val (aref x i) (1+ depth))))
+                  (when (> len 8)
+                    (setf (aref out 8) '|...|))
+                  out))
+               (t x))))
+    (let* ((*print-length* 8)
+           (*print-level* 4)
+           (*print-pretty* nil)
+           (*print-lines* 1)
+           (s (format nil "~S" (bound-val val 0))))
+      (if (> (length s) (+ max-chars 32))
+          (concatenate 'string (subseq s 0 (+ max-chars 29)) "...")
+          s))))
+
 ;;;; Structured conditions
 
 (define-condition plan-error (error)
@@ -36,8 +76,9 @@
 (define-condition plan-syntax-error (plan-error)
   ((form :initarg :form :initform nil :reader plan-syntax-error-form))
   (:report (lambda (c stream)
-             (format stream "Plan syntax error: ~A (form: ~S)"
-                     (plan-error-reason c) (plan-syntax-error-form c))))
+             (format stream "Plan syntax error: ~A (form: ~A)"
+                     (plan-error-reason c)
+                     (format-diagnostic-value (plan-syntax-error-form c)))))
   (:documentation "Signaled when a surface S-expression is not a valid Plan IR form."))
 
 (define-condition plan-type-error (plan-error)
@@ -968,7 +1009,8 @@ When COLLAPSE-DOTDOT is nil, preserve `..' segments so OS symlink traversal is n
 When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host once."
   (when (tramp-qualified-path-p raw)
     (error 'plan-validation-error
-           :reason (format nil "Unresolved TRAMP-qualified path ~S is not a local path" raw)))
+           :reason (format nil "Unresolved TRAMP-qualified path ~A is not a local path"
+                           (format-diagnostic-value raw))))
   (when (and (stringp raw) (> (utf8-byte-length raw *plan-max-path-bytes*) *plan-max-path-bytes*))
     (error 'plan-validation-error
            :reason (format nil "Path exceeds ~D-byte limit" *plan-max-path-bytes*)))

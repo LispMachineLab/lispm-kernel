@@ -1063,25 +1063,28 @@ ensuring conflicts with both filesystem writes and editor buffer writes.")
 (defun agent-plan-tool-waves (calls invalid root &optional unsaved-files editor-mutated-p)
   "Partition CALLS into conflict-free waves and attach idempotent dedup dependents.
 Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entries."
-  (when (> (length calls) *agent-max-planned-calls*)
-    ;; Fall back to sequential single-call waves so ordering barriers are preserved in O(N).
-    (return-from agent-plan-tool-waves
-      (mapcar (lambda (c)
-                (list (cons c (and (member (agent-call-wire-id c) invalid :test #'string=) t))))
-              calls)))
-  (let ((*agent-canon-cache* (make-hash-table :test #'equal))
-        (waves (make-array 0 :adjustable t :fill-pointer 0))
-        (seen (make-hash-table :test #'equal))
-        (volatile-memo (make-hash-table :test #'equal))
-        (saw-barrier nil))
-    (flet ((memo-volatile-p (p)
-             (multiple-value-bind (cached found) (gethash p volatile-memo)
-               (if found
-                   cached
-                   (setf (gethash p volatile-memo)
-                         (and (lispm-kernel/plan:volatile-pseudo-path-p p) t))))))
-      (dolist (call calls)
-        (let ((inv-p (and (member (agent-call-wire-id call) invalid :test #'string=) t)))
+  (let ((invalid-set (make-hash-table :test #'equal)))
+    (dolist (id invalid)
+      (setf (gethash id invalid-set) t))
+    (when (> (length calls) *agent-max-planned-calls*)
+      ;; Fall back to sequential single-call waves so ordering barriers are preserved in O(N).
+      (return-from agent-plan-tool-waves
+        (mapcar (lambda (c)
+                  (list (cons c (and (gethash (agent-call-wire-id c) invalid-set) t))))
+                calls)))
+    (let ((*agent-canon-cache* (make-hash-table :test #'equal))
+          (waves (make-array 0 :adjustable t :fill-pointer 0))
+          (seen (make-hash-table :test #'equal))
+          (volatile-memo (make-hash-table :test #'equal))
+          (saw-barrier nil))
+      (flet ((memo-volatile-p (p)
+               (multiple-value-bind (cached found) (gethash p volatile-memo)
+                 (if found
+                     cached
+                     (setf (gethash p volatile-memo)
+                           (and (lispm-kernel/plan:volatile-pseudo-path-p p) t))))))
+        (dolist (call calls)
+          (let ((inv-p (and (gethash (agent-call-wire-id call) invalid-set) t)))
           (if (or inv-p (eq (agent-call-approval call) :deny))
               (if (plusp (length waves))
                   (push (list call nil nil inv-p) (aref waves 0))
@@ -1146,5 +1149,5 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
                         (if (< target-wave (length waves))
                             (push (list call proxy spec nil) (aref waves target-wave))
                             (vector-push-extend (list (list call proxy spec nil)) waves)))))))))))
-    (loop for w across waves
-          collect (mapcar (lambda (e) (cons (first e) (fourth e))) (nreverse w)))))
+      (loop for w across waves
+            collect (mapcar (lambda (e) (cons (first e) (fourth e))) (nreverse w))))))
