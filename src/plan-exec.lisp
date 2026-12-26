@@ -39,50 +39,6 @@
 (defparameter *plan-max-wire-bytes* (* 3 1024 1024)
   "Aggregate byte budget for `:plan-run' wire payloads before scheduler serialization.")
 
-(defun estimate-string-wire-bytes (str limit)
-  "Return encoded UTF-8 wire byte length of STR matching `write-string-datum', stopping once > LIMIT."
-  (wire-string-byte-length str limit))
-
-(defun estimate-datum-bytes (datum limit)
-  "Return approximate serialized wire byte size of DATUM, stopping once > LIMIT.
-Traverses proper list tails iteratively at the same nesting depth."
-  (let ((total 0))
-    (labels ((walk (x depth)
-               (when (> total limit)
-                 (return-from estimate-datum-bytes total))
-               (when (> depth 64)
-                 (incf total (1+ limit))
-                 (return-from estimate-datum-bytes total))
-               (cond
-                 ((stringp x)
-                  (incf total (estimate-string-wire-bytes x (- limit total))))
-                 ((symbolp x)
-                  (incf total (+ 2 (estimate-string-wire-bytes (symbol-name x) (- limit total)))))
-                 ((integerp x)
-                  (incf total (+ 2 (ceiling (max 1 (integer-length x)) 3))))
-                 ((numberp x) (incf total 24))
-                 ((consp x)
-                  (incf total 2)
-                  (loop for cell = x then (cdr cell)
-                        while (consp cell)
-                        do (walk (car cell) (1+ depth))
-                           (incf total 1)
-                           (when (> total limit)
-                             (return-from estimate-datum-bytes total))
-                        finally (when cell
-                                  (incf total 3)
-                                  (walk cell (1+ depth)))))
-                 ((vectorp x)
-                  (incf total 4)
-                  (loop for elem across x
-                        do (walk elem (1+ depth))
-                           (incf total 1)
-                           (when (> total limit)
-                             (return-from estimate-datum-bytes total))))
-                 (t (incf total 64)))))
-      (walk datum 0)
-      total)))
-
 (defstruct (cache-entry (:constructor make-cache-entry (value stamp epoch &optional (bytes 64)))
                         (:copier nil))
   "One cached result validated by file STAMP or global EPOCH."

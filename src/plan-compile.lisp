@@ -1108,13 +1108,17 @@ Signals `plan-type-error' if the combined graph contains a cycle."
   (etypecase item
     (plan-call
      (let ((id (plan-call-id item))
+           (op (plan-call-op item))
            (handlers (plan-call-handlers item)))
        (when charge-fn
-         (funcall charge-fn (+ 40 (wire-string-byte-length id) (* 24 (length handlers)))))
+         (funcall charge-fn (+ 48
+                               (length (symbol-name op))
+                               (wire-string-byte-length id)
+                               (* 24 (length handlers)))))
        (append
         (list :kind (if (plan-call-effectful item) :perform :call)
               :id (copy-seq id)
-              :op (plan-call-op item)
+              :op op
               :args (wire-safe-args (plan-call-args item) charge-fn)
               :resource (wire-safe-value (plan-call-resource item) charge-fn))
         (when handlers
@@ -1162,22 +1166,27 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                          (wire-string-byte-length (compiled-plan-root plan))
                          (* 16 (length (compiled-plan-effect-row plan)))
                          (* 16 (length (compiled-plan-stats plan))))))
-    (list :root (copy-seq (compiled-plan-root plan))
-          :effect-row (copy-list (compiled-plan-effect-row plan))
-          :stats (copy-list (compiled-plan-stats plan))
-          :refs (mapcar (lambda (r)
-                          (let ((id (plan-ref-id r))
-                                (tid (plan-ref-target-id r)))
-                            (when charge
-                              (funcall charge (+ 24
-                                                 (wire-string-byte-length id)
-                                                 (wire-string-byte-length tid))))
-                            (list :id (copy-seq id)
-                                  :target-id (copy-seq tid))))
-                        (compiled-plan-refs plan))
-          :waves (mapcar (lambda (w)
-                           (when charge (funcall charge 24))
-                           (list :index (plan-wave-index w)
-                                 :items (mapcar (lambda (it) (plan-item-to-sexp it charge))
-                                                (plan-wave-items w))))
-                         (compiled-plan-waves plan)))))
+    (let ((payload
+            (list :root (copy-seq (compiled-plan-root plan))
+                  :effect-row (copy-list (compiled-plan-effect-row plan))
+                  :stats (copy-list (compiled-plan-stats plan))
+                  :refs (mapcar (lambda (r)
+                                  (let ((id (plan-ref-id r))
+                                        (tid (plan-ref-target-id r)))
+                                    (when charge
+                                      (funcall charge (+ 24
+                                                         (wire-string-byte-length id)
+                                                         (wire-string-byte-length tid))))
+                                    (list :id (copy-seq id)
+                                          :target-id (copy-seq tid))))
+                                (compiled-plan-refs plan))
+                  :waves (mapcar (lambda (w)
+                                   (when charge (funcall charge 24))
+                                   (list :index (plan-wave-index w)
+                                         :items (mapcar (lambda (it) (plan-item-to-sexp it charge))
+                                                        (plan-wave-items w))))
+                                 (compiled-plan-waves plan)))))
+      (when (and max-bytes (> (estimate-datum-bytes payload max-bytes) max-bytes))
+        (error 'plan-budget-error
+               :reason (format nil "Compiled plan response exceeds ~D-byte wire budget" max-bytes)))
+      payload)))

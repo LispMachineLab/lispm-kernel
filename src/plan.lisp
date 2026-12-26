@@ -307,6 +307,29 @@ Returns `:dangling' when PATH or an ancestor is a dangling symlink or exceeds 32
            (if (eq resolved :dangling) :all (list :prefix resolved))))
         (t res)))
 
+(defun resolve-parent-lexical-path (path)
+  "Resolve PATH's parent directory on disk while preserving its original final component."
+  (let* ((trimmed (string-right-trim "/" path))
+         (slash (position #\/ trimmed :from-end t)))
+    (if (null slash)
+        path
+        (let* ((parent (if (zerop slash) "/" (subseq trimmed 0 slash)))
+               (base (subseq trimmed (1+ slash)))
+               (resolved-parent (resolve-disk-path-with-ancestor parent)))
+          (if (not (stringp resolved-parent))
+              :all
+              (if (string= resolved-parent "/")
+                  (concatenate 'string "/" base)
+                  (concatenate 'string (string-right-trim "/" resolved-parent) "/" base)))))))
+
+(defun resolve-parent-lexical-resource (res)
+  "Resolve parent directories in filesystem resource RES while keeping the final entry name."
+  (cond ((stringp res) (resolve-parent-lexical-path res))
+        ((and (consp res) (eq (car res) :prefix) (stringp (cadr res)))
+         (let ((rp (resolve-parent-lexical-path (cadr res))))
+           (if (eq rp :all) :all (list :prefix rp))))
+        (t res)))
+
 (defun cached-file-dev-inode (path)
   "Return `(DEV . INODE)' for existing PATH or `:missing', using `*plan-fs-id-cache*' when bound."
   (if *plan-fs-id-cache*
@@ -598,13 +621,15 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
                 (lex-a (or (plan-call-lexical-resource call-a) (plan-call-resource call-a)))
                 (lex-b (or (plan-call-lexical-resource call-b) (plan-call-resource call-b))))
            (if disk-p
-               (or (resources-overlap-p (plan-call-resource call-a)
-                                        (plan-call-resource call-b)
-                                        :check-disk t
-                                        :fs-p is-fs)
-                   (resources-overlap-p lex-a lex-b
-                                        :check-disk nil
-                                        :fs-p is-fs))
+               (let ((res-a (plan-call-resource call-a))
+                     (res-b (plan-call-resource call-b))
+                     (par-a (resolve-parent-lexical-resource lex-a))
+                     (par-b (resolve-parent-lexical-resource lex-b)))
+                 (or (resources-overlap-p res-a res-b :check-disk t :fs-p is-fs)
+                     (resources-overlap-p lex-a lex-b :check-disk nil :fs-p is-fs)
+                     (resources-overlap-p par-a par-b :check-disk nil :fs-p is-fs)
+                     (resources-overlap-p par-a res-b :check-disk nil :fs-p is-fs)
+                     (resources-overlap-p res-a par-b :check-disk nil :fs-p is-fs)))
                (resources-overlap-p lex-a lex-b
                                     :check-disk nil
                                     :fs-p is-fs)))))))
@@ -666,6 +691,50 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
              (when (and limit (> bytes limit))
                (return-from wire-string-byte-length bytes)))
     bytes))
+
+(defun estimate-string-wire-bytes (str limit)
+  "Return encoded UTF-8 wire byte length of STR matching `write-string-datum', stopping once > LIMIT."
+  (wire-string-byte-length str limit))
+
+(defun estimate-datum-bytes (datum limit)
+  "Return approximate serialized wire byte size of DATUM, stopping once > LIMIT.
+Traverses proper list tails iteratively at the same nesting depth."
+  (let ((total 0))
+    (labels ((walk (x depth)
+               (when (> total limit)
+                 (return-from estimate-datum-bytes total))
+               (when (> depth 64)
+                 (incf total (1+ limit))
+                 (return-from estimate-datum-bytes total))
+               (cond
+                 ((stringp x)
+                  (incf total (wire-string-byte-length x (- limit total))))
+                 ((symbolp x)
+                  (incf total (+ 2 (wire-string-byte-length (symbol-name x) (- limit total)))))
+                 ((integerp x)
+                  (incf total (+ 2 (ceiling (max 1 (integer-length x)) 3))))
+                 ((numberp x) (incf total 24))
+                 ((consp x)
+                  (incf total 2)
+                  (loop for cell = x then (cdr cell)
+                        while (consp cell)
+                        do (walk (car cell) (1+ depth))
+                           (incf total 1)
+                           (when (> total limit)
+                             (return-from estimate-datum-bytes total))
+                        finally (when cell
+                                  (incf total 3)
+                                  (walk cell (1+ depth)))))
+                 ((vectorp x)
+                  (incf total 4)
+                  (loop for elem across x
+                        do (walk elem (1+ depth))
+                           (incf total 1)
+                           (when (> total limit)
+                             (return-from estimate-datum-bytes total))))
+                 (t (incf total 64)))))
+      (walk datum 0)
+      total)))
 
 (defun tramp-qualified-path-p (path)
   "Return true when PATH looks like an unresolved Emacs TRAMP path (`/method:host:local')."

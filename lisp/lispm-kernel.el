@@ -526,20 +526,27 @@ nil for this computer).  Its standard error goes to the buffer
                         ((consp program) program)
                         ((stringp program) (list program))
                         (t nil)))
-         (inline-shell (and lispm-kernel-experimental-plan
-                            (null host)
-                            (lispm-kernel--shell-inline-command-p base-command)))
-         (env-inline-shell (and inline-shell
-                                (consp base-command)
-                                (stringp (car base-command))
-                                (equal (file-name-nondirectory (car base-command)) "env")))
-         (env-res (and env-inline-shell (lispm-kernel--inject-env-plan base-command)))
+         (direct-kernel
+          (and (consp base-command)
+               (stringp (car base-command))
+               (string-match-p
+                "\\`lispm-kernel\\(?:-\\(?:arm64\\|aarch64\\|x86_64\\|amd64\\)-\\(?:[a-z0-9_]+-\\)?\\(?:darwin\\|linux\\|windows\\)\\(?:-[a-z0-9_]+\\)?\\)?\\(?:\\.exe\\)?\\'"
+                (file-name-nondirectory (car base-command)))))
+         (wrapper-launch (and lispm-kernel-experimental-plan
+                              (null host)
+                              (or (not direct-kernel)
+                                  (lispm-kernel--shell-inline-command-p base-command))))
+         (env-wrapper (and wrapper-launch
+                           (consp base-command)
+                           (stringp (car base-command))
+                           (equal (file-name-nondirectory (car base-command)) "env")))
+         (env-res (and env-wrapper (lispm-kernel--inject-env-plan base-command)))
          (env-injected (and env-res (cdr env-res)))
          (command (cond
                    (env-injected (car env-res))
                    ((and lispm-kernel-experimental-plan
                          (null host)
-                         (not inline-shell)
+                         (not wrapper-launch)
                          (consp base-command)
                          (cl-every #'stringp base-command)
                          (not (member "--experimental-plan" base-command)))
@@ -557,7 +564,7 @@ nil for this computer).  Its standard error goes to the buffer
     (let* ((runtime (lispm-kernel--make-runtime :program program :host host))
            (default-directory (expand-file-name "~/"))
            (process-environment
-            (if (and inline-shell (not env-injected))
+            (if (and wrapper-launch (not env-injected))
                 (cons "LISPM_KERNEL_EXPERIMENTAL_PLAN=1" process-environment)
               process-environment))
            (buffer (get-buffer-create (if host (format " *lispm-kernel %s*" host) " *lispm-kernel*")))
