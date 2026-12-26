@@ -798,13 +798,18 @@ Signals `plan-type-error' if the combined graph contains a cycle."
          (check-combined-dag-cycles (plan-fallback-backup it))))))
   nil)
 
+(defun call-fs-topology-barrier-p (call spec)
+  "Return true when CALL is an unhandled `:world' or `:write-fs' barrier."
+  (when spec
+    (let ((eff (op-spec-effect spec)))
+      (and (or (effect-barrier-p eff)
+               (eq eff :write-fs))
+           (not (find eff (plan-call-handlers call) :key #'first :test #'eq))))))
+
 (defun item-has-unhandled-world-p (item registry)
-  "Return true when ITEM contains an unhandled `:world' barrier leaf call."
+  "Return true when ITEM contains an unhandled `:world' or `:write-fs' barrier leaf call."
   (some (lambda (leaf)
-          (let ((spec (find-op-spec (plan-call-op leaf) registry)))
-            (and spec
-                 (effect-barrier-p (op-spec-effect spec))
-                 (not (find :world (plan-call-handlers leaf) :key #'first :test #'eq)))))
+          (call-fs-topology-barrier-p leaf (find-op-spec (plan-call-op leaf) registry)))
         (item-leaf-calls item)))
 
 (defun item-fs-access-flags (item registry)
@@ -1042,8 +1047,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                   ;; Conservatively invalidate CSE bindings for any mutating leaf inside wrapper.
                   (dolist (leaf leaves)
                     (let ((lspec (find-op-spec (plan-call-op leaf) registry)))
-                      (when (and (effect-barrier-p (op-spec-effect lspec))
-                                 (not (find :world (plan-call-handlers leaf) :key #'first :test #'eq)))
+                      (when (call-fs-topology-barrier-p leaf lspec)
                         (setf wave-has-world t))
                       (invalidate-seen-for-call seen leaf lspec)))
                   (push compiled-item kept))
@@ -1076,8 +1080,7 @@ Signals `plan-type-error' if the combined graph contains a cycle."
                                                ckey)
                                 refs))
                         (progn
-                          (when (and (effect-barrier-p eff)
-                                     (not (find :world (plan-call-handlers item) :key #'first :test #'eq)))
+                          (when (call-fs-topology-barrier-p item spec)
                             (setf wave-has-world t))
                           (invalidate-seen-for-call seen item spec)
                           (when can-cse
