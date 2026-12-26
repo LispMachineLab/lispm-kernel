@@ -897,11 +897,15 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
 (defparameter *plan-max-clone-bytes* (* 16 1024 1024)
   "Maximum approximate bytes copied in a single `clone-plan-value' call.")
 
+(defparameter *plan-max-clone-depth* 64
+  "Maximum nesting depth allowed in `clone-plan-value' (aligned with wire depth limit).")
+
 (defun clone-plan-value (datum &key (max-nodes *plan-max-clone-nodes*)
-                                    (max-bytes *plan-max-clone-bytes*))
+                                    (max-bytes *plan-max-clone-bytes*)
+                                    (max-depth *plan-max-clone-depth*))
   "Return a deep copy of mutable list, string, and vector structure in DATUM.
 Signals `plan-syntax-error' on circular lists or vectors, and `plan-budget-error'
-when expanding shared structure exceeds MAX-NODES or MAX-BYTES.
+when expanding shared structure exceeds MAX-NODES, MAX-BYTES, or MAX-DEPTH.
 Traverses list tails iteratively so flat lists do not consume stack proportional to length."
   (cond
     ((stringp datum)
@@ -921,7 +925,10 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                             (and max-bytes (> bytes max-bytes)))
                     (error 'plan-budget-error
                            :reason "Plan value expansion exceeds maximum clone budget")))
-                (clone-rec (x)
+                (clone-rec (x depth)
+                  (when (and max-depth (> depth max-depth))
+                    (error 'plan-budget-error
+                           :reason (format nil "Plan value nesting exceeds maximum depth ~D" max-depth)))
                   (cond
                     ((stringp x)
                      (charge 1 (+ 16 (length x)))
@@ -937,7 +944,7 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                        (unwind-protect
                             (let ((out (make-array n)))
                               (dotimes (i n out)
-                                (setf (aref out i) (clone-rec (aref x i)))))
+                                (setf (aref out i) (clone-rec (aref x i) (1+ depth)))))
                          (remhash x active))))
                     ((consp x)
                      (let ((visited-cells '()))
@@ -950,7 +957,7 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                               (charge 1 16)
                               (setf (gethash x active) t)
                               (push x visited-cells)
-                              (let* ((head (cons (clone-rec (car x)) nil))
+                              (let* ((head (cons (clone-rec (car x) (1+ depth)) nil))
                                      (tail head)
                                      (cur (cdr x)))
                                 (loop while (consp cur)
@@ -961,17 +968,17 @@ Traverses list tails iteratively so flat lists do not consume stack proportional
                                          (charge 1 16)
                                          (setf (gethash cur active) t)
                                          (push cur visited-cells)
-                                         (let ((cell (cons (clone-rec (car cur)) nil)))
+                                         (let ((cell (cons (clone-rec (car cur) (1+ depth)) nil)))
                                            (setf (cdr tail) cell
                                                  tail cell
                                                  cur (cdr cur))))
                                 (when cur
-                                  (setf (cdr tail) (clone-rec cur)))
+                                  (setf (cdr tail) (clone-rec cur (1+ depth))))
                                 head))
                          (dolist (c visited-cells)
                            (remhash c active)))))
                     (t x))))
-         (clone-rec datum))))))
+         (clone-rec datum 0))))))
 
 (defun utf8-byte-length (str &optional limit)
   "Return UTF-8 encoded byte length of STR, stopping early once exceeding LIMIT."

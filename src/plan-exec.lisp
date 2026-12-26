@@ -794,16 +794,17 @@ Returns (values VALUE HANDLED-P)."
         tbl)))
 
 (defun lookup-plist-field (ctx val fld)
-  "Return (values VALUE FOUND-P VALID-PLIST-P) for FLD in VAL, caching per-branch index on CTX."
-  (let ((idx (if ctx
-                 (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
-                   (multiple-value-bind (hit found-p)
-                       (gethash val (plan-exec-ctx-plist-indexes ctx))
-                     (if found-p
-                         hit
-                         (setf (gethash val (plan-exec-ctx-plist-indexes ctx))
-                               (build-plist-field-index val)))))
-                 (build-plist-field-index val))))
+  "Return (values VALUE FOUND-P VALID-PLIST-P) for FLD in VAL, caching per-branch index on CTX's budget owner."
+  (let* ((owner (and ctx (or (plan-exec-ctx-budget-owner ctx) ctx)))
+         (idx (if owner
+                  (sb-thread:with-mutex ((plan-exec-ctx-lock owner))
+                    (multiple-value-bind (hit found-p)
+                        (gethash val (plan-exec-ctx-plist-indexes owner))
+                      (if found-p
+                          hit
+                          (setf (gethash val (plan-exec-ctx-plist-indexes owner))
+                                (build-plist-field-index val)))))
+                  (build-plist-field-index val))))
     (if (eq idx :invalid)
         (values nil nil nil)
         (multiple-value-bind (v found-p) (gethash fld idx)
