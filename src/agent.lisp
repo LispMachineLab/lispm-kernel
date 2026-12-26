@@ -841,8 +841,8 @@ Rejects inconsistent `(:key :call-id)' pairs and ambiguous duplicate replies."
                   (if (and has-cid (not (equal (getf e :call-id) wire-id)))
                       (return-from agent-find-batch-reply-item nil)
                       (push e by-key)))
-                 ((and has-cid (equal (getf e :call-id) wire-id))
-                  ;; Contradictory reply claims this call's :call-id under a different :key.
+                 ((and unique-wire-p has-cid (equal (getf e :call-id) wire-id))
+                  ;; Contradictory reply claims this call's unique :call-id under a different :key.
                   (return-from agent-find-batch-reply-item nil))))
               ((and unique-wire-p has-cid (equal (getf e :call-id) wire-id))
                (push e by-wire))))))
