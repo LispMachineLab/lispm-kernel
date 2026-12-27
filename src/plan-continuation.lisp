@@ -830,17 +830,32 @@ and never mixed into committed `:staged-patches'."
                                (ctx-snap (snapshot-exec-ctx ctx))
                                (stat-owner (or (plan-exec-ctx-overlay-owner ctx) ctx))
                                (frame-bytes
-                                 (let ((sum (+ 4096
-                                               (plan-exec-ctx-acc-bytes ctx)
-                                               (plan-exec-ctx-observation-bytes ctx)
-                                               (estimate-datum-bytes requests *plan-max-resident-bytes*))))
-                                   (dolist (f rest-frames sum)
-                                     (cond
-                                       ((and (fallback-frame-p f) (fallback-frame-parent-ctx-snapshot f))
-                                        (incf sum (getf (fallback-frame-parent-ctx-snapshot f) :acc-bytes 0)))
-                                       ((and (splice-exit-frame-p f) (splice-exit-frame-parent-ctx f))
-                                        (incf sum (+ (plan-exec-ctx-acc-bytes (splice-exit-frame-parent-ctx f))
-                                                     (plan-exec-ctx-observation-bytes (splice-exit-frame-parent-ctx f)))))))))
+                                 (let* ((cap *plan-max-resident-bytes*)
+                                        (sum (+ 4096
+                                                (plan-exec-ctx-acc-bytes ctx)
+                                                (plan-exec-ctx-observation-bytes ctx)
+                                                (estimate-datum-bytes requests cap)
+                                                (if source-sexp (estimate-datum-bytes source-sexp cap) 0)))
+                                        (seen-tables (make-hash-table :test #'eq)))
+                                   (flet ((charge-table (tbl)
+                                            (when (and tbl (not (gethash tbl seen-tables)))
+                                              (setf (gethash tbl seen-tables) t)
+                                              (maphash (lambda (k v)
+                                                         (incf sum (+ (if (stringp k) (length k) 16)
+                                                                      (estimate-datum-bytes v cap))))
+                                                       tbl))))
+                                     (charge-table by-id)
+                                     (dolist (f rest-frames sum)
+                                       (cond
+                                         ((waves-frame-p f)
+                                          (charge-table (waves-frame-by-id f)))
+                                         ((and (fallback-frame-p f) (fallback-frame-parent-ctx-snapshot f))
+                                          (incf sum (getf (fallback-frame-parent-ctx-snapshot f) :acc-bytes 0))
+                                          (charge-table (fallback-frame-parent-by-id f)))
+                                         ((and (splice-exit-frame-p f) (splice-exit-frame-parent-ctx f))
+                                          (incf sum (+ (plan-exec-ctx-acc-bytes (splice-exit-frame-parent-ctx f))
+                                                       (plan-exec-ctx-observation-bytes (splice-exit-frame-parent-ctx f))))
+                                          (charge-table (splice-exit-frame-parent-by-id f))))))))
                                (est-bytes frame-bytes)
                                (cont (%make-resident-continuation
                                       :handle handle

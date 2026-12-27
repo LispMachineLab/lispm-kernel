@@ -541,8 +541,10 @@ exceeding MAX-FILE-SIZE are skipped safely."
       (values (walk-dir norm-root) stats))))
 
 (defun snapshot-commit (store root &key parents message ref ignore
-                                        (max-file-size *default-max-file-size*))
+                                        (max-file-size *default-max-file-size*)
+                                        require-zero-skips)
   "Snapshot ROOT and create a Commit DAG node anchored on current `.git/HEAD'.
+When REQUIRE-ZERO-SKIPS is non-nil, refuse to create or publish REF if any file was skipped.
 Return a plist `(:commit OID :tree TREE-OID :git-head HEAD :git-head-changed BOOL :stats STATS)'."
   (let* ((git-head (read-git-head root))
          (parent-head (when parents
@@ -550,6 +552,9 @@ Return a plist `(:commit OID :tree TREE-OID :git-head HEAD :git-head-changed BOO
          (head-changed (and parent-head git-head (string/= parent-head git-head))))
     (multiple-value-bind (tree-oid stats)
         (snapshot-directory store root :ignore ignore :max-file-size max-file-size)
+      (when (and require-zero-skips (plusp (getf stats :skipped 0)))
+        (error "Merkle snapshot skipped ~D file(s); refusing to publish ref ~S"
+               (getf stats :skipped 0) ref))
       (let ((commit (create-commit store tree-oid
                                    :parents parents
                                    :git-head git-head

@@ -49,7 +49,7 @@
 
 (define-job (merkle-commit :class :io) (input)
   "Snapshot :ROOT and create an immutable Commit DAG node in :STORE."
-  (destructuring-bind (&key store root parents message ref ignore max-file-size) input
+  (destructuring-bind (&key store root parents message ref ignore max-file-size require-zero-skips) input
     (with-merkle-job (st store)
       (unless (stringp root)
         (job-error "merkle-commit requires :root"))
@@ -58,7 +58,8 @@
                        :message message
                        :ref ref
                        :ignore ignore
-                       :max-file-size (or max-file-size *default-max-file-size*)))))
+                       :max-file-size (or max-file-size *default-max-file-size*)
+                       :require-zero-skips (and require-zero-skips t)))))
 
 (define-job (merkle-materialize :class :io) (input)
   "Materialize :COMMIT or :TREE from :STORE into :TARGET-DIR."

@@ -566,9 +566,11 @@
           (write-string "par-v2-modified-in-place" out))
         (signals lispm-kernel/plan:plan-snapshot-stale-error
           (lispm-kernel/plan:resume-plan (getf susp :handle) '((:id "ask" :value "ok"))))))
-    ;; K5: Single resident exceeding *plan-max-resident-bytes* is rejected fail-closed
-    (let ((lispm-kernel/plan::*plan-max-resident-bytes* 128))
+    ;; K5: Single resident exceeding *plan-max-resident-bytes* (including source literal / :max-bytes nil) rejected
+    (let ((lispm-kernel/plan::*plan-max-resident-bytes* 8192)
+          (big-str (make-string 16384 :initial-element #\A)))
       (signals lispm-kernel/plan:plan-budget-error
         (lispm-kernel/plan:execute-plan
-         '(:perform :llm-complete :id "big" :prompt "exceed tiny resident cap")
-         :root dir :sandbox :interactive :allow-suspend t)))))
+         `(:seq (:call :echo :id "p" :value ,big-str)
+                (:perform :llm-complete :id "ask" :prompt "exceed resident cap"))
+         :root dir :max-bytes nil :sandbox :interactive :allow-suspend t)))))
