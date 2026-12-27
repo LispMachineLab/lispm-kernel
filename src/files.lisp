@@ -183,11 +183,11 @@
 
 (defun chmod-if-unix (path mode)
   "Apply POSIX MODE to PATH on Unix hosts; no-op on Windows."
+  #-unix (declare (ignore path mode))
   #+unix
   (handler-case (sb-posix:chmod path mode)
     (sb-posix:syscall-error () nil))
-  #-unix
-  (locally (declare (ignore path mode)) nil))
+  #-unix nil)
 
 (defun unlink-file-quietly (path)
   "Remove file PATH if present, ignoring missing or syscall errors."
@@ -209,18 +209,18 @@
 
 (defun readlink-path (path)
   "Return the symlink target of PATH on Unix, or nil."
+  #-unix (declare (ignore path))
   #+unix
   (ignore-errors (sb-posix:readlink path))
-  #-unix
-  (locally (declare (ignore path)) nil))
+  #-unix nil)
 
 (defun file-executable-p (path)
   "Return true when PATH has the owner-execute bit set on Unix."
+  #-unix (declare (ignore path))
   #+unix
   (handler-case (plusp (logand #o100 (sb-posix:stat-mode (sb-posix:lstat path))))
     (sb-posix:syscall-error () nil))
-  #-unix
-  (locally (declare (ignore path)) nil))
+  #-unix nil)
 
 #+win32
 (sb-alien:define-alien-routine ("MoveFileExW" %win32-move-file-ex-w) sb-alien:int

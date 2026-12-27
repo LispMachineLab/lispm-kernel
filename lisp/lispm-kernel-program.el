@@ -59,6 +59,8 @@
 (require 'subr-x)
 (require 'lispm-kernel)
 
+(declare-function zlib-decompress-region "decompress.c" (start end &optional allow-partial))
+
 (define-error 'lispm-kernel-program-error "LispM kernel program error" 'lispm-kernel-error)
 
 (defcustom lispm-kernel-program-source 'download
