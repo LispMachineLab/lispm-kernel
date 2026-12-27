@@ -84,16 +84,8 @@
 ;;;; Path and ref predicates
 
 (defun trim-trailing-slash (path)
-  "Return PATH without trailing slashes (preserving root \"/\")."
-  (let ((trimmed (string-right-trim "/" path)))
-    (if (zerop (length trimmed)) "/" trimmed)))
-
-(defun join-path (base rel)
-  "Join native namestring BASE and relative segment REL."
-  (let ((b (trim-trailing-slash base)))
-    (if (string= b "/")
-        (concatenate 'string "/" rel)
-        (concatenate 'string b "/" rel))))
+  "Return PATH without trailing slashes (preserving root \"/\" or \"X:/\")."
+  (lispm-kernel/files:trim-trailing-separator path))
 
 (defun split-slash-segments (path)
   "Split PATH on `/' into a list of path segments."
@@ -110,10 +102,12 @@
     (nreverse segments)))
 
 (defun safe-relative-path-p (path)
-  "Return true when PATH is a safe relative path (no traversal, absolute, NUL, or .git)."
+  "Return true when PATH is a safe relative path (no traversal, absolute, NUL, backslash, or .git)."
   (and (stringp path)
        (plusp (length path))
        (not (char= (char path 0) #\/))
+       (not (find #\\ path))
+       (not (lispm-kernel/files:drive-prefix-p path))
        (not (position #\Nul path))
        (let ((segs (split-slash-segments path)))
          (every (lambda (seg)
@@ -171,8 +165,7 @@
   (let ((clean (trim-trailing-slash path)))
     (ensure-directories-exist
      (sb-ext:parse-native-namestring (concatenate 'string clean "/")))
-    (handler-case (sb-posix:chmod clean mode)
-      (sb-posix:syscall-error () nil))
+    (lispm-kernel/files:chmod-if-unix clean mode)
     clean))
 
 (defun open-merkle-store (dir)
@@ -199,10 +192,10 @@
 
 (defun write-octets-atomic (path octets &optional (mode #o600))
   "Atomically write OCTETS to PATH with MODE via temp file + rename."
-  (let* ((slash (position #\/ path :from-end t))
-         (parent (if slash (subseq path 0 slash) "."))
+  (let* ((norm (lispm-kernel/files:normalize-path-separators path))
+         (parent (lispm-kernel/files:parent-directory-path norm))
          (seq (sb-ext:atomic-incf (car (load-time-value (cons 0 nil)))))
-         (tmp (format nil "~A/.tmp-~D-~D" parent (sb-posix:getpid) seq)))
+         (tmp (join-path parent (format nil ".tmp-~D-~D" (sb-posix:getpid) seq))))
     (ensure-dir parent #o700)
     (let ((committed nil))
       (unwind-protect
@@ -212,13 +205,11 @@
                                   :if-exists :supersede
                                   :element-type 'octet)
                (write-sequence octets out))
-             (handler-case (sb-posix:chmod tmp mode)
-               (sb-posix:syscall-error () nil))
-             (sb-posix:rename tmp path)
+             (lispm-kernel/files:chmod-if-unix tmp mode)
+             (lispm-kernel/files:atomic-rename-file tmp norm)
              (setf committed t))
         (unless committed
-          (handler-case (sb-posix:unlink tmp)
-            (sb-posix:syscall-error () nil)))))))
+          (lispm-kernel/files:unlink-file-quietly tmp))))))
 
 ;;;; Low-level CAS object storage
 
@@ -438,7 +429,7 @@
            (when (and line (>= (length line) 8)
                       (string= line "gitdir: " :end1 8))
              (let ((target (subseq line 8)))
-               (if (and (plusp (length target)) (char= (char target 0) #\/))
+               (if (lispm-kernel/files:absolute-path-p target)
                    (trim-trailing-slash target)
                    (trim-trailing-slash (join-path root target)))))))))))
 
@@ -467,11 +458,6 @@
               head))))))
 
 ;;;; Incremental nanosecond-stat-cached directory snapshot
-
-(defun file-executable-p (path)
-  "Return true when PATH has the owner-execute bit set."
-  (handler-case (plusp (logand #o100 (sb-posix:stat-mode (sb-posix:lstat path))))
-    (sb-posix:syscall-error () nil)))
 
 (defun snapshot-regular-file (store full-path st max-size stats)
   "Snapshot one regular file at FULL-PATH using STORE's nanosecond stat cache.

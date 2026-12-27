@@ -187,10 +187,11 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
             (ignore-errors (close stream :abort t))))))))
 
 (defun unlink-socket-quietly (path)
-  "Remove Unix domain socket PATH if present, ignoring syscall errors."
-  (handler-case (sb-posix:unlink path)
-    (sb-posix:syscall-error () nil)))
+  "Remove socket or descriptor file PATH if present, ignoring errors."
+  (lispm-kernel/files:unlink-file-quietly path))
 
+#+unix
+(progn
 (defun socket-in-use-p (path)
   "Return true when an active listener responds on Unix domain socket PATH."
   (let ((probe (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
@@ -293,6 +294,132 @@ with SOCKET-PATH once bound and listening."
       (ignore-errors (sb-bsd-sockets:socket-close server))
       (when bound
         (unlink-socket-quietly socket-path)))))
+) ; #+unix
+
+#+win32
+(progn
+(defun serve-socket-client (kernel writer client)
+  "Serve one accepted loopback TCP CLIENT on Windows; return QUIT-P."
+  (let ((io-stream nil)
+        (handed-off nil)
+        (quit-requested nil))
+    (unwind-protect
+         (handler-case
+             (progn
+               (setf io-stream (sb-bsd-sockets:socket-make-stream
+                                client
+                                :input t :output t
+                                :buffering :full
+                                :element-type 'character
+                                :external-format '(:utf-8 :newline :lf
+                                                   :replacement #\REPLACEMENT_CHARACTER)))
+               (write-line (message-string (hello kernel)) io-stream)
+               (finish-output io-stream)
+               (sb-concurrency:enqueue (list :attach io-stream) (socket-writer-commands writer))
+               (setf handed-off t)
+               (loop for line = (read-line io-stream nil nil)
+                     while line
+                     for clean = (string-right-trim '(#\Return) line)
+                     when (eq (handle-line kernel clean) :quit)
+                       do (setf quit-requested t)
+                          (return)))
+           ((or stream-error sb-bsd-sockets:socket-error sb-posix:syscall-error) () nil))
+      (when handed-off
+        (let ((gate (sb-concurrency:make-gate :name "sock-detach" :open nil)))
+          (sb-concurrency:enqueue (list :detach gate) (socket-writer-commands writer))
+          (credit-sink-put-control (kernel-outbox kernel) "")
+          (sb-concurrency:wait-on-gate gate :timeout 2)))
+      (when (and io-stream (not handed-off))
+        (ignore-errors (close io-stream :abort t)))
+      (ignore-errors (sb-bsd-sockets:socket-close client)))
+    quit-requested))
+
+(defun read-win32-endpoint-port (socket-path)
+  "Read the TCP port from Windows endpoint descriptor SOCKET-PATH, or nil."
+  (handler-case
+      (with-open-file (in (sb-ext:parse-native-namestring socket-path)
+                          :direction :input :if-does-not-exist nil)
+        (when in
+          (let* ((*read-eval* nil)
+                 (data (read in nil nil)))
+            (and (listp data) (integerp (getf data :port)) (getf data :port)))))
+    ((or file-error stream-error reader-error) () nil)))
+
+(defun win32-endpoint-in-use-p (socket-path)
+  "Return true when an active loopback TCP listener responds on SOCKET-PATH's port."
+  (let ((port (read-win32-endpoint-port socket-path)))
+    (when (and port (plusp port))
+      (let ((probe (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+        (unwind-protect
+             (handler-case
+                 (progn
+                   (sb-bsd-sockets:socket-connect probe #(127 0 0 1) port)
+                   t)
+               ((or sb-bsd-sockets:socket-error file-error sb-posix:syscall-error) () nil))
+          (ignore-errors (sb-bsd-sockets:socket-close probe)))))))
+
+(defun run-socket-server (socket-path &key cpu-workers io-workers subworkers reactor-slots on-ready)
+  "Serve the CSP kernel over loopback TCP on Windows, recording the port at SOCKET-PATH."
+  (when (win32-endpoint-in-use-p socket-path)
+    (message-error "Socket ~A is already in use by an active kernel" socket-path))
+  (unlink-socket-quietly socket-path)
+  (let* ((server (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
+         (writer (make-socket-writer))
+         (kernel nil)
+         (bound-port nil))
+    (unwind-protect
+         (progn
+           (setf (sb-bsd-sockets:sockopt-reuse-address server) t)
+           (sb-bsd-sockets:socket-bind server #(127 0 0 1) 0)
+           (sb-bsd-sockets:socket-listen server 16)
+           (multiple-value-bind (addr port) (sb-bsd-sockets:socket-name server)
+             (declare (ignore addr))
+             (ensure-directories-exist (sb-ext:parse-native-namestring socket-path))
+             (with-open-file (out (sb-ext:parse-native-namestring socket-path)
+                                  :direction :output
+                                  :if-exists :supersede
+                                  :external-format '(:utf-8 :newline :lf))
+               (format out "(:host \"127.0.0.1\" :port ~D)~%" port))
+             (setf bound-port port))
+           (setf kernel (start-kernel (socket-sink writer)
+                                      :cpu-workers (or cpu-workers *cpu-workers*)
+                                      :io-workers (or io-workers *io-workers*)
+                                      :subworkers (or subworkers *subworkers*)
+                                      :reactor-slots (or reactor-slots *max-reactor-slots*)))
+           (when on-ready
+             (funcall on-ready socket-path))
+           (loop
+             for client = (handler-case (sb-bsd-sockets:socket-accept server)
+                            ((or sb-bsd-sockets:socket-error sb-posix:syscall-error) () nil))
+             while client
+             until (serve-socket-client kernel writer client)))
+      (when kernel
+        (handler-case (stop-kernel kernel :timeout 2)
+          (serious-condition () nil)))
+      (ignore-errors (sb-bsd-sockets:socket-close server))
+      (when (and bound-port (eql (read-win32-endpoint-port socket-path) bound-port))
+        (unlink-socket-quietly socket-path)))))
+) ; #+win32
+
+#+win32
+(sb-alien:define-alien-routine ("GetStdHandle" %win32-get-std-handle) sb-alien:size-t
+  (n-std-handle sb-alien:int))
+
+(defun open-stdio-streams ()
+  "Return (values INPUT OUTPUT) UTF-8 LF streams for talking to Emacs over stdio."
+  #+unix
+  (values (sb-sys:make-fd-stream 0 :input t :buffering :full :name "Emacs"
+                                   :external-format '(:utf-8 :replacement #\REPLACEMENT_CHARACTER))
+          (sb-sys:make-fd-stream 1 :output t :buffering :full :name "Emacs"
+                                   :external-format :utf-8))
+  #+win32
+  (values (sb-sys:make-fd-stream (%win32-get-std-handle -10)
+                                 :input t :buffering :full :name "Emacs"
+                                 :external-format '(:utf-8 :newline :lf
+                                                    :replacement #\REPLACEMENT_CHARACTER))
+          (sb-sys:make-fd-stream (%win32-get-std-handle -11)
+                                 :output t :buffering :full :name "Emacs"
+                                 :external-format '(:utf-8 :newline :lf))))
 
 (defun main ()
   "Run the kernel for Emacs over standard input and output, or `--socket'."
@@ -331,24 +458,22 @@ with SOCKET-PATH once bound and listening."
                                          (ignore-errors
                                            (write-line (message-string (list 'listening :socket path)))
                                            (finish-output))))
-          (let* ((input (sb-sys:make-fd-stream 0 :input t :buffering :full :name "Emacs"
-                                                 :external-format '(:utf-8 :replacement #\REPLACEMENT_CHARACTER)))
-                 (output (sb-sys:make-fd-stream 1 :output t :buffering :full :name "Emacs"
-                                                  :external-format :utf-8))
-                 (kernel (start-kernel (stream-sink output)
-                                       :cpu-workers *cpu-workers*
-                                       :io-workers *io-workers*
-                                       :subworkers *subworkers*
-                                       :reactor-slots *max-reactor-slots*)))
-            (setf *kernel* kernel)
-            (credit-sink-put-control (kernel-outbox kernel) (message-string (hello kernel)))
-            (unwind-protect
-                 (handler-case
-                     (loop for line = (read-line input nil nil)
-                           while line
-                           until (eq (handle-line kernel line) :quit))
-                   (error (condition)
-                     (format *error-output* "lispm-kernel: ~A~%" (condition-text condition))))
-              (handler-case (stop-kernel kernel :timeout 2)
-                (serious-condition () nil)))))
+          (multiple-value-bind (input output) (open-stdio-streams)
+            (let ((kernel (start-kernel (stream-sink output)
+                                        :cpu-workers *cpu-workers*
+                                        :io-workers *io-workers*
+                                        :subworkers *subworkers*
+                                        :reactor-slots *max-reactor-slots*)))
+              (setf *kernel* kernel)
+              (credit-sink-put-control (kernel-outbox kernel) (message-string (hello kernel)))
+              (unwind-protect
+                   (handler-case
+                       (loop for line = (read-line input nil nil)
+                             while line
+                             for clean = (string-right-trim '(#\Return) line)
+                             until (eq (handle-line kernel clean) :quit))
+                     (error (condition)
+                       (format *error-output* "lispm-kernel: ~A~%" (condition-text condition))))
+                (handler-case (stop-kernel kernel :timeout 2)
+                  (serious-condition () nil))))))
       (sb-ext:exit :code 0 :abort t))))

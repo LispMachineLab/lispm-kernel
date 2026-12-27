@@ -586,7 +586,10 @@ discovered file before accumulating it so callers can enforce early budgets."
         (count 0))
     (loop while (and (< pos end) (< count max-matches))
           do (let* ((newline (position 10 octets :start pos :end end))
-                    (stop (or newline end))
+                    (raw-stop (or newline end))
+                    (stop (if (and (> raw-stop pos) (= (aref octets (1- raw-stop)) 13))
+                              (1- raw-stop)
+                              raw-stop))
                     (line (sb-ext:octets-to-string
                            octets :start pos :end stop
                            :external-format '(:utf-8 :replacement #\REPLACEMENT_CHARACTER))))

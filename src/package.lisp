@@ -105,6 +105,8 @@
            #:stamp=
            #:file-stamp
            #:directory-names
+           #:map-directory-names
+           #:split-path-root
            #:transcript-read
            #:transcript-read-head
            #:transcript-read-tail
@@ -118,7 +120,22 @@
            #:read-range
            #:octets-text
            #:octet-lines
-           #:native-stat-p))
+           #:native-stat-p
+           #:path-separator-p
+           #:drive-prefix-p
+           #:absolute-path-p
+           #:normalize-path-separators
+           #:trim-trailing-separator
+           #:parent-directory-path
+           #:join-path
+           #:home-directory-path
+           #:symlink-path-p
+           #:readlink-path
+           #:atomic-rename-file
+           #:file-executable-p
+           #:chmod-if-unix
+           #:unlink-file-quietly
+           #:temporary-directory-path))
 
 (defpackage #:lispm-kernel
   (:use #:common-lisp #:lispm-kernel/csp #:lispm-kernel/wire)

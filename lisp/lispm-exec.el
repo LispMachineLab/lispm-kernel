@@ -92,7 +92,11 @@ when the connection closes or the process is signalled."
           (ignore-errors (signal-process process signal))))))
   (when-let* ((pid (process-id process)))
     (when (and (integerp pid) (> pid 0))
-      (ignore-errors (signal-process (- pid) signal)))))
+      (if (eq system-type 'windows-nt)
+          (when (executable-find "taskkill")
+            (ignore-errors
+              (call-process "taskkill" nil 0 nil "/T" "/F" "/PID" (number-to-string pid))))
+        (ignore-errors (signal-process (- pid) signal))))))
 
 (defmacro lispm-exec--with-held-sentinel (process &rest body)
   "Run BODY with PROCESS's sentinel held, running queued events after BODY.
