@@ -293,7 +293,7 @@ Return (values NEW-STATUS NEW-VALUE TRAILING-WIRES)."
           (reactor-slot-term-value slot) value)
     (close-stdin-silently slot)
     (cond ((and process (sb-ext:process-alive-p process))
-           (handler-case (sb-ext:process-kill process sb-posix:sigterm :process-group)
+           (handler-case (terminate-process-soft process)
              (serious-condition () nil))
            (setf (reactor-slot-state slot) :terminating
                  (reactor-slot-killed slot) nil
@@ -313,7 +313,7 @@ Return (values NEW-STATUS NEW-VALUE TRAILING-WIRES)."
           ((and (not (reactor-slot-killed slot))
                 (reactor-slot-kill-deadline slot)
                 (>= now (reactor-slot-kill-deadline slot)))
-           (handler-case (sb-ext:process-kill process sb-posix:sigkill :process-group)
+           (handler-case (terminate-process-hard process)
              (serious-condition () nil))
            (setf (reactor-slot-killed slot) t
                  (reactor-slot-kill-deadline slot) nil)
@@ -543,7 +543,7 @@ Return (values NEW-STATUS NEW-VALUE TRAILING-WIRES)."
           (handler-case
               (progn
                 (when (sb-ext:process-alive-p process)
-                  (sb-ext:process-kill process sb-posix:sigkill :process-group))
+                  (terminate-process-hard process))
                 (unless (sb-ext:process-alive-p process)
                   (sb-ext:process-wait process))
                 (sb-ext:process-close process))
@@ -561,7 +561,7 @@ Return (values NEW-STATUS NEW-VALUE TRAILING-WIRES)."
                (handler-case
                    (progn
                      (when (sb-ext:process-alive-p proc)
-                       (sb-ext:process-kill proc sb-posix:sigkill :process-group)
+                       (terminate-process-hard proc)
                        (sb-ext:process-wait proc))
                      (sb-ext:process-close proc))
                  (serious-condition () nil)))
@@ -570,6 +570,8 @@ Return (values NEW-STATUS NEW-VALUE TRAILING-WIRES)."
 
 ;;;; Poll array assembly, timeout computation, and round-robin stepping
 
+#+unix
+(progn
 (defun ensure-reactor-pollbuf (reactor count)
   "Ensure REACTOR's `poll(2)' buffer can hold at least COUNT entries."
   (let ((needed (* 8 count))
@@ -631,6 +633,7 @@ Return (values NEW-STATUS NEW-VALUE TRAILING-WIRES)."
                (when (>= e-idx 0)
                  (setf (reactor-slot-error-ready slot)
                        (not (zerop (pollfd-revents pollbuf e-idx)))))))))
+) ; #+unix
 
 (defun slot-needs-immediate-step-p (slot now)
   "Return true when SLOT can advance without waiting on a kernel file descriptor."
@@ -720,6 +723,54 @@ Return (values NEW-STATUS NEW-VALUE TRAILING-WIRES)."
                 (reactor-rr-cursor reactor)
                 (if (plusp write) (mod (1+ start) write) 0)))))))
 
+#+unix
+(defun reactor-wait-for-io (reactor timeout-ms)
+  "Wait up to TIMEOUT-MS on REACTOR's wakeup pipe and active slot fds via `poll(2)'."
+  (let* ((nfds (fill-reactor-pollbuf reactor))
+         (ready (unix-poll-fds (reactor-pollbuf reactor) nfds timeout-ms)))
+    (when (plusp ready)
+      (capture-poll-revents reactor))))
+
+#+win32
+(defun reactor-wait-for-io (reactor timeout-ms)
+  "Probe active slot pipes with `PeekNamedPipe' and wait on REACTOR's wakeup handle."
+  (let ((slots (reactor-slots reactor))
+        (any-ready nil))
+    (loop for idx below (length slots)
+          for slot = (aref slots idx)
+          when (eq (reactor-slot-state slot) :running)
+            do (when (reactor-slot-stdin-open slot)
+                 (setf (reactor-slot-stdin-ready slot) t
+                       any-ready t))
+               (when (and (reactor-slot-output-open slot)
+                          (not (slot-backpressured-p slot))
+                          (not (eq (win32-pipe-readable-status (reactor-slot-output-fd slot))
+                                   :would-block)))
+                 (setf (reactor-slot-output-ready slot) t
+                       any-ready t))
+               (when (and (reactor-slot-errors-open slot)
+                          (not (eq (win32-pipe-readable-status (reactor-slot-error-fd slot))
+                                   :would-block)))
+                 (setf (reactor-slot-error-ready slot) t
+                       any-ready t)))
+    (unless any-ready
+      (let ((wait-ms (cond ((zerop (length slots)) timeout-ms)
+                           ((< timeout-ms 0) 10)
+                           (t (min timeout-ms 10)))))
+        (wait-wakeup-pipe (reactor-pipe reactor) wait-ms)
+        (loop for idx below (length slots)
+              for slot = (aref slots idx)
+              when (eq (reactor-slot-state slot) :running)
+                do (when (and (reactor-slot-output-open slot)
+                              (not (slot-backpressured-p slot))
+                              (not (eq (win32-pipe-readable-status (reactor-slot-output-fd slot))
+                                       :would-block)))
+                     (setf (reactor-slot-output-ready slot) t))
+                   (when (and (reactor-slot-errors-open slot)
+                              (not (eq (win32-pipe-readable-status (reactor-slot-error-fd slot))
+                                       :would-block)))
+                     (setf (reactor-slot-error-ready slot) t)))))))
+
 (defun reactor-loop (reactor)
   "Event-multiplexed main loop for `P_reactor'."
   (let ((pipe (reactor-pipe reactor))
@@ -737,11 +788,8 @@ Return (values NEW-STATUS NEW-VALUE TRAILING-WIRES)."
                (when (and (reactor-stopping reactor) (zerop (length (reactor-slots reactor))))
                  (mbox-send (kernel-control kernel) '(:reactor-stopped))
                  (return))
-               (let* ((nfds (fill-reactor-pollbuf reactor))
-                      (timeout-ms (compute-reactor-timeout-ms reactor (get-internal-real-time)))
-                      (ready (unix-poll-fds (reactor-pollbuf reactor) nfds timeout-ms)))
-                 (when (plusp ready)
-                   (capture-poll-revents reactor))))))
+               (let ((timeout-ms (compute-reactor-timeout-ms reactor (get-internal-real-time))))
+                 (reactor-wait-for-io reactor timeout-ms)))))
       (force-cleanup-slots reactor)
       (close-wakeup-pipe pipe))))
 

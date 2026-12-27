@@ -73,9 +73,16 @@
 
 (defun agent-lexical-normalize-path (path)
   "Normalize `.' and `..' components lexically in native PATH."
-  (let ((abs-p (and (plusp (length path)) (char= (char path 0) #\/)))
-        (stack '()))
-    (dolist (seg (agent-split-slash path))
+  (let* ((norm (lispm-kernel/files:normalize-path-separators path))
+         (drive (when (and (>= (length norm) 3)
+                           (lispm-kernel/files:drive-prefix-p norm)
+                           (char= (char norm 2) #\/))
+                  (subseq norm 0 2)))
+         (rest-path (if drive (subseq norm 2) norm))
+         (abs-p (or (and drive t)
+                    (and (plusp (length rest-path)) (char= (char rest-path 0) #\/))))
+         (stack '()))
+    (dolist (seg (agent-split-slash rest-path))
       (cond ((string= seg ".") nil)
             ((string= seg "..")
              (if (and stack (not (string= (first stack) "..")))
@@ -83,7 +90,9 @@
                  (unless abs-p (push seg stack))))
             (t (push seg stack))))
     (let ((joined (format nil "~{~A~^/~}" (nreverse stack))))
-      (cond ((and abs-p (string= joined "")) "/")
+      (cond ((and drive (string= joined "")) (concatenate 'string drive "/"))
+            (drive (concatenate 'string drive "/" joined))
+            ((and abs-p (string= joined "")) "/")
             (abs-p (concatenate 'string "/" joined))
             ((string= joined "") ".")
             (t joined)))))
@@ -91,15 +100,13 @@
 (defun agent-resolve-path (root raw)
   "Resolve RAW path relative to workspace ROOT when non-absolute."
   (let* ((base (if (and (stringp root) (plusp (length root))) root "."))
-         (clean-base (if (string= base "/") "/" (string-right-trim "/" base))))
+         (clean-base (lispm-kernel/files:trim-trailing-separator base)))
     (if (not (and (stringp raw) (plusp (length raw))))
         (agent-lexical-normalize-path clean-base)
         (agent-lexical-normalize-path
-         (if (char= (char raw 0) #\/)
+         (if (lispm-kernel/files:absolute-path-p raw)
              raw
-             (if (string= clean-base "/")
-                 (concatenate 'string "/" raw)
-                 (concatenate 'string clean-base "/" raw)))))))
+             (lispm-kernel/files:join-path clean-base raw))))))
 
 (defun agent-native-truename (path)
   "Return resolved symlink-free namestring for existing PATH, or nil."
@@ -415,11 +422,13 @@ editor and unknown tools route to `:editor' with `:ask'."
          (dir (if dir-raw (agent-resolve-path root dir-raw) (agent-resolve-path "." root)))
          (timeout (agent-clamp-integer (lispm-kernel/json:json-get obj "timeout") 60 1 86400)))
     (values :exec
-            (list :program "/bin/sh"
-                  :args (list "-c" cmd)
+            (list :program #+win32 (or (sb-ext:posix-getenv "COMSPEC") "cmd.exe")
+                           #-win32 "/bin/sh"
+                  :args (list #+win32 "/c" #-win32 "-c" cmd)
                   :cwd dir
                   :env env
                   :env-inherit t
+                  :search #+win32 t #-win32 nil
                   :timeout timeout
                   :combine-error t)
             #'agent-format-exec-result)))
@@ -438,7 +447,7 @@ editor and unknown tools route to `:editor' with `:ask'."
                   :cwd dir
                   :env env
                   :env-inherit t
-                  :search (not (and (plusp (length program)) (char= (char program 0) #\/)))
+                  :search (not (lispm-kernel/files:absolute-path-p program))
                   :timeout timeout
                   :combine-error t)
             #'agent-format-exec-result)))

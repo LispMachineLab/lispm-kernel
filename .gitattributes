@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.lisp text eol=lf
+*.asd text eol=lf
+*.el text eol=lf
+*.eld text eol=lf

@@ -94,8 +94,18 @@ VALUE), set, as the kernel's threads see them, and restored after."
 
 (defun temporary-directory ()
   "Make a new directory for a test and return its name, without a slash."
-  (let ((base (string-right-trim "/" (or (sb-posix:getenv "TMPDIR") "/tmp"))))
-    (sb-posix:mkdtemp (concatenate 'string base "/lispm-kernel-test-XXXXXX"))))
+  (let ((base (lispm-kernel/files:temporary-directory-path)))
+    #+unix
+    (sb-posix:mkdtemp (concatenate 'string base "/lispm-kernel-test-XXXXXX"))
+    #+win32
+    (loop repeat 64
+          for seq = (sb-ext:atomic-incf (car (load-time-value (cons 0 nil))))
+          for dir = (format nil "~A/lispm-kernel-test-~D-~D-~8,'0X"
+                            base (sb-posix:getpid) seq (random #xFFFFFFFF))
+          unless (lispm-kernel/files:file-stamp dir)
+            do (ensure-directories-exist
+                (sb-ext:parse-native-namestring (concatenate 'string dir "/")))
+               (return dir))))
 
 (defun delete-tree (directory)
   (uiop:delete-directory-tree (uiop:ensure-directory-pathname (sb-ext:parse-native-namestring directory))

@@ -117,10 +117,13 @@ SHA-256 of what is published."
   (should (equal (lispm-kernel-program--target "arm64-unknown-freebsd15.2") "aarch64-unknown-freebsd"))
   (should (equal (lispm-kernel-program-uname-target "FreeBSD" "amd64") "x86_64-unknown-freebsd"))
   (should (equal (lispm-kernel-program-uname-target "FreeBSD" "arm64") "aarch64-unknown-freebsd"))
+  (should (equal (lispm-kernel-program--target "x86_64-w64-mingw32") "x86_64-pc-windows-msvc"))
+  (should (equal (lispm-kernel-program--target "aarch64-w64-mingw32") "aarch64-pc-windows-msvc"))
   (should-not (lispm-kernel-program--target "aarch64-unknown-linux-gnu"))
-  (should-not (lispm-kernel-program--target "x86_64-w64-mingw32"))
+  (should-not (lispm-kernel-program--target "riscv64-unknown-openbsd"))
   (should (equal (lispm-kernel-program--asset "x86_64-apple-darwin") "lispm-kernel-x86_64-apple-darwin.gz"))
-  (should (equal (lispm-kernel-program--asset "x86_64-unknown-freebsd") "lispm-kernel-x86_64-unknown-freebsd.gz")))
+  (should (equal (lispm-kernel-program--asset "x86_64-unknown-freebsd") "lispm-kernel-x86_64-unknown-freebsd.gz"))
+  (should (equal (lispm-kernel-program--asset "x86_64-pc-windows-msvc") "lispm-kernel-x86_64-pc-windows-msvc.exe.gz")))
 
 (ert-deftest lispm-kernel-program-freebsd-fallback ()
   "On FreeBSD without a pinned prebuilt binary, fall back to building with SBCL
@@ -301,7 +304,7 @@ it is not there."
     (should-not (lispm-kernel-program--plan))
     (should-not (lispm-kernel-program-obtain))
     (should (string-match-p "none is pinned" lispm-kernel-program-problem))
-    (let ((system-configuration "x86_64-w64-mingw32"))
+    (let ((system-configuration "riscv64-unknown-openbsd"))
       (should (string-match-p "none is published" (lispm-kernel-program--why-not))))))
 
 (defun lispm-kernel-program-test--fake-sbcl (directory script)

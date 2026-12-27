@@ -45,7 +45,10 @@
     (uiop:quit 1)))
 
 (let ((output (or (uiop:getenv "LISPM_KERNEL_OUTPUT")
-                  (uiop:native-namestring (merge-pathnames "build/lispm-kernel" *root*)))))
+                  (uiop:native-namestring
+                   (merge-pathnames #+win32 "build/lispm-kernel.exe"
+                                    #-win32 "build/lispm-kernel"
+                                    *root*)))))
   (ensure-directories-exist (uiop:parse-native-namestring output))
   (format t "~&Saving the kernel as ~A~%" output)
   (sb-ext:save-lisp-and-die output :executable t

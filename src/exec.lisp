@@ -95,6 +95,8 @@ END, or where a sequence begins that END cuts short."
 
 ;;;; Non-blocking descriptors, lock-free wakeup pipe and POSIX poll(2)
 
+#+unix
+(progn
 (defun set-fd-nonblocking (fd)
   "Enable O_NONBLOCK on file descriptor FD."
   (let ((flags (sb-posix:fcntl fd sb-posix:f-getfl)))
@@ -228,13 +230,135 @@ Return byte count (> 0), 0 on EOF, or `:would-block'."
             (t (exec-error "Reading the program's output failed: ~A"
                            (sb-int:strerror errno)))))))
 
+(defun terminate-process-soft (process)
+  "Send SIGTERM to PROCESS and its process group."
+  (sb-ext:process-kill process sb-posix:sigterm :process-group))
+
+(defun terminate-process-hard (process)
+  "Send SIGKILL to PROCESS and its process group."
+  (sb-ext:process-kill process sb-posix:sigkill :process-group))
+) ; #+unix
+
+#+win32
+(progn
+(sb-alien:define-alien-routine ("PeekNamedPipe" %win32-peek-named-pipe) sb-alien:int
+  (handle sb-alien:unsigned-long)
+  (buffer sb-alien:system-area-pointer)
+  (buf-size sb-alien:unsigned-int)
+  (bytes-read sb-alien:system-area-pointer)
+  (total-avail sb-alien:system-area-pointer)
+  (bytes-left sb-alien:system-area-pointer))
+
+(sb-alien:define-alien-routine ("ReadFile" %win32-read-file) sb-alien:int
+  (handle sb-alien:unsigned-long)
+  (buffer sb-alien:system-area-pointer)
+  (to-read sb-alien:unsigned-int)
+  (nread sb-alien:system-area-pointer)
+  (overlapped sb-alien:system-area-pointer))
+
+(sb-alien:define-alien-routine ("WriteFile" %win32-write-file) sb-alien:int
+  (handle sb-alien:unsigned-long)
+  (buffer sb-alien:system-area-pointer)
+  (to-write sb-alien:unsigned-int)
+  (nwritten sb-alien:system-area-pointer)
+  (overlapped sb-alien:system-area-pointer))
+
+(sb-alien:define-alien-routine ("GetLastError" %win32-get-last-error) sb-alien:unsigned-int)
+
+(defun set-fd-nonblocking (fd)
+  "No-op on Windows where pipe readiness is probed with `PeekNamedPipe'."
+  (declare (ignore fd))
+  nil)
+
+(defstruct (wakeup-pipe (:constructor %make-wakeup-pipe ()) (:copier nil))
+  (lock (sb-thread:make-mutex :name "win32-wakeup") :read-only t)
+  (cv (sb-thread:make-waitqueue :name "win32-wakeup-cv") :read-only t)
+  (signaled nil :type boolean)
+  (closed nil :type boolean))
+
+(defun open-wakeup-pipe ()
+  "Create a condition-variable wakeup handle on Windows."
+  (%make-wakeup-pipe))
+
+(defun wakeup-poke (pipe)
+  "Signal PIPE to wake any waiting thread."
+  (sb-thread:with-mutex ((wakeup-pipe-lock pipe))
+    (unless (wakeup-pipe-closed pipe)
+      (setf (wakeup-pipe-signaled pipe) t)
+      (sb-thread:condition-notify (wakeup-pipe-cv pipe))
+      t)))
+
+(defun drain-wakeup-pipe (pipe scratch)
+  "Reset the signaled flag on PIPE."
+  (declare (ignore scratch))
+  (sb-thread:with-mutex ((wakeup-pipe-lock pipe))
+    (setf (wakeup-pipe-signaled pipe) nil)))
+
+(defun wait-wakeup-pipe (pipe timeout-ms)
+  "Wait up to TIMEOUT-MS milliseconds for PIPE to be poked (negative waits indefinitely)."
+  (sb-thread:with-mutex ((wakeup-pipe-lock pipe))
+    (unless (or (wakeup-pipe-signaled pipe) (wakeup-pipe-closed pipe))
+      (if (< timeout-ms 0)
+          (sb-thread:condition-wait (wakeup-pipe-cv pipe) (wakeup-pipe-lock pipe))
+          (when (plusp timeout-ms)
+            (sb-thread:condition-wait (wakeup-pipe-cv pipe) (wakeup-pipe-lock pipe)
+                                      :timeout (/ timeout-ms 1000.0d0)))))
+    (setf (wakeup-pipe-signaled pipe) nil)))
+
+(defun close-wakeup-pipe (pipe)
+  "Mark PIPE closed and wake any waiter."
+  (sb-thread:with-mutex ((wakeup-pipe-lock pipe))
+    (setf (wakeup-pipe-closed pipe) t)
+    (sb-thread:condition-broadcast (wakeup-pipe-cv pipe))))
+
+(defun win32-pipe-readable-status (handle)
+  "Probe Win32 pipe HANDLE via `PeekNamedPipe'; return `:eof', `:would-block', or positive byte count."
+  (let ((avail (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0))
+        (null-sap (sb-sys:int-sap 0)))
+    (sb-sys:with-pinned-objects (avail)
+      (if (zerop (%win32-peek-named-pipe handle null-sap 0 null-sap (sb-sys:vector-sap avail) null-sap))
+          (let ((err (%win32-get-last-error)))
+            (if (or (= err 109) (= err 233)) ; ERROR_BROKEN_PIPE / ERROR_PIPE_NOT_CONNECTED
+                :eof
+                :would-block))
+          (let ((n (sb-sys:sap-ref-32 (sb-sys:vector-sap avail) 0)))
+            (if (plusp n) n :would-block))))))
+
+(defun read-nonblocking (handle buffer start)
+  "Read available octets from Win32 pipe HANDLE into BUFFER from START.
+Return byte count (> 0), 0 on EOF, or `:would-block'."
+  (let ((status (win32-pipe-readable-status handle)))
+    (cond ((eq status :eof) 0)
+          ((eq status :would-block) :would-block)
+          (t
+           (let ((want (min status (- (length buffer) start)))
+                 (nread (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)))
+             (sb-sys:with-pinned-objects (buffer nread)
+               (if (zerop (%win32-read-file handle
+                                            (sb-sys:sap+ (sb-sys:vector-sap buffer) start)
+                                            want (sb-sys:vector-sap nread) (sb-sys:int-sap 0)))
+                   (let ((err (%win32-get-last-error)))
+                     (if (= err 109)
+                         0
+                         (exec-error "Reading the program's output failed (Win32 error ~D)" err)))
+                   (sb-sys:sap-ref-32 (sb-sys:vector-sap nread) 0))))))))
+
+(defun terminate-process-soft (process)
+  "Terminate PROCESS on Windows."
+  (sb-ext:process-kill process 9))
+
+(defun terminate-process-hard (process)
+  "Force-terminate PROCESS on Windows."
+  (sb-ext:process-kill process 9))
+) ; #+win32
+
 ;;;; Process lifecycle and environment preparation
 
 (defun stop-process (process pipe &optional (kill-seconds *exec-kill-seconds*))
   "Stop PROCESS and its process group: SIGTERM, polling PIPE up to
-KILL-SECONDS for `SIGCHLD', then SIGKILL."
+KILL-SECONDS for exit, then SIGKILL."
   (when (sb-ext:process-alive-p process)
-    (sb-ext:process-kill process sb-posix:sigterm :process-group)
+    (terminate-process-soft process)
     (let ((deadline (+ (get-internal-real-time)
                        (* kill-seconds internal-time-units-per-second))))
       (loop while (sb-ext:process-alive-p process)
@@ -242,7 +366,7 @@ KILL-SECONDS for `SIGCHLD', then SIGKILL."
             while (plusp remaining-ms)
             do (wait-wakeup-pipe pipe remaining-ms)))
     (when (sb-ext:process-alive-p process)
-      (sb-ext:process-kill process sb-posix:sigkill :process-group))
+      (terminate-process-hard process))
     (sb-ext:process-wait process)))
 
 (defun environment-name (entry)
@@ -262,7 +386,7 @@ When INHERIT is non-nil, merge ENV over the kernel's own environment."
              (exec-error "An environment entry is NAME=VALUE, not ~S" entry)))
          (if (not inherit)
              env
-             (let ((seen (make-hash-table :test #'equal))
+             (let ((seen (make-hash-table :test #+win32 #'equalp #-win32 #'equal))
                    (merged nil))
                (dolist (entry env)
                  (let ((name (environment-name entry)))
@@ -278,6 +402,7 @@ When INHERIT is non-nil, merge ENV over the kernel's own environment."
 
 ;;;; Non-blocking stdin pump and poll timeout helper
 
+#+unix
 (defun pump-stdin-fd (fd octets offset stream &optional max-writes)
   "Write available slices of OCTETS from OFFSET to non-blocking FD.
 Stop after MAX-WRITES writes when non-nil so large payloads yield fairly.
@@ -298,6 +423,31 @@ Return (values OPEN-P NEXT-OFFSET), closing STREAM on completion or EPIPE."
                      (t
                       (close stream :abort t)
                       (return-from pump-stdin-fd (values nil total))))))
+    (close stream :abort t)
+    (values nil total)))
+
+#+win32
+(defun pump-stdin-fd (handle octets offset stream &optional max-writes)
+  "Write slices of OCTETS from OFFSET to Win32 pipe HANDLE.
+Return (values OPEN-P NEXT-OFFSET), closing STREAM on completion or broken pipe."
+  (let ((total (length octets))
+        (writes 0)
+        (nwritten (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (loop while (< offset total)
+          when (and max-writes (>= writes max-writes))
+            do (return-from pump-stdin-fd (values t offset))
+          do (let ((chunk (min 4096 (- total offset))))
+               (sb-sys:with-pinned-objects (octets nwritten)
+                 (if (zerop (%win32-write-file handle
+                                               (sb-sys:sap+ (sb-sys:vector-sap octets) offset)
+                                               chunk (sb-sys:vector-sap nwritten)
+                                               (sb-sys:int-sap 0)))
+                     (progn
+                       (close stream :abort t)
+                       (return-from pump-stdin-fd (values nil total)))
+                     (let ((w (sb-sys:sap-ref-32 (sb-sys:vector-sap nwritten) 0)))
+                       (incf offset w)
+                       (incf writes))))))
     (close stream :abort t)
     (values nil total)))
 
@@ -342,7 +492,7 @@ Return (values OPEN-P NEXT-OFFSET), closing STREAM on completion or EPIPE."
     (check-type stdin (or null string))
     (check-type timeout (or null (integer 1 86400)))
     (unless (and (plusp (length program))
-                 (or search (char= (char program 0) #\/)))
+                 (or search (lispm-kernel/files:absolute-path-p program)))
       (exec-error "The program to run is a file, not ~S" program))
     (make-exec-spec :program program
                     :args args
@@ -370,9 +520,10 @@ Return (values OPEN-P NEXT-OFFSET), closing STREAM on completion or EPIPE."
       (write-string "\"" out)
       (terpri out))))
 
+#+unix
 (defun temporary-request-file (body)
   "Write BODY, a UTF-8 string, to a new temporary file and return its native path."
-  (let* ((base (string-right-trim "/" (or (sb-posix:getenv "TMPDIR") "/tmp")))
+  (let* ((base (lispm-kernel/files:temporary-directory-path))
          (template (concatenate 'string base "/lispm-http-XXXXXX")))
     (multiple-value-bind (fd path) (sb-posix:mkstemp template)
       (let ((ok nil))
@@ -388,7 +539,33 @@ Return (values OPEN-P NEXT-OFFSET), closing STREAM on completion or EPIPE."
                  (close stream)))
           (unless ok
             (handler-case (sb-posix:close fd) (sb-posix:syscall-error () nil))
-            (handler-case (sb-posix:unlink path) (sb-posix:syscall-error () nil))))))))
+            (lispm-kernel/files:unlink-file-quietly path)))))))
+
+#+win32
+(defun temporary-request-file (body)
+  "Write BODY, a UTF-8 string, to a new temporary file and return its native path."
+  (let ((base (lispm-kernel/files:temporary-directory-path))
+        (octets (sb-ext:string-to-octets body :external-format :utf-8)))
+    (loop repeat 64
+          for seq = (sb-ext:atomic-incf (car (load-time-value (cons 0 nil))))
+          for path = (format nil "~A/lispm-http-~D-~D-~8,'0X"
+                             base (sb-posix:getpid) seq (random #xFFFFFFFF))
+          for stream = (open (sb-ext:parse-native-namestring path)
+                             :direction :output
+                             :if-exists nil
+                             :if-does-not-exist :create
+                             :element-type '(unsigned-byte 8))
+          when stream
+            do (let ((ok nil))
+                 (unwind-protect
+                      (progn
+                        (write-sequence octets stream)
+                        (finish-output stream)
+                        (setf ok t)
+                        (return path))
+                   (close stream)
+                   (unless ok (lispm-kernel/files:unlink-file-quietly path)))))
+    (exec-error "Failed to create temporary HTTP request file in ~A" base)))
 
 (defun make-http-stream-spec (input &key chunk-transform finish-transform)
   "Validate HTTP request INPUT and return an `exec-spec' with optional transforms."
@@ -421,7 +598,7 @@ Return (values OPEN-P NEXT-OFFSET), closing STREAM on completion or EPIPE."
        :env resolved-env
        :stdin header-config
        :timeout (+ max-time 15)
-       :search (not (and (plusp (length curl)) (char= (char curl 0) #\/)))
+       :search (not (lispm-kernel/files:absolute-path-p curl))
        :cleanup-path file
        :chunk-transform chunk-transform
        :finish-transform finish-transform))))

@@ -85,12 +85,12 @@ seconds; return FILE's size.  INPUT is a plist of them."
              (checkpoint)
              (unless (eql (sb-ext:process-exit-code process) 0)
                (fetch-error "~A" (curl-failure process)))
-             (prog1 (sb-posix:stat-size (sb-posix:stat file))
+             (prog1 (let ((st (lispm-kernel/files:file-stamp file)))
+                      (if st (lispm-kernel/files:stamp-size st) 0))
                (setf fetched t)))
         (when process
           (stop-process process pipe *fetch-kill-seconds*)
           (sb-ext:process-close process))
         (close-wakeup-pipe pipe)
         (unless fetched
-          (handler-case (sb-posix:unlink file)
-            (sb-posix:syscall-error () nil)))))))
+          (lispm-kernel/files:unlink-file-quietly file))))))
