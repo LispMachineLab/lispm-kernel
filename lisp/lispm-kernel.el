@@ -821,25 +821,57 @@ nil for this computer).  Its standard error goes to the buffer
       (push runtime lispm-kernel--runtimes)
       runtime)))
 
+(defun lispm-kernel--read-tcp-endpoint (socket-path)
+  "Read `(:host HOST :port PORT)' from Windows endpoint descriptor SOCKET-PATH."
+  (when (file-readable-p socket-path)
+    (with-temp-buffer
+      (insert-file-contents socket-path)
+      (let ((data (condition-case nil
+                      (read (current-buffer))
+                    ((end-of-file invalid-read-syntax) nil))))
+        (when (and (listp data)
+                   (stringp (plist-get data :host))
+                   (integerp (plist-get data :port)))
+          data)))))
+
 (defun lispm-kernel-connect (socket-path &optional host)
-  "Connect to a persistent LispM kernel listening on Unix SOCKET-PATH.
-Return a live `lispm-kernel-runtime' speaking over that socket.  HOST,
-when given, names the TRAMP host prefix for remote path translation."
+  "Connect to a persistent LispM kernel listening on SOCKET-PATH.
+On Unix, SOCKET-PATH is a Unix domain socket.  On Windows, SOCKET-PATH is
+a descriptor file written by `lispm-kernel --socket' containing loopback TCP
+endpoint `(:host HOST :port PORT)'.  Return a live `lispm-kernel-runtime'.
+HOST, when given, names the TRAMP host prefix for remote path translation."
   (unless (and (stringp socket-path) (not (string-empty-p socket-path)))
     (signal 'lispm-kernel-state-error
             (list (format "Invalid kernel socket path: %S" socket-path))))
-  (let ((runtime (lispm-kernel--make-runtime :program socket-path
-                                            :socket-path socket-path
-                                            :host host)))
+  (let* ((runtime (lispm-kernel--make-runtime :program socket-path
+                                              :socket-path socket-path
+                                              :host host))
+         (proc-name (format "lispm-kernel<%s>" (file-name-nondirectory socket-path)))
+         (filter (lambda (_process string) (lispm-kernel--filter runtime string)))
+         (sentinel (lambda (process _event) (lispm-kernel--sentinel runtime process))))
     (setf (lispm-kernel-runtime-process runtime)
-          (make-network-process
-           :name (format "lispm-kernel<%s>" (file-name-nondirectory socket-path))
-           :family 'local
-           :service socket-path
-           :coding 'utf-8-unix
-           :noquery t
-           :filter (lambda (_process string) (lispm-kernel--filter runtime string))
-           :sentinel (lambda (process _event) (lispm-kernel--sentinel runtime process))))
+          (if (eq system-type 'windows-nt)
+              (let ((endpoint (lispm-kernel--read-tcp-endpoint socket-path)))
+                (unless endpoint
+                  (signal 'lispm-kernel-state-error
+                          (list (format "Cannot read Windows kernel endpoint: %s" socket-path))))
+                (make-network-process
+                 :name proc-name
+                 :family 'ipv4
+                 :host (plist-get endpoint :host)
+                 :service (plist-get endpoint :port)
+                 :coding 'utf-8-unix
+                 :noquery t
+                 :filter filter
+                 :sentinel sentinel))
+            (make-network-process
+             :name proc-name
+             :family 'local
+             :service socket-path
+             :coding 'utf-8-unix
+             :noquery t
+             :filter filter
+             :sentinel sentinel)))
     (push runtime lispm-kernel--runtimes)
     runtime))
 

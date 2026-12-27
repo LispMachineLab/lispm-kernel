@@ -94,11 +94,9 @@
 (defun try-native-realpath (path)
   "Return symlink-resolved native namestring for existing PATH, `:dangling' for
 a dangling symlink, or NIL when PATH does not exist."
-  (let ((lst (ignore-errors (sb-posix:lstat path))))
-    (when (and lst
-               (sb-posix:s-islnk (sb-posix:stat-mode lst))
-               (null (ignore-errors (sb-posix:stat path))))
-      (return-from try-native-realpath :dangling)))
+  (when (and (lispm-kernel/files:symlink-path-p path)
+             (null (lispm-kernel/files:file-stamp path :follow t)))
+    (return-from try-native-realpath :dangling))
   (handler-case
       (let* ((pn (sb-ext:parse-native-namestring path))
              (real (and pn (probe-file pn))))
@@ -108,12 +106,7 @@ a dangling symlink, or NIL when PATH does not exist."
 
 (defun parent-segment-path (cur)
   "Return parent directory of normalized absolute path CUR."
-  (if (string= cur "/")
-      "/"
-      (let ((slash (position #\/ cur :from-end t)))
-        (cond
-          ((or (null slash) (zerop slash)) "/")
-          (t (subseq cur 0 slash))))))
+  (lispm-kernel/files:parent-directory-path cur))
 
 (defun resolve-sandbox-path (path &optional root (expand-home t))
   "Resolve PATH in POSIX traversal order (symlinks before `..') using native namestrings.
@@ -125,17 +118,19 @@ Signals `algebraic-sandbox-error' on dangling symlinks."
                        (normalize-plan-path nil path :collapse-dotdot nil :expand-home t)
                        path))
          (anchored
-           (if (and (plusp (length expanded)) (char= (char expanded 0) #\/))
-               expanded
+           (if (lispm-kernel/files:absolute-path-p expanded)
+               (lispm-kernel/files:normalize-path-separators expanded)
                (let ((base (if (and (stringp root) (plusp (length root)))
                                (resolve-sandbox-path root nil expand-home)
-                               (or (ignore-errors (sb-posix:getcwd)) "/"))))
-                 (if (string= base "/")
-                     (concatenate 'string "/" expanded)
-                     (concatenate 'string (strip-trailing-slashes base) "/" expanded)))))
-         (cur "/")
-         (existing-prefix-p t))
-    (dolist (seg (split-slash-segments anchored))
+                               (or (ignore-errors (lispm-kernel/files:normalize-path-separators
+                                                   (sb-posix:getcwd)))
+                                   "/"))))
+                 (lispm-kernel/files:join-path base expanded)))))
+    (multiple-value-bind (root-prefix tail)
+        (lispm-kernel/files:split-path-root anchored)
+      (let ((cur (if (plusp (length root-prefix)) root-prefix "/"))
+            (existing-prefix-p t))
+        (dolist (seg (split-slash-segments tail))
       (checkpoint)
       (cond
         ((string= seg "."))
@@ -151,9 +146,7 @@ Signals `algebraic-sandbox-error' on dangling symlinks."
              (t
               (setf existing-prefix-p nil)))))
         (t
-         (let ((cand (if (string= cur "/")
-                         (concatenate 'string "/" seg)
-                         (concatenate 'string cur "/" seg))))
+         (let ((cand (lispm-kernel/files:join-path cur seg)))
            (if existing-prefix-p
                (let ((real (try-native-realpath cand)))
                  (cond
@@ -165,7 +158,7 @@ Signals `algebraic-sandbox-error' on dangling symlinks."
                    (t
                     (setf cur cand existing-prefix-p nil))))
                (setf cur cand))))))
-    (strip-trailing-slashes cur)))
+        (lispm-kernel/files:trim-trailing-separator cur)))))
 
 (defun path-within-prefix-p (path prefix)
   "Return T when canonical PATH equals PREFIX or lies strictly under directory PREFIX."

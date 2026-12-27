@@ -59,6 +59,8 @@
 (require 'subr-x)
 (require 'lispm-kernel)
 
+(declare-function zlib-decompress-region "decompress.c" (start end &optional allow-partial))
+
 (define-error 'lispm-kernel-program-error "LispM kernel program error" 'lispm-kernel-error)
 
 (defcustom lispm-kernel-program-source 'download
@@ -183,6 +185,16 @@ Returns nil when the pinned `:version' differs from current sources."
 
 ;;;; Programs
 
+(defun lispm-kernel-program--windows-target-p (&optional target)
+  "Return non-nil when TARGET (or this host) is a Windows target."
+  (let ((target (or target (lispm-kernel-program--target))))
+    (or (and target (string-search "-windows-" target))
+        (and (null target) (eq system-type 'windows-nt)))))
+
+(defun lispm-kernel-program--executable-suffix (&optional target)
+  "Return \".exe\" for Windows TARGET, else \"\"."
+  (if (lispm-kernel-program--windows-target-p target) ".exe" ""))
+
 (defun lispm-kernel-program--target (&optional configuration)
   "Return the prebuilt target triple for CONFIGURATION, or nil if unsupported.
 CONFIGURATION defaults to `system-configuration'."
@@ -191,15 +203,19 @@ CONFIGURATION defaults to `system-configuration'."
           ((string-match-p "\\`x86_64-apple-darwin" configuration) "x86_64-apple-darwin")
           ((string-match-p "\\`x86_64-[^-]+-linux-gnu\\'" configuration) "x86_64-unknown-linux-gnu")
           ((string-match-p "\\`\\(?:x86_64\\|amd64\\)-[^-]+-freebsd" configuration) "x86_64-unknown-freebsd")
-          ((string-match-p "\\`\\(?:aarch64\\|arm64\\)-[^-]+-freebsd" configuration) "aarch64-unknown-freebsd"))))
+          ((string-match-p "\\`\\(?:aarch64\\|arm64\\)-[^-]+-freebsd" configuration) "aarch64-unknown-freebsd")
+          ((string-match-p "\\`x86_64-[^-]+-\\(?:mingw32\\|windows\\)" configuration) "x86_64-pc-windows-msvc")
+          ((string-match-p "\\`\\(?:aarch64\\|arm64\\)-[^-]+-\\(?:mingw32\\|windows\\)" configuration) "aarch64-pc-windows-msvc"))))
 
 (defun lispm-kernel-program--asset (target)
   "Return the name the program for TARGET is published under, compressed."
-  (format "lispm-kernel-%s.gz" target))
+  (format "lispm-kernel-%s%s.gz" target (lispm-kernel-program--executable-suffix target)))
 
 (defun lispm-kernel-program--built-file ()
   "Return where SBCL builds the program."
-  (expand-file-name "build/lispm-kernel" lispm-kernel-program-source-directory))
+  (expand-file-name (concat "build/lispm-kernel"
+                            (if (eq system-type 'windows-nt) ".exe" ""))
+                    lispm-kernel-program-source-directory))
 
 (defun lispm-kernel-program--built-p ()
   "Return non-nil when SBCL has built a program."
@@ -221,7 +237,8 @@ CONFIGURATION defaults to `system-configuration'."
 TARGET defaults to `lispm-kernel-program--target'."
   (when-let* ((target (or target (lispm-kernel-program--target)))
               (version (lispm-kernel-program-source-version)))
-    (expand-file-name (concat "lispm-kernel-" target)
+    (expand-file-name (concat "lispm-kernel-" target
+                              (lispm-kernel-program--executable-suffix target))
                       (expand-file-name version (lispm-kernel-program--prebuilt-directory)))))
 
 (defun lispm-kernel-program--building-p ()
@@ -229,11 +246,12 @@ TARGET defaults to `lispm-kernel-program--target'."
   (eq lispm-kernel-program-source 'build))
 
 (defun lispm-kernel-program--freebsd-fallback-p ()
-  "Return non-nil on FreeBSD when no prebuilt program is pinned for these sources.
+  "Return non-nil on FreeBSD or Windows when no prebuilt program is pinned.
 In that case, fall back cleanly to building locally with SBCL."
   (and (not (lispm-kernel-program--building-p))
        (let ((target (lispm-kernel-program--target)))
-         (and target (string-suffix-p "-freebsd" target)))
+         (and target (or (string-suffix-p "-freebsd" target)
+                         (string-search "-windows-" target))))
        (not (lispm-kernel-program--pinned-sha256))))
 
 (defun lispm-kernel-program--effective-building-p ()
@@ -264,6 +282,24 @@ to an older built binary until a rebuild completes."
                       (lispm-kernel-program--source-files)))
              (lispm-kernel-program--built-file)))))
 
+(defun lispm-kernel-program--zlib-p ()
+  "Return non-nil when Emacs can decompress gzip archives in-process."
+  (and (fboundp 'zlib-available-p) (zlib-available-p)))
+
+(defun lispm-kernel-program--unpacker-available-p ()
+  "Return non-nil when either built-in zlib or external `gzip' is available."
+  (or (lispm-kernel-program--zlib-p) (executable-find "gzip")))
+
+(defun lispm-kernel-program--gunzip-zlib (compressed output)
+  "Decompress gzip file COMPRESSED into OUTPUT using built-in zlib."
+  (with-temp-buffer
+    (set-buffer-multibyte nil)
+    (insert-file-contents-literally compressed)
+    (unless (zlib-decompress-region (point-min) (point-max))
+      (error "Failed to decompress %s with zlib" compressed))
+    (let ((coding-system-for-write 'no-conversion))
+      (write-region (point-min) (point-max) output nil 'silent))))
+
 (defun lispm-kernel-program--plan ()
   "Return `build', `download', or nil for how to obtain a current binary."
   (if (lispm-kernel-program--effective-building-p)
@@ -275,7 +311,7 @@ to an older built binary until a rebuild completes."
          (not (lispm-kernel-program--current-file))
          (lispm-kernel-program--pinned-sha256)
          (executable-find "curl")
-         (executable-find "gzip")
+         (lispm-kernel-program--unpacker-available-p)
          'download)))
 
 (defun lispm-kernel-program--why-not-download ()
@@ -288,7 +324,7 @@ to an older built binary until a rebuild completes."
            (format "none is pinned for these sources (version %s); set `lispm-kernel-program-source' to `build' to build one"
                    version))
           ((not (executable-find "curl")) "downloading it needs curl")
-          ((not (executable-find "gzip")) "unpacking it needs gzip")
+          ((not (lispm-kernel-program--unpacker-available-p)) "unpacking it needs gzip or built-in zlib")
           (t "none is there"))))
 
 (defun lispm-kernel-program--why-not ()
@@ -440,7 +476,7 @@ pinned sum; failures are recorded in `lispm-kernel-program-problem' and
   (interactive)
   (let ((file (lispm-kernel-program--prebuilt-file))
         (sha256 (lispm-kernel-program--pinned-sha256)))
-    (unless (and file sha256 (executable-find "curl") (executable-find "gzip"))
+    (unless (and file sha256 (executable-find "curl") (lispm-kernel-program--unpacker-available-p))
       (user-error "No lispm-kernel program can be downloaded: %s"
                   (lispm-kernel-program--why-not-download)))
     (unless lispm-kernel-program--downloading
@@ -489,11 +525,18 @@ pinned sum; failures are recorded in `lispm-kernel-program-problem' and
                      ((not (equal (lispm-kernel-program--sha256 compressed) sha256))
                       (done (format "%s is not the program pinned for these sources: its SHA-256 differs, so it was refused"
                                     asset)))
-                     (t
+                     ((executable-find "gzip")
                       (setq lispm-kernel-program--downloading
                             (lispm-kernel-program--run "lispm-kernel unpack" buffer
                                                        (list "gzip" "-d" "-f" compressed)
-                                                       #'unpacked))))))
+                                                       #'unpacked)))
+                     (t
+                      (condition-case err
+                          (progn
+                            (lispm-kernel-program--gunzip-zlib
+                             compressed (file-name-sans-extension compressed))
+                            (unpacked t))
+                        (error (done (error-message-string err))))))))
           (setq lispm-kernel-program--downloading
                 (lispm-kernel-program--run "lispm-kernel download" buffer
                                            (list "curl" "--fail" "--progress-bar" "--show-error" "--location"
@@ -701,7 +744,7 @@ Call CALLBACK with (FILE nil) on success, or (nil PROBLEM) on failure."
      ((and (equal target (lispm-kernel-program--target))
            (lispm-kernel-program-file))
       (funcall callback (lispm-kernel-program-file) nil))
-     ((not (and file sha256 (executable-find "curl") (executable-find "gzip")))
+     ((not (and file sha256 (executable-find "curl") (lispm-kernel-program--unpacker-available-p)))
       (funcall callback nil (format "no pinned program for %s can be downloaded" target)))
      (t
       (let* ((asset (lispm-kernel-program--asset target))
@@ -730,10 +773,17 @@ Call CALLBACK with (FILE nil) on success, or (nil PROBLEM) on failure."
                       (finish nil "it could not be downloaded: missing archive"))
                      ((not (equal (lispm-kernel-program--sha256 compressed) sha256))
                       (finish nil (format "%s SHA-256 mismatch against pinned sum" asset)))
-                     (t
+                     ((executable-find "gzip")
                       (lispm-kernel-program--run "lispm-kernel target unpack" buffer
                                                  (list "gzip" "-d" "-f" compressed)
-                                                 #'unpacked)))))
+                                                 #'unpacked))
+                     (t
+                      (condition-case err
+                          (progn
+                            (lispm-kernel-program--gunzip-zlib
+                             compressed (file-name-sans-extension compressed))
+                            (unpacked t))
+                        (error (finish nil (error-message-string err))))))))
           (lispm-kernel-program--run "lispm-kernel target download" buffer
                                      (list "curl" "--fail" "--silent" "--show-error" "--location"
                                            "--retry" "2" "--output" compressed url)
@@ -769,26 +819,36 @@ Verifies that the uploaded file digest matches SHA256 before moving into place."
        (when (buffer-live-p check-buf) (kill-buffer check-buf))
        (if verified
            (funcall callback exec-cmd nil)
-         (let ((stage-buf (generate-new-buffer " *lispm-kernel ssh stage*" t)))
-           (lispm-kernel-program--run
-            "lispm-kernel ssh stage" stage-buf
-            (list "sh" "-c"
-                  (format "cat %s | %s %s"
-                          (shell-quote-argument local-file)
-                          (mapconcat #'shell-quote-argument ssh-args " ")
-                          (shell-quote-argument
-                           (lispm-kernel-program--remote-install-script
-                            remote-dir remote-path sha256))))
-            (lambda (staged)
-              (let ((err (and (buffer-live-p stage-buf)
-                              (with-current-buffer stage-buf
-                                (string-trim (buffer-string))))))
-                (when (buffer-live-p stage-buf) (kill-buffer stage-buf))
-                (if staged
-                    (funcall callback exec-cmd nil)
-                  (funcall callback nil
-                           (format "could not stage lispm-kernel to %s: %s"
-                                   host (or err "")))))))))))))
+         (let* ((stage-buf (generate-new-buffer " *lispm-kernel ssh stage*" t))
+                (stage-cmd (append ssh-args
+                                   (list (lispm-kernel-program--remote-install-script
+                                          remote-dir remote-path sha256))))
+                (proc (make-process
+                       :name "lispm-kernel ssh stage"
+                       :buffer stage-buf
+                       :command stage-cmd
+                       :connection-type 'pipe
+                       :coding 'no-conversion
+                       :noquery t
+                       :sentinel
+                       (lambda (process _event)
+                         (unless (process-live-p process)
+                           (let ((staged (and (eq (process-status process) 'exit)
+                                              (zerop (process-exit-status process))))
+                                 (err (and (buffer-live-p stage-buf)
+                                           (with-current-buffer stage-buf
+                                             (string-trim (buffer-string))))))
+                             (when (buffer-live-p stage-buf) (kill-buffer stage-buf))
+                             (if staged
+                                 (funcall callback exec-cmd nil)
+                               (funcall callback nil
+                                        (format "could not stage lispm-kernel to %s: %s"
+                                                host (or err ""))))))))))
+           (with-temp-buffer
+             (set-buffer-multibyte nil)
+             (insert-file-contents-literally local-file)
+             (process-send-region proc (point-min) (point-max)))
+           (process-send-eof proc)))))))
 
 (defun lispm-kernel-program-stage-ssh (host callback)
   "Stage a SHA-256 verified kernel program to SSH HOST in the background.

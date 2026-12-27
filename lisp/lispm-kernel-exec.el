@@ -142,7 +142,9 @@ name alone removing it, and PWD, DIRECTORY."
     (nreverse entries)))
 
 (defconst lispm-kernel-exec--host-variables
-  '("PATH" "HOME" "USER" "LOGNAME" "SHELL" "TMPDIR" "PWD" "OLDPWD" "SHLVL" "_")
+  '("PATH" "HOME" "USER" "LOGNAME" "SHELL" "TMPDIR" "PWD" "OLDPWD" "SHLVL" "_"
+    "COMSPEC" "SYSTEMROOT" "USERPROFILE" "APPDATA" "LOCALAPPDATA"
+    "TEMP" "TMP" "PATHEXT" "WINDIR")
   "Environment variables owned by the host running the kernel.")
 
 (defun lispm-kernel-exec--remote-environment (local-directory)

@@ -42,16 +42,31 @@
 ;;; it we retry the lock-free dequeue with a sleep; the send path still
 ;;; takes no mailbox mutex.
 
+#+(or linux darwin)
 (sb-alien:define-alien-routine ("futex_wait" %mbox-futex-wait) sb-alien:int
   (word sb-alien:system-area-pointer) (expected sb-alien:int)
   (seconds sb-alien:long) (microseconds sb-alien:unsigned-long))
+#+(or linux darwin)
 (sb-alien:define-alien-routine ("futex_wake" %mbox-futex-wake) sb-alien:int
   (word sb-alien:system-area-pointer) (count sb-alien:int))
 
+#-(or linux darwin)
+(defun %mbox-futex-wait (word expected seconds microseconds)
+  (declare (ignore word expected seconds microseconds))
+  -1)
+
+#-(or linux darwin)
+(defun %mbox-futex-wake (word count)
+  (declare (ignore word count))
+  0)
+
 (defun native-mbox-wakeup-p ()
+  #+(or linux darwin)
   (and (sb-sys:find-foreign-symbol-address "futex_wait")
        (sb-sys:find-foreign-symbol-address "futex_wake")
-       t))
+       t)
+  #-(or linux darwin)
+  nil)
 
 (deftype mbox-waiter () '(simple-array (unsigned-byte 32) (1)))
 
