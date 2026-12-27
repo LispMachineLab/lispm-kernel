@@ -524,13 +524,16 @@ return (values MIN MAX END); else nil."
          (not (char= (char name 0) #\.))
          (not (member name *excluded-directories* :test #'string=)))))
 
-(defun expand-search-entries (entries glob-predicate &optional dir-predicate)
+(defun expand-search-entries (entries glob-predicate &optional dir-predicate on-file)
   "Expand any directory entries (ending in /) in ENTRIES in depth-first
 lexicographical order, filtering discovered files by GLOB-PREDICATE.
 When DIR-PREDICATE is non-nil, directories for which it returns NIL are
-pruned before descending."
+pruned before descending.  When ON-FILE is non-nil, it is invoked on each
+discovered file before accumulating it so callers can enforce early budgets."
   (let ((stack (copy-list entries))
-        (files '()))
+        (files '())
+        (entry-count 0))
+    (declare (type fixnum entry-count))
     (loop while stack
           do (checkpoint)
              (let ((next (pop stack)))
@@ -539,6 +542,9 @@ pruned before descending."
                      (when (or (null dir-predicate) (funcall dir-predicate dir))
                        (let ((names (sort (copy-list (lispm-kernel/files:directory-names dir)) #'string<)))
                          (dolist (name (nreverse names))
+                           (when (zerop (logand entry-count 63))
+                             (checkpoint))
+                           (incf entry-count)
                            (unless (char= (char name 0) #\.)
                              (let* ((full (concatenate 'string dir "/" name))
                                     (lstamp (lispm-kernel/files:file-stamp full :follow nil)))
@@ -556,7 +562,10 @@ pruned before descending."
                                       (when (and fstamp (eq (lispm-kernel/files:stamp-kind fstamp) :regular))
                                         (when (or (null glob-predicate) (funcall glob-predicate full))
                                           (push full stack)))))))))))))
-                   (push next files))))
+                   (progn
+                     (when on-file
+                       (funcall on-file next))
+                     (push next files)))))
     (nreverse files)))
 
 ;;;; Scanning files in parallel

@@ -342,13 +342,15 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
 
 ;;;; Execution context & fail-closed algebraic effect handlers
 
-(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes budget-owner overlay-owner (root ".") sandbox))
+(defstruct (plan-exec-ctx (:constructor make-plan-exec-ctx (&key max-bytes budget-owner overlay-owner
+                                                                 (root ".") sandbox track-observations))
                           (:copier nil))
   "Thread-safe execution context collecting staged patches, wire budgets, and overlay indexes."
   (lock (sb-thread:make-mutex :name "plan-exec-ctx") :read-only t)
   (root "." :type string :read-only t)
   (sandbox nil :type (or null algebraic-sandbox-policy) :read-only t)
   (staged-patches '() :type list)
+  (track-observations nil :type boolean :read-only t)
   (observations '() :type list)
   (observation-table (make-hash-table :test #'equal) :type hash-table :read-only t)
   (observation-bytes 0 :type (integer 0))
@@ -452,19 +454,24 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
   "Estimate retained bytes for one Observation Set entry on PATH."
   (+ 96 (utf8-byte-length path *plan-max-observation-bytes*)))
 
-(defun record-fs-observation (ctx path op &optional stamp)
-  "Record a deduplicated, budget-bounded filesystem observation for PATH and OP on CTX."
-  (when (and ctx (stringp path) (plusp (length path)))
-    (let ((tbl (plan-exec-ctx-observation-table ctx)))
-      (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
-        (when (nth-value 1 (gethash path tbl))
-          (return-from record-fs-observation nil))))
-    (let ((obs (make-fs-observation path op stamp))
-          (sz (observation-entry-bytes path)))
-      (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
-        (let ((tbl (plan-exec-ctx-observation-table ctx)))
-          (unless (nth-value 1 (gethash path tbl))
-            (when (>= (hash-table-count tbl) *plan-max-observations*)
+(defun obs-stamp-equal-p (a b)
+  "Return true when observations A and B recorded identical filesystem stamps."
+  (and (eq (getf a :kind) (getf b :kind))
+       (eql (getf a :dev) (getf b :dev))
+       (eql (getf a :ino) (getf b :ino))
+       (eql (getf a :size) (getf b :size))
+       (eql (getf a :mtime) (getf b :mtime))
+       (eql (getf a :ctime) (getf b :ctime))))
+
+(defun insert-observation-locked (ctx obs)
+  "Insert OBS into CTX under CTX's lock. Deduplicates identical stamps; preserves conflicting stamps."
+  (let* ((opath (getf obs :path))
+         (tbl (plan-exec-ctx-observation-table ctx)))
+    (when (stringp opath)
+      (multiple-value-bind (existing found-p) (gethash opath tbl)
+        (unless (and found-p (obs-stamp-equal-p existing obs))
+          (let ((sz (observation-entry-bytes opath)))
+            (when (>= (length (plan-exec-ctx-observations ctx)) *plan-max-observations*)
               (error 'plan-budget-error
                      :reason (format nil "Filesystem observation set exceeds ~D-path limit"
                                      *plan-max-observations*)))
@@ -472,9 +479,19 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
               (error 'plan-budget-error
                      :reason (format nil "Filesystem observation set exceeds ~D-byte limit"
                                      *plan-max-observation-bytes*)))
-            (setf (gethash (getf obs :path) tbl) obs)
+            (unless found-p
+              (setf (gethash opath tbl) obs))
             (incf (plan-exec-ctx-observation-bytes ctx) sz)
             (push obs (plan-exec-ctx-observations ctx))))))))
+
+(defun record-fs-observation (ctx path op &optional stamp)
+  "Record a filesystem observation for PATH and OP on CTX when observation tracking is enabled.
+Deduplicates identical stamps while preserving conflicting stamps so snapshot verification catches drift."
+  (when (and ctx (plan-exec-ctx-track-observations ctx)
+             (stringp path) (plusp (length path)))
+    (let ((obs (make-fs-observation path op stamp)))
+      (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+        (insert-observation-locked ctx obs)))))
 
 (defun merge-exec-ctx (parent child)
   "Charge CHILD's accumulated wire and overlay-key bytes against PARENT's root owners and commit patches."
@@ -535,24 +552,10 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
         (record-cache-hit parent child-hits))
       (dolist (p patches)
         (record-staged-patch parent p))
-      (when obs
+      (when (and obs (plan-exec-ctx-track-observations parent))
         (sb-thread:with-mutex ((plan-exec-ctx-lock parent))
-          (let ((tbl (plan-exec-ctx-observation-table parent)))
-            (dolist (o obs)
-              (let ((opath (getf o :path)))
-                (when (and (stringp opath) (not (nth-value 1 (gethash opath tbl))))
-                  (let ((sz (observation-entry-bytes opath)))
-                    (when (>= (hash-table-count tbl) *plan-max-observations*)
-                      (error 'plan-budget-error
-                             :reason (format nil "Filesystem observation set exceeds ~D-path limit"
-                                             *plan-max-observations*)))
-                    (when (> (+ (plan-exec-ctx-observation-bytes parent) sz) *plan-max-observation-bytes*)
-                      (error 'plan-budget-error
-                             :reason (format nil "Filesystem observation set exceeds ~D-byte limit"
-                                             *plan-max-observation-bytes*)))
-                    (setf (gethash opath tbl) o)
-                    (incf (plan-exec-ctx-observation-bytes parent) sz)
-                    (push o (plan-exec-ctx-observations parent))))))))))))
+          (dolist (o obs)
+            (insert-observation-locked parent o)))))))
 
 (defun build-overlay-index (config root &optional ctx)
   "Build a bounded normalized hash-table index for `:overlay' CONFIG (first-match wins)."
@@ -957,20 +960,26 @@ Returns (values VALUE HANDLED-P)."
                            path))
          (glob-pred (lispm-kernel::make-glob-predicate
                      glob (if is-dir path nil)))
+         (track-obs (and ctx (plan-exec-ctx-track-observations ctx)))
          (sb-dir-pred (when (algebraic-sandbox-path-constrained-p sandbox)
                         (lambda (d) (algebraic-sandbox-path-allowed-p d sandbox nil))))
          (dir-pred (cond
-                     ((and ctx sb-dir-pred)
+                     ((and track-obs sb-dir-pred)
                       (lambda (d)
                         (when (funcall sb-dir-pred d)
                           (record-fs-observation ctx d :search-files)
                           t)))
-                     (ctx
+                     (track-obs
                       (lambda (d)
                         (record-fs-observation ctx d :search-files)
                         t))
                      (t sb-dir-pred)))
-         (all-files (lispm-kernel::expand-search-entries (list search-entry) glob-pred dir-pred))
+         (file-observer (when track-obs
+                          (lambda (file)
+                            (when (or (not (algebraic-sandbox-path-constrained-p sandbox))
+                                      (algebraic-sandbox-path-allowed-p file sandbox nil))
+                              (record-fs-observation ctx file :search-files)))))
+         (all-files (lispm-kernel::expand-search-entries (list search-entry) glob-pred dir-pred file-observer))
          (items '())
          (count 0))
     (declare (ignore _) (type fixnum count))
@@ -980,12 +989,9 @@ Returns (values VALUE HANDLED-P)."
       (incf count)
       (when (or (not (algebraic-sandbox-path-constrained-p sandbox))
                 (algebraic-sandbox-path-allowed-p file sandbox nil))
-        (let ((fstamp (when ctx (file-stamp file :follow t))))
-          (when ctx
-            (record-fs-observation ctx file :search-files fstamp))
-          (let ((entry (lispm-kernel::scan-one-file file matcher (* 1024 1024) 200)))
-            (when (consp entry)
-              (push entry items))))))
+        (let ((entry (lispm-kernel::scan-one-file file matcher (* 1024 1024) 200)))
+          (when (consp entry)
+            (push entry items)))))
     (values (nreverse items) nil)))
 
 (defun run-builtin-op (op args &optional ctx)

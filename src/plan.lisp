@@ -978,6 +978,7 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
                           (:copier nil))
   "Result of compiling a surface plan into scheduled parallel waves."
   (waves '() :type list :read-only t)
+  (waves-vec (coerce waves 'simple-vector) :type simple-vector :read-only t)
   (refs '() :type list :read-only t)
   (stats '() :type list :read-only t)
   (root "." :type string :read-only t)

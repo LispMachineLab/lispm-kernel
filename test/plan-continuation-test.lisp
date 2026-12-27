@@ -426,7 +426,7 @@
         (is (not (string= fp1 fp4)))
         (is (null (lispm-kernel/plan::compute-registry-fingerprint r5)))
         (is (null (lispm-kernel/plan::compute-registry-fingerprint r6)))))
-    ;; H2: Observation set enforces *plan-max-observations* budget fail-closed
+    ;; H2/K2: Non-suspending plan is NOT bounded by observation limit, while suspending plan enforces it
     (let ((lispm-kernel/plan::*plan-max-observations* 2)
           (f1 (path dir "o1.txt"))
           (f2 (path dir "o2.txt"))
@@ -434,12 +434,47 @@
       (dolist (f (list f1 f2 f3))
         (with-open-file (out f :direction :output :if-exists :supersede)
           (write-string "x" out)))
+      ;; Ordinary non-suspending plan succeeds
+      (let ((ok (lispm-kernel/plan:execute-plan
+                 `(:seq (:perform :read-file :id "r1" :path ,f1)
+                        (:perform :read-file :id "r2" :path ,f2)
+                        (:perform :read-file :id "r3" :path ,f3))
+                 :root dir :allow-suspend nil)))
+        (is (eq (getf ok :status) :completed)))
+      ;; Suspending plan enforces *plan-max-observations* fail-closed
       (signals lispm-kernel/plan:plan-budget-error
         (lispm-kernel/plan:execute-plan
          `(:seq (:perform :read-file :id "r1" :path ,f1)
                 (:perform :read-file :id "r2" :path ,f2)
-                (:perform :read-file :id "r3" :path ,f3))
-         :root dir)))
+                (:perform :read-file :id "r3" :path ,f3)
+                (:perform :llm-complete :id "l" :prompt "ok"))
+         :root dir :sandbox :interactive :allow-suspend t)))
+    ;; K1: Parent reads V1, external edit -> V2, fallback primary reads V2 & suspends -> resume MUST reject
+    (let* ((cfile (path dir "conflict-obs.txt"))
+           (executors (let ((tbl (make-hash-table :test #'equal)))
+                        (setf (gethash :echo tbl)
+                              (lambda (args)
+                                (when (equal (getf args :value) :mutate)
+                                  (with-open-file (out cfile :direction :output :if-exists :overwrite)
+                                    (write-string "v2-conflicting-length" out)))
+                                (getf args :value)))
+                        tbl)))
+      (with-open-file (out cfile :direction :output :if-exists :supersede)
+        (write-string "v1" out))
+      (let* ((plan `(:seq
+                     (:perform :read-file :id "p1" :path ,cfile)
+                     (:call :echo :id "mut" :value :mutate)
+                     (:fallback
+                      (:seq
+                       (:perform :read-file :id "c1" :path ,cfile)
+                       (:perform :llm-complete :id "ask" :prompt "conflict?"))
+                      (:call :echo :id "bk" :value "backup"))))
+             (susp (lispm-kernel/plan:execute-plan plan :root dir :executors executors
+                                                   :use-cache nil :allow-suspend t
+                                                   :consistency :snapshot)))
+        (is (eq (getf susp :status) :suspended))
+        (signals lispm-kernel/plan:plan-snapshot-stale-error
+          (lispm-kernel/plan:resume-plan (getf susp :handle) '((:id "ask" :value "ok"))))))
     ;; H3: :search-files records traversed subdirectories so new file in subdir invalidates :snapshot
     (let* ((sub (path dir "proj/src"))
            (existing (path sub "a.txt"))
