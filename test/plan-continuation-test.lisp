@@ -371,10 +371,14 @@
                  (:call :echo :id "c" :value 3))
            (:call :echo :id "bk" :value "should-not-recover"))
          :root dir)))
-    ;; H4: Registry fingerprint distinguishes in-schema, algebra, and constant-merge-key closures
+    ;; H4: Registry fingerprint distinguishes constant-merge-key, in-schema, algebra,
+    ;; and fails closed (NIL) for unverifiable argument-dependent custom closures
     (let* ((r1 (make-hash-table :test #'eq))
            (r2 (make-hash-table :test #'eq))
-           (r3 (make-hash-table :test #'eq)))
+           (r3 (make-hash-table :test #'eq))
+           (r4 (make-hash-table :test #'eq))
+           (r5 (make-hash-table :test #'eq))
+           (r6 (make-hash-table :test #'eq)))
       (setf (gethash :custom-op r1)
             (lispm-kernel/plan:make-op-spec
              :name :custom-op :effect :pure :out-type :string
@@ -393,9 +397,32 @@
              :in-schema (list (lispm-kernel/plan:make-arg-spec :x :integer t))
              :algebra '(:pure :batchable)
              :merge-key-fn (lispm-kernel/plan::constant-merge-key :batch-a)))
+      (setf (gethash :custom-op r4)
+            (lispm-kernel/plan:make-op-spec
+             :name :custom-op :effect :pure :out-type :string
+             :in-schema (list (lispm-kernel/plan:make-arg-spec :x :string t))
+             :algebra '(:pure :cacheable :batchable)
+             :merge-key-fn (lispm-kernel/plan::constant-merge-key :batch-a)))
+      ;; Unverifiable argument-dependent merge-key-fn closure -> NIL (fail-closed)
+      (setf (gethash :custom-op r5)
+            (lispm-kernel/plan:make-op-spec
+             :name :custom-op :effect :pure :out-type :string
+             :in-schema (list (lispm-kernel/plan:make-arg-spec :x :string t))
+             :algebra '(:pure :batchable)
+             :merge-key-fn (lambda (op args) (declare (ignore op)) (getf args :x))))
+      ;; Unverifiable custom resource-fn closure -> NIL (fail-closed)
+      (setf (gethash :custom-op r6)
+            (lispm-kernel/plan:make-op-spec
+             :name :custom-op :effect :read-fs :out-type :string
+             :in-schema (list (lispm-kernel/plan:make-arg-spec :x :string t))
+             :resource-fn (lambda (args root) (declare (ignore root)) (getf args :x))))
       (let ((fp1 (lispm-kernel/plan::compute-registry-fingerprint r1))
             (fp2 (lispm-kernel/plan::compute-registry-fingerprint r2))
-            (fp3 (lispm-kernel/plan::compute-registry-fingerprint r3)))
+            (fp3 (lispm-kernel/plan::compute-registry-fingerprint r3))
+            (fp4 (lispm-kernel/plan::compute-registry-fingerprint r4)))
+        (is (stringp fp1))
         (is (not (string= fp1 fp2)))
         (is (not (string= fp1 fp3)))
-        (is (not (string= fp2 fp3)))))))
+        (is (not (string= fp1 fp4)))
+        (is (null (lispm-kernel/plan::compute-registry-fingerprint r5)))
+        (is (null (lispm-kernel/plan::compute-registry-fingerprint r6)))))))

@@ -1471,11 +1471,16 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
   (let ((buf (getf args :buffer)))
     (if (stringp buf) buf :all)))
 
+(defvar *known-merge-key-ids* (make-hash-table :test #'eq)
+  "Registry mapping known built-in merge-key closures to stable semantic identifiers.")
+
 (defun constant-merge-key (key)
-  "Return a merge-key closure always returning KEY."
-  (lambda (op args)
-    (declare (ignore op args))
-    key))
+  "Return a merge-key closure always returning KEY, registered with a stable semantic ID."
+  (let ((fn (lambda (op args)
+              (declare (ignore op args))
+              key)))
+    (setf (gethash fn *known-merge-key-ids*) (list :constant-merge-key key))
+    fn))
 
 (defun build-default-op-registry ()
   "Construct the immutable default operator registry table keyed by keyword."

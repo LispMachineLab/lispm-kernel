@@ -414,11 +414,13 @@
            (kernel-replay (if has-write :one-shot :multi-shot))
            (host-replay (if has-host :requires-host-policy :none))
            (forkable (eq kernel-replay :multi-shot))
-           ;; Only top-level frames with preserved source and no custom process-local executors are durable.
+           ;; Only top-level frames with preserved source, no custom process-local executors,
+           ;; and a verifiable registry fingerprint are durable.
            (durable (and forkable
                          (= (length frames) 1)
                          (not (null source-sexp))
-                         (null executors))))
+                         (null executors)
+                         (not (null (compute-registry-fingerprint registry))))))
       (list :kernel-replay kernel-replay
             :host-replay host-replay
             :forkable forkable
@@ -1126,53 +1128,48 @@ Validates policy, filesystem topology/observations, and resolutions BEFORE consu
     (loop for k in (sort keys #'string<)
           collect (list :id (copy-seq k) :value (wire-safe-value (gethash k by-id))))))
 
-(defun canonical-fn-signature (fn &key probe-args)
-  "Return a deterministic wire-safe identifier for function FN (or `:none').
-When PROBE-ARGS is non-nil, also probe `(apply fn probe-args)' so closures
-such as `constant-merge-key' include their captured constant key in the digest."
-  (if (null fn)
-      :none
-      (multiple-value-bind (_lambda _closure name) (function-lambda-expression fn)
-        (declare (ignore _lambda _closure))
-        (let ((base (cond
-                      ((symbolp name)
-                       (list :fn (if (symbol-package name)
-                                     (package-name (symbol-package name))
-                                     "UNINTERNED")
-                             (symbol-name name)))
-                      ((and (consp name) (proper-list-p name) (every #'symbolp name))
-                       (list :fn-list (mapcar #'symbol-name name)))
-                      (t :anonymous)))
-              (probe (when probe-args
-                       (handler-case (list :const (wire-safe-value (apply fn probe-args)))
-                         (error () :dynamic)))))
-          (if probe-args
-              (list base probe)
-              base)))))
+(defun known-resource-fn-id (fn)
+  "Return a stable semantic identifier for known built-in resource-fn FN, `:none' for NIL, or NIL if unverifiable."
+  (cond
+    ((null fn) :none)
+    ((eq fn #'path-resource) :path-resource)
+    ((eq fn #'dir-resource) :dir-resource)
+    ((eq fn #'buffer-resource) :buffer-resource)
+    (t nil)))
+
+(defun known-merge-key-fn-id (fn)
+  "Return a stable semantic identifier for known built-in merge-key-fn FN, `:none' for NIL, or NIL if unverifiable."
+  (cond
+    ((null fn) :none)
+    (t (gethash fn *known-merge-key-ids*))))
 
 (defun compute-registry-fingerprint (registry)
-  "Compute a deterministic SHA-256 fingerprint of all operator specs in REGISTRY."
+  "Compute a deterministic pure SHA-256 fingerprint of all operator specs in REGISTRY.
+Returns NIL (fail-closed for durable export) if any operator carries an unverifiable custom callback."
   (let ((entries '()))
     (maphash (lambda (name spec)
-               (let ((schema (sort (mapcar (lambda (a)
-                                             (list (arg-spec-key a)
-                                                   (arg-spec-type a)
-                                                   (and (arg-spec-required a) t)))
-                                           (op-spec-in-schema spec))
-                                   #'string< :key (lambda (e) (symbol-name (first e)))))
-                     (alg (sort (copy-list (op-spec-algebra spec))
-                                #'string< :key #'symbol-name)))
-                 (push (list name
-                             (op-spec-effect spec)
-                             (op-spec-out-type spec)
-                             (op-spec-host spec)
-                             (and (op-spec-suspendable spec) t)
-                             schema
-                             alg
-                             (canonical-fn-signature (op-spec-resource-fn spec))
-                             (canonical-fn-signature (op-spec-merge-key-fn spec)
-                                                     :probe-args (list name '())))
-                       entries)))
+               (let ((res-id (known-resource-fn-id (op-spec-resource-fn spec)))
+                     (mk-id (known-merge-key-fn-id (op-spec-merge-key-fn spec))))
+                 (when (or (null res-id) (null mk-id))
+                   (return-from compute-registry-fingerprint nil))
+                 (let ((schema (sort (mapcar (lambda (a)
+                                               (list (arg-spec-key a)
+                                                     (arg-spec-type a)
+                                                     (and (arg-spec-required a) t)))
+                                             (op-spec-in-schema spec))
+                                     #'string< :key (lambda (e) (symbol-name (first e)))))
+                       (alg (sort (copy-list (op-spec-algebra spec))
+                                  #'string< :key #'symbol-name)))
+                   (push (list name
+                               (op-spec-effect spec)
+                               (op-spec-out-type spec)
+                               (op-spec-host spec)
+                               (and (op-spec-suspendable spec) t)
+                               schema
+                               alg
+                               res-id
+                               mk-id)
+                         entries))))
              registry)
     (setf entries (sort entries #'string< :key (lambda (e) (symbol-name (first e)))))
     (lispm-kernel/merkle:sha256-hex
@@ -1206,15 +1203,18 @@ such as `constant-merge-key' include their captured constant key in the digest."
     (unless (resident-continuation-source-sexp cont)
       (error 'plan-continuation-error
              :reason "Continuation lacks source S-expression required for durable export"))
-    (multiple-value-bind (key key-id) (continuation-hmac-key)
-      (let* ((top (first (resident-continuation-frames cont)))
-             (susp-idx (1- (waves-frame-next-index top)))
-             (susp-wave (and (>= susp-idx 0)
-                             (nth susp-idx (compiled-plan-waves (waves-frame-compiled top)))))
-             (payload (list :version 1
-                            :key-id key-id
-                            :registry-fingerprint (compute-registry-fingerprint
-                                                   (resident-continuation-registry cont))
+    (let ((reg-fp (compute-registry-fingerprint (resident-continuation-registry cont))))
+      (unless (stringp reg-fp)
+        (error 'plan-continuation-error
+               :reason "Registry contains unverifiable custom callback; cannot export durable continuation"))
+      (multiple-value-bind (key key-id) (continuation-hmac-key)
+        (let* ((top (first (resident-continuation-frames cont)))
+               (susp-idx (1- (waves-frame-next-index top)))
+               (susp-wave (and (>= susp-idx 0)
+                               (nth susp-idx (compiled-plan-waves (waves-frame-compiled top)))))
+               (payload (list :version 1
+                              :key-id key-id
+                              :registry-fingerprint reg-fp
                             :suspended-wave-sig (wave-suspension-signature susp-wave)
                             :max-bytes (resident-continuation-max-bytes cont)
                             :workflow-id (copy-seq (resident-continuation-workflow-id cont))
@@ -1230,10 +1230,10 @@ such as `constant-merge-key' include their captured constant key in the digest."
                             :pending-requests (clone-plan-value (resident-continuation-pending-requests cont))
                             :replay-policy (copy-list (resident-continuation-replay-policy cont))
                             :ctx-snapshot (clone-plan-value (resident-continuation-ctx-snapshot cont))))
-             (canonical-text (lispm-kernel/wire:message-string payload))
-             (mac (hmac-sha256-hex key
-                                   (sb-ext:string-to-octets canonical-text :external-format :utf-8))))
-        (list :snapshot-v1 payload :mac mac)))))
+              (canonical-text (lispm-kernel/wire:message-string payload))
+              (mac (hmac-sha256-hex key
+                                    (sb-ext:string-to-octets canonical-text :external-format :utf-8))))
+         (list :snapshot-v1 payload :mac mac))))))
 
 (defun restore-durable-continuation (envelope &key sandbox)
   "Verify HMAC-SHA256, registry fingerprint, and structural wave signature of ENVELOPE."
