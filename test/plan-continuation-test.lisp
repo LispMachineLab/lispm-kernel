@@ -370,4 +370,32 @@
                  (:call :echo :id "b" :value 2)
                  (:call :echo :id "c" :value 3))
            (:call :echo :id "bk" :value "should-not-recover"))
-         :root dir)))))
+         :root dir)))
+    ;; H4: Registry fingerprint distinguishes in-schema, algebra, and constant-merge-key closures
+    (let* ((r1 (make-hash-table :test #'eq))
+           (r2 (make-hash-table :test #'eq))
+           (r3 (make-hash-table :test #'eq)))
+      (setf (gethash :custom-op r1)
+            (lispm-kernel/plan:make-op-spec
+             :name :custom-op :effect :pure :out-type :string
+             :in-schema (list (lispm-kernel/plan:make-arg-spec :x :string t))
+             :algebra '(:pure :batchable)
+             :merge-key-fn (lispm-kernel/plan::constant-merge-key :batch-a)))
+      (setf (gethash :custom-op r2)
+            (lispm-kernel/plan:make-op-spec
+             :name :custom-op :effect :pure :out-type :string
+             :in-schema (list (lispm-kernel/plan:make-arg-spec :x :string t))
+             :algebra '(:pure :batchable)
+             :merge-key-fn (lispm-kernel/plan::constant-merge-key :batch-b)))
+      (setf (gethash :custom-op r3)
+            (lispm-kernel/plan:make-op-spec
+             :name :custom-op :effect :pure :out-type :string
+             :in-schema (list (lispm-kernel/plan:make-arg-spec :x :integer t))
+             :algebra '(:pure :batchable)
+             :merge-key-fn (lispm-kernel/plan::constant-merge-key :batch-a)))
+      (let ((fp1 (lispm-kernel/plan::compute-registry-fingerprint r1))
+            (fp2 (lispm-kernel/plan::compute-registry-fingerprint r2))
+            (fp3 (lispm-kernel/plan::compute-registry-fingerprint r3)))
+        (is (not (string= fp1 fp2)))
+        (is (not (string= fp1 fp3)))
+        (is (not (string= fp2 fp3)))))))

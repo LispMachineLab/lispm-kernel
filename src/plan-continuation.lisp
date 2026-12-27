@@ -1126,21 +1126,29 @@ Validates policy, filesystem topology/observations, and resolutions BEFORE consu
     (loop for k in (sort keys #'string<)
           collect (list :id (copy-seq k) :value (wire-safe-value (gethash k by-id))))))
 
-(defun canonical-fn-signature (fn)
-  "Return a deterministic wire-safe identifier for function FN (or `:none')."
+(defun canonical-fn-signature (fn &key probe-args)
+  "Return a deterministic wire-safe identifier for function FN (or `:none').
+When PROBE-ARGS is non-nil, also probe `(apply fn probe-args)' so closures
+such as `constant-merge-key' include their captured constant key in the digest."
   (if (null fn)
       :none
       (multiple-value-bind (_lambda _closure name) (function-lambda-expression fn)
         (declare (ignore _lambda _closure))
-        (cond
-          ((symbolp name)
-           (list :fn (if (symbol-package name)
-                         (package-name (symbol-package name))
-                         "UNINTERNED")
-                 (symbol-name name)))
-          ((and (consp name) (proper-list-p name) (every #'symbolp name))
-           (list :fn-list (mapcar #'symbol-name name)))
-          (t :anonymous)))))
+        (let ((base (cond
+                      ((symbolp name)
+                       (list :fn (if (symbol-package name)
+                                     (package-name (symbol-package name))
+                                     "UNINTERNED")
+                             (symbol-name name)))
+                      ((and (consp name) (proper-list-p name) (every #'symbolp name))
+                       (list :fn-list (mapcar #'symbol-name name)))
+                      (t :anonymous)))
+              (probe (when probe-args
+                       (handler-case (list :const (wire-safe-value (apply fn probe-args)))
+                         (error () :dynamic)))))
+          (if probe-args
+              (list base probe)
+              base)))))
 
 (defun compute-registry-fingerprint (registry)
   "Compute a deterministic SHA-256 fingerprint of all operator specs in REGISTRY."
@@ -1162,7 +1170,8 @@ Validates policy, filesystem topology/observations, and resolutions BEFORE consu
                              schema
                              alg
                              (canonical-fn-signature (op-spec-resource-fn spec))
-                             (canonical-fn-signature (op-spec-merge-key-fn spec)))
+                             (canonical-fn-signature (op-spec-merge-key-fn spec)
+                                                     :probe-args (list name '())))
                        entries)))
              registry)
     (setf entries (sort entries #'string< :key (lambda (e) (symbol-name (first e)))))
