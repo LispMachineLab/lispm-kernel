@@ -325,4 +325,49 @@
       (is (eq (getf nested :status) :suspended))
       (is (null (getf (getf nested :replay-policy) :durable)))
       (signals lispm-kernel/plan:plan-continuation-error
-        (lispm-kernel/plan:export-durable-continuation (getf nested :handle))))))
+        (lispm-kernel/plan:export-durable-continuation (getf nested :handle))))
+    ;; M1: Post-resume staged patch inside a suspended splice is preserved on splice exit
+    (let* ((target (path dir "spliced-out.txt"))
+           (plan `(:seq
+                   (:call :echo :id "child"
+                          :value (:returning (:ref "w")
+                                   (:seq
+                                    (:perform :human-approve :id "ok" :prompt "apply?")
+                                    (:perform :write-file :id "w" :path ,target :content "from-splice"))))
+                   (:splice :id "sp" :plan (:ref "child") :allow (:write-fs :human) :out-type :any)))
+           (susp (lispm-kernel/plan:execute-plan plan :root dir
+                                                 :sandbox (list :preset :interactive
+                                                                :allow-effects '(:read-fs :write-fs :llm :human)
+                                                                :stage-writes t)
+                                                 :allow-suspend t)))
+      (is (eq (getf susp :status) :suspended))
+      (let ((done (lispm-kernel/plan:resume-plan (getf susp :handle) '((:id "ok" :value t)))))
+        (is (eq (getf done :status) :completed))
+        (is (= (length (getf done :staged-patches)) 1))))
+    ;; H3: :search-files records scanned-file observations so modifying a scanned file invalidates :snapshot
+    (let* ((sdir (path dir "sdir"))
+           (sfile (path sdir "hit.txt")))
+      (ensure-directories-exist (concatenate 'string sdir "/"))
+      (with-open-file (out sfile :direction :output :if-exists :supersede)
+        (write-string "needle-v1" out))
+      (let* ((plan `(:seq
+                     (:perform :search-files :id "sf" :path ,sdir :pattern "needle")
+                     (:perform :llm-complete :id "l" :prompt "summarize")
+                     (:call :echo :id "end" :value (:ref "l"))))
+             (susp (lispm-kernel/plan:execute-plan plan :root dir :sandbox :interactive
+                                                   :allow-suspend t :consistency :snapshot)))
+        (is (eq (getf susp :status) :suspended))
+        (with-open-file (out sfile :direction :output :if-exists :overwrite)
+          (write-string "needle-v2-modified-length" out))
+        (signals lispm-kernel/plan:plan-snapshot-stale-error
+          (lispm-kernel/plan:resume-plan (getf susp :handle) '((:id "l" :value "ok"))))))
+    ;; M2: Exceeding *plan-max-items* signals plan-budget-error (not recoverable by fallback)
+    (let ((lispm-kernel/plan::*plan-max-items* 2))
+      (signals lispm-kernel/plan:plan-budget-error
+        (lispm-kernel/plan:execute-plan
+         '(:fallback
+           (:seq (:call :echo :id "a" :value 1)
+                 (:call :echo :id "b" :value 2)
+                 (:call :echo :id "c" :value 3))
+           (:call :echo :id "bk" :value "should-not-recover"))
+         :root dir)))))

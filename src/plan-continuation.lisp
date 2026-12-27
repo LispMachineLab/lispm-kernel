@@ -920,73 +920,112 @@ Returns `(VALUES CHILD-COMPILED RETURN-REF CHILD-BY-ID CHILD-SANDBOX)'."
                :reason (format nil "Missing resolution for pending call id ~S" (getf req :id)))))
     ordered-ids))
 
-(defun clone-frames-for-resume (frames innermost-ctx root max-bytes req-policy)
-  "Clone mutable result tables and reconstruct nested splice/fallback contexts accurately.
-Preserves context identity across `:backup'-phase fallbacks and narrows every parent sandbox."
-  (let ((cur-local innermost-ctx)
-        (out '()))
-    (dolist (f frames (nreverse out))
-      (etypecase f
-        (waves-frame
-         (push (make-waves-frame (waves-frame-compiled f)
-                                 (waves-frame-next-index f)
-                                 (deep-copy-by-id (waves-frame-by-id f))
-                                 (copy-list (waves-frame-ordered-ids f))
-                                 :refs-by-target (waves-frame-refs-by-target f)
-                                 :saw-world (waves-frame-saw-world f)
-                                 :pending-calls (waves-frame-pending-calls f))
-               out))
-        (branch-exit-frame (push f out))
-        (splice-exit-frame
-         (let* ((narrowed-parent-sb (narrow-sandbox-policy (splice-exit-frame-parent-sandbox f) req-policy))
-                (restored-parent (when (splice-exit-frame-parent-ctx f)
-                                   (restore-exec-ctx (snapshot-exec-ctx (splice-exit-frame-parent-ctx f))
-                                                     root max-bytes narrowed-parent-sb)))
-                (rebound-child (if restored-parent
-                                   (restore-exec-ctx (snapshot-exec-ctx cur-local)
-                                                     root max-bytes (plan-exec-ctx-sandbox cur-local)
-                                                     :budget-owner restored-parent
-                                                     :overlay-owner restored-parent
-                                                     :zero-acc-bytes t)
-                                   cur-local)))
-           (push (make-splice-exit-frame (splice-exit-frame-splice-id f)
-                                         (splice-exit-frame-return-ref f)
-                                         (deep-copy-by-id (splice-exit-frame-parent-by-id f))
-                                         narrowed-parent-sb
-                                         restored-parent
-                                         rebound-child
-                                         (splice-exit-frame-out-type f))
-                 out)
-           (when restored-parent
-             (setf cur-local restored-parent))))
-        (fallback-frame
-         (if (eq (fallback-frame-phase f) :backup)
-             ;; Backup executes directly in its parent's context: preserve context identity!
-             (push (make-fallback-frame (fallback-frame-backup-node f)
-                                        (fallback-frame-backup-compiled f)
-                                        (deep-copy-by-id (fallback-frame-parent-by-id f))
-                                        cur-local
-                                        nil
-                                        (fallback-frame-saw-world f)
-                                        :phase :backup
-                                        :parent-ctx-snapshot (fallback-frame-parent-ctx-snapshot f))
-                   out)
-             (let* ((saved-parent-sb (plan-exec-ctx-sandbox (fallback-frame-parent-ctx f)))
-                    (narrowed-parent-sb (narrow-sandbox-policy saved-parent-sb req-policy))
-                    (restored-parent (restore-exec-ctx
-                                      (or (fallback-frame-parent-ctx-snapshot f)
-                                          (snapshot-exec-ctx (fallback-frame-parent-ctx f)))
-                                      root max-bytes narrowed-parent-sb)))
-               (push (make-fallback-frame (fallback-frame-backup-node f)
-                                          (fallback-frame-backup-compiled f)
-                                          (deep-copy-by-id (fallback-frame-parent-by-id f))
-                                          restored-parent
-                                          cur-local
-                                          (fallback-frame-saw-world f)
-                                          :phase :primary
-                                          :parent-ctx-snapshot (fallback-frame-parent-ctx-snapshot f))
-                     out)
-               (setf cur-local restored-parent))))))))
+(defun clone-frames-for-resume (frames innermost-snap root max-bytes eff-policy req-policy)
+  "Clone mutable result tables and reconstruct nested splice/fallback contexts bottom-up.
+Returns (values CLONED-FRAMES INNERMOST-CTX) so execution and every boundary frame share
+exact context identity, narrowed sandboxes, and accurate budget/overlay ownership."
+  (let* ((outer-to-inner (reverse frames))
+         (boundaries '()))
+    ;; Collect context-splitting boundaries from outermost to innermost.
+    (dolist (f outer-to-inner)
+      (cond
+        ((and (splice-exit-frame-p f) (splice-exit-frame-parent-ctx f))
+         (push (list :splice
+                     (snapshot-exec-ctx (splice-exit-frame-parent-ctx f))
+                     (narrow-sandbox-policy (splice-exit-frame-parent-sandbox f) req-policy))
+               boundaries))
+        ((and (fallback-frame-p f) (eq (fallback-frame-phase f) :primary))
+         (let ((saved-sb (plan-exec-ctx-sandbox (fallback-frame-parent-ctx f))))
+           (push (list :fallback-primary
+                       (or (fallback-frame-parent-ctx-snapshot f)
+                           (snapshot-exec-ctx (fallback-frame-parent-ctx f)))
+                       (narrow-sandbox-policy saved-sb req-policy))
+                 boundaries)))))
+    (setf boundaries (nreverse boundaries))
+    ;; Build restored contexts C_0 (outermost) .. C_k (innermost).
+    (let* ((k (length boundaries))
+           (level-ctxs (make-array (1+ k)))
+           (level-specs (append (mapcar (lambda (b) (cons (second b) (third b))) boundaries)
+                                (list (cons innermost-snap eff-policy)))))
+      (setf (aref level-ctxs 0)
+            (restore-exec-ctx (car (first level-specs)) root max-bytes (cdr (first level-specs))))
+      (loop for i from 1 to k
+            for b in boundaries
+            for spec in (rest level-specs)
+            for pctx = (aref level-ctxs (1- i))
+            do (setf (aref level-ctxs i)
+                     (ecase (first b)
+                       (:splice
+                        (restore-exec-ctx (car spec) root max-bytes (cdr spec)
+                                          :budget-owner (or (plan-exec-ctx-budget-owner pctx) pctx)
+                                          :overlay-owner (or (plan-exec-ctx-overlay-owner pctx) pctx)
+                                          :zero-acc-bytes t))
+                       (:fallback-primary
+                        (restore-exec-ctx (car spec) root max-bytes (cdr spec)
+                                          :budget-owner nil
+                                          :overlay-owner (or (plan-exec-ctx-overlay-owner pctx) pctx)
+                                          :zero-acc-bytes nil)))))
+      ;; Walk outermost-to-innermost, pushing onto CLONED so result is innermost-first.
+      (let ((cloned '())
+            (level 0))
+        (dolist (f outer-to-inner)
+          (etypecase f
+            (waves-frame
+             (push (make-waves-frame (waves-frame-compiled f)
+                                     (waves-frame-next-index f)
+                                     (deep-copy-by-id (waves-frame-by-id f))
+                                     (copy-list (waves-frame-ordered-ids f))
+                                     :refs-by-target (waves-frame-refs-by-target f)
+                                     :saw-world (waves-frame-saw-world f)
+                                     :pending-calls (waves-frame-pending-calls f))
+                   cloned))
+            (branch-exit-frame
+             (push f cloned))
+            (splice-exit-frame
+             (if (splice-exit-frame-parent-ctx f)
+                 (let* ((pctx (aref level-ctxs level))
+                        (cctx (aref level-ctxs (1+ level))))
+                   (push (make-splice-exit-frame (splice-exit-frame-splice-id f)
+                                                 (splice-exit-frame-return-ref f)
+                                                 (deep-copy-by-id (splice-exit-frame-parent-by-id f))
+                                                 (plan-exec-ctx-sandbox pctx)
+                                                 pctx
+                                                 cctx
+                                                 (splice-exit-frame-out-type f))
+                         cloned)
+                   (incf level))
+                 (push (make-splice-exit-frame (splice-exit-frame-splice-id f)
+                                               (splice-exit-frame-return-ref f)
+                                               (deep-copy-by-id (splice-exit-frame-parent-by-id f))
+                                               (narrow-sandbox-policy (splice-exit-frame-parent-sandbox f) req-policy)
+                                               nil
+                                               (aref level-ctxs level)
+                                               (splice-exit-frame-out-type f))
+                       cloned)))
+            (fallback-frame
+             (if (eq (fallback-frame-phase f) :backup)
+                 (push (make-fallback-frame (fallback-frame-backup-node f)
+                                            (fallback-frame-backup-compiled f)
+                                            (deep-copy-by-id (fallback-frame-parent-by-id f))
+                                            (aref level-ctxs level)
+                                            nil
+                                            (fallback-frame-saw-world f)
+                                            :phase :backup
+                                            :parent-ctx-snapshot (fallback-frame-parent-ctx-snapshot f))
+                       cloned)
+                 (let* ((pctx (aref level-ctxs level))
+                        (cctx (aref level-ctxs (1+ level))))
+                   (push (make-fallback-frame (fallback-frame-backup-node f)
+                                              (fallback-frame-backup-compiled f)
+                                              (deep-copy-by-id (fallback-frame-parent-by-id f))
+                                              pctx
+                                              cctx
+                                              (fallback-frame-saw-world f)
+                                              :phase :primary
+                                              :parent-ctx-snapshot (fallback-frame-parent-ctx-snapshot f))
+                         cloned)
+                   (incf level))))))
+        (values cloned (aref level-ctxs k))))))
 
 (defun collect-all-frame-observations (snap frames)
   "Collect observations from SNAP and every active fallback or splice parent frame."
@@ -1021,51 +1060,51 @@ Validates policy, filesystem topology/observations, and resolutions BEFORE consu
          (req-policy (when sandbox (parse-algebraic-sandbox sandbox root)))
          (eff-policy (narrow-sandbox-policy (resident-continuation-sandbox cont) req-policy))
          (eff-consistency (validate-consistency-mode (or consistency (resident-continuation-consistency cont))))
-         (snap (resident-continuation-ctx-snapshot cont))
-         (ctx (restore-exec-ctx snap root (resident-continuation-max-bytes cont) eff-policy)))
+         (snap (resident-continuation-ctx-snapshot cont)))
     ;; Re-verify filesystem topology for all active compiled plans (both :snapshot and :frozen-prefix).
     (dolist (f (resident-continuation-frames cont))
       (when (waves-frame-p f)
         (verify-compiled-fs-assumptions (waves-frame-compiled f))))
     (when (eq eff-consistency :snapshot)
       (verify-observation-set (collect-all-frame-observations snap (resident-continuation-frames cont))))
-    (let* ((cloned-frames (clone-frames-for-resume (resident-continuation-frames cont)
-                                                   ctx root (resident-continuation-max-bytes cont) req-policy))
-           (_ (verify-frame-sandboxes cloned-frames eff-policy))
-           (top (first cloned-frames))
-           ;; Validate all resolutions BEFORE atomic one-shot admission!
-           (new-ordered (validate-and-apply-resolutions
-                         (resident-continuation-pending-requests cont)
-                         resolutions
-                         (waves-frame-by-id top)
-                         (waves-frame-refs-by-target top)
-                         ctx
-                         (waves-frame-ordered-ids top)))
-           (updated-top (make-waves-frame (waves-frame-compiled top)
-                                          (waves-frame-next-index top)
-                                          (waves-frame-by-id top)
-                                          new-ordered
-                                          :refs-by-target (waves-frame-refs-by-target top)
-                                          :saw-world (waves-frame-saw-world top)))
-           (next-frames (cons updated-top (rest cloned-frames))))
-      (declare (ignore _))
-      (when resident-p
-        (commit-one-shot-admission cont))
-      (run-frame-machine next-frames ctx
-                         (resident-continuation-registry cont)
-                         (resident-continuation-cache cont)
-                         (resident-continuation-executors cont)
-                         use-cache threads
-                         (resident-continuation-strict-par cont)
-                         root
-                         (resident-continuation-max-bytes cont)
-                         eff-policy
-                         t
-                         eff-consistency
-                         (resident-continuation-workflow-id cont)
-                         (resident-continuation-root-compiled cont)
-                         (resident-continuation-source-sexp cont)
-                         (resident-continuation-splice-depth cont)))))
+    (multiple-value-bind (cloned-frames ctx)
+        (clone-frames-for-resume (resident-continuation-frames cont)
+                                 snap root (resident-continuation-max-bytes cont) eff-policy req-policy)
+      (let* ((_ (verify-frame-sandboxes cloned-frames eff-policy))
+             (top (first cloned-frames))
+             ;; Validate all resolutions BEFORE atomic one-shot admission!
+             (new-ordered (validate-and-apply-resolutions
+                           (resident-continuation-pending-requests cont)
+                           resolutions
+                           (waves-frame-by-id top)
+                           (waves-frame-refs-by-target top)
+                           ctx
+                           (waves-frame-ordered-ids top)))
+             (updated-top (make-waves-frame (waves-frame-compiled top)
+                                            (waves-frame-next-index top)
+                                            (waves-frame-by-id top)
+                                            new-ordered
+                                            :refs-by-target (waves-frame-refs-by-target top)
+                                            :saw-world (waves-frame-saw-world top)))
+             (next-frames (cons updated-top (rest cloned-frames))))
+        (declare (ignore _))
+        (when resident-p
+          (commit-one-shot-admission cont))
+        (run-frame-machine next-frames ctx
+                           (resident-continuation-registry cont)
+                           (resident-continuation-cache cont)
+                           (resident-continuation-executors cont)
+                           use-cache threads
+                           (resident-continuation-strict-par cont)
+                           root
+                           (resident-continuation-max-bytes cont)
+                           eff-policy
+                           t
+                           eff-consistency
+                           (resident-continuation-workflow-id cont)
+                           (resident-continuation-root-compiled cont)
+                           (resident-continuation-source-sexp cont)
+                           (resident-continuation-splice-depth cont))))))
 
 ;;;; Authenticated Durable Continuation Snapshots (HMAC-SHA256, Proper Lists)
 
@@ -1087,23 +1126,59 @@ Validates policy, filesystem topology/observations, and resolutions BEFORE consu
     (loop for k in (sort keys #'string<)
           collect (list :id (copy-seq k) :value (wire-safe-value (gethash k by-id))))))
 
+(defun canonical-fn-signature (fn)
+  "Return a deterministic wire-safe identifier for function FN (or `:none')."
+  (if (null fn)
+      :none
+      (multiple-value-bind (_lambda _closure name) (function-lambda-expression fn)
+        (declare (ignore _lambda _closure))
+        (cond
+          ((symbolp name)
+           (list :fn (if (symbol-package name)
+                         (package-name (symbol-package name))
+                         "UNINTERNED")
+                 (symbol-name name)))
+          ((and (consp name) (proper-list-p name) (every #'symbolp name))
+           (list :fn-list (mapcar #'symbol-name name)))
+          (t :anonymous)))))
+
 (defun compute-registry-fingerprint (registry)
-  "Compute a deterministic SHA-256 fingerprint of operator specs in REGISTRY."
+  "Compute a deterministic SHA-256 fingerprint of all operator specs in REGISTRY."
   (let ((entries '()))
     (maphash (lambda (name spec)
-               (push (list name (op-spec-effect spec) (op-spec-out-type spec)
-                           (op-spec-host spec) (and (op-spec-suspendable spec) t))
-                     entries))
+               (let ((schema (sort (mapcar (lambda (a)
+                                             (list (arg-spec-key a)
+                                                   (arg-spec-type a)
+                                                   (and (arg-spec-required a) t)))
+                                           (op-spec-in-schema spec))
+                                   #'string< :key (lambda (e) (symbol-name (first e)))))
+                     (alg (sort (copy-list (op-spec-algebra spec))
+                                #'string< :key #'symbol-name)))
+                 (push (list name
+                             (op-spec-effect spec)
+                             (op-spec-out-type spec)
+                             (op-spec-host spec)
+                             (and (op-spec-suspendable spec) t)
+                             schema
+                             alg
+                             (canonical-fn-signature (op-spec-resource-fn spec))
+                             (canonical-fn-signature (op-spec-merge-key-fn spec)))
+                       entries)))
              registry)
     (setf entries (sort entries #'string< :key (lambda (e) (symbol-name (first e)))))
     (lispm-kernel/merkle:sha256-hex
      (sb-ext:string-to-octets (lispm-kernel/wire:message-string entries) :external-format :utf-8))))
 
 (defun wave-suspension-signature (wave)
-  "Return a deterministic signature list `((:id ID :op OP) ...)' for a `:suspend' WAVE."
+  "Return a deterministic structural signature for a `:suspend' WAVE."
   (when (and wave (eq (plan-wave-kind wave) :suspend))
     (mapcar (lambda (it)
-              (list :id (copy-seq (plan-call-id it)) :op (plan-call-op it)))
+              (list :id (copy-seq (plan-call-id it))
+                    :op (plan-call-op it)
+                    :args (wire-safe-value (plan-call-args it))
+                    :resource (wire-safe-value (plan-call-resource it))
+                    :effectful (and (plan-call-effectful it) t)
+                    :handlers (wire-safe-value (plan-call-handlers it))))
             (plan-wave-items wave))))
 
 (defun export-durable-continuation (handle)

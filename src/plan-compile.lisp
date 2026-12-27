@@ -1019,14 +1019,14 @@ EDGES-TABLE maps each item object to the list of item objects that must precede 
   (etypecase node
     ((or plan-call plan-retry plan-fallback plan-branch plan-splice)
      (when (> (incf (car count-box)) *plan-max-items*)
-       (error 'plan-effect-error
+       (error 'plan-budget-error
               :reason (format nil "Plan exceeds maximum of ~D scheduled items"
                               *plan-max-items*)))
      (list node))
     (plan-batch
      (let ((members (plan-batch-members node)))
        (when (> (incf (car count-box) (length members)) *plan-max-items*)
-         (error 'plan-effect-error
+         (error 'plan-budget-error
                 :reason (format nil "Plan exceeds maximum of ~D scheduled items"
                                 *plan-max-items*)))
        (copy-list members)))
@@ -1386,7 +1386,7 @@ Returns (values WAVES NEW-BARRIER-INFO)."
 (defun schedule-items (items seq-edges registry strict-par &optional initial-world)
   "Partition ITEMS into ordered waves honoring `seq' barriers, dataflow deps, and conflicts."
   (when (> (length items) *plan-max-items*)
-    (error 'plan-effect-error
+    (error 'plan-budget-error
            :reason (format nil "Plan exceeds maximum of ~D scheduled items" *plan-max-items*)))
   (let ((sorted (topo-sort-items items seq-edges))
         (barrier-info (when initial-world (list -1 :multiple nil))))

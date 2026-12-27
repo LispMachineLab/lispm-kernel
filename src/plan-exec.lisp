@@ -200,7 +200,7 @@ When NOW-UNIX is provided, evaluate freshness against that timestamp (e.g., read
 
 (defun plan-cache-lookup (cache call spec)
   "Look up CALL in CACHE without holding the mutex across `stat' syscalls.
-Returns (values VALUE HIT-P)."
+Returns (values VALUE HIT-P VALIDATED-STAMP)."
   (when (op-cacheable-p spec)
     (let ((ckey (plan-call-effective-cache-key call))
           (entry nil)
@@ -212,7 +212,7 @@ Returns (values VALUE HIT-P)."
         (let ((spath (call-stamp-path call)))
           (cond
             ((op-pure-p spec)
-             (values (clone-cache-value (cache-entry-value entry)) t))
+             (values (clone-cache-value (cache-entry-value entry)) t nil))
             ((and (eq (op-spec-effect spec) :read-fs)
                   (cache-entry-stamp entry)
                   (eql (cache-entry-epoch entry) cur-epoch)
@@ -221,19 +221,19 @@ Returns (values VALUE HIT-P)."
                (if (and cur
                         (stamp= cur (cache-entry-stamp entry))
                         (stamp-safe-for-reuse-p cur spath (cache-entry-value entry)))
-                   (values (clone-cache-value (cache-entry-value entry)) t)
+                   (values (clone-cache-value (cache-entry-value entry)) t cur)
                    (progn
                      (plan-cache-evict-if-same cache ckey entry)
-                     (values nil nil)))))
+                     (values nil nil nil)))))
             ((eq (op-spec-effect spec) :read-fs)
              ;; Never trust unstamped or stale-epoch filesystem results.
              (plan-cache-evict-if-same cache ckey entry)
-             (values nil nil))
+             (values nil nil nil))
             ((eql (cache-entry-epoch entry) cur-epoch)
-             (values (clone-cache-value (cache-entry-value entry)) t))
+             (values (clone-cache-value (cache-entry-value entry)) t nil))
             (t
              (plan-cache-evict-if-same cache ckey entry)
-             (values nil nil))))))))
+             (values nil nil nil))))))))
 
 (defun plan-cache-store (cache call spec value &optional (observed-stamp nil stamp-supplied-p)
                                (read-epoch nil) (read-time nil))
@@ -891,11 +891,16 @@ Returns (values VALUE HANDLED-P)."
                       (error 'plan-validation-error
                              :reason (format nil "Invalid :search-files pattern ~S: ~A"
                                              pattern err)))))
+         (is-dir (lispm-kernel::searchable-directory-p path))
+         (search-entry (if (and is-dir (plusp (length path))
+                                (not (char= (char path (1- (length path))) #\/)))
+                           (concatenate 'string path "/")
+                           path))
          (glob-pred (lispm-kernel::make-glob-predicate
-                     glob (if (lispm-kernel::searchable-directory-p path) path nil)))
+                     glob (if is-dir path nil)))
          (dir-pred (when (algebraic-sandbox-path-constrained-p sandbox)
                      (lambda (d) (algebraic-sandbox-path-allowed-p d sandbox nil))))
-         (all-files (lispm-kernel::expand-search-entries (list path) glob-pred dir-pred))
+         (all-files (lispm-kernel::expand-search-entries (list search-entry) glob-pred dir-pred))
          (items '())
          (count 0))
     (declare (ignore _) (type fixnum count))
@@ -905,9 +910,12 @@ Returns (values VALUE HANDLED-P)."
       (incf count)
       (when (or (not (algebraic-sandbox-path-constrained-p sandbox))
                 (algebraic-sandbox-path-allowed-p file sandbox nil))
-        (let ((entry (lispm-kernel::scan-one-file file matcher (* 1024 1024) 200)))
-          (when (consp entry)
-            (push entry items)))))
+        (let ((fstamp (when ctx (file-stamp file :follow t))))
+          (when ctx
+            (record-fs-observation ctx file :search-files fstamp))
+          (let ((entry (lispm-kernel::scan-one-file file matcher (* 1024 1024) 200)))
+            (when (consp entry)
+              (push entry items))))))
     (values (nreverse items) nil)))
 
 (defun run-builtin-op (op args &optional ctx)
@@ -1125,13 +1133,13 @@ Returns (values VALUE HANDLED-P)."
                             :effectful (plan-call-effectful effective)
                             :handlers (plan-call-handlers effective))))
     (when cache-read-active
-      (multiple-value-bind (cached hit-p) (plan-cache-lookup cache effective spec)
+      (multiple-value-bind (cached hit-p cached-stamp) (plan-cache-lookup cache effective spec)
         (when hit-p
           (when (eq (op-spec-effect spec) :read-fs)
             (let ((obs-path (or (getf (plan-call-args effective) :path)
                                 (resource-path-string (plan-call-resource effective)))))
               (when (stringp obs-path)
-                (record-fs-observation ctx obs-path op))))
+                (record-fs-observation ctx obs-path op cached-stamp))))
           (record-cache-hit ctx)
           (record-exec-bytes ctx cached)
           (return-from execute-single-call (values (plan-call-id effective) cached t)))))
