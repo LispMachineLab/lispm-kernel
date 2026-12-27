@@ -350,6 +350,8 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
   (sandbox nil :type (or null algebraic-sandbox-policy) :read-only t)
   (staged-patches '() :type list)
   (observations '() :type list)
+  (observation-table (make-hash-table :test #'equal) :type hash-table :read-only t)
+  (observation-bytes 0 :type (integer 0))
   (max-bytes nil :type (or null (integer 1)) :read-only t)
   (max-clone-bytes *plan-max-clone-bytes* :type (integer 0) :read-only t)
   (budget-owner nil :type (or null plan-exec-ctx) :read-only t)
@@ -440,12 +442,39 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
               :op op
               :kind :missing))))
 
+(defparameter *plan-max-observations* 4096
+  "Maximum number of unique filesystem paths tracked in one plan execution's Observation Set.")
+
+(defparameter *plan-max-observation-bytes* (* 512 1024)
+  "Maximum aggregate estimated bytes tracked in one plan execution's Observation Set.")
+
+(defun observation-entry-bytes (path)
+  "Estimate retained bytes for one Observation Set entry on PATH."
+  (+ 96 (utf8-byte-length path *plan-max-observation-bytes*)))
+
 (defun record-fs-observation (ctx path op &optional stamp)
-  "Record a filesystem observation for PATH and OP on CTX."
+  "Record a deduplicated, budget-bounded filesystem observation for PATH and OP on CTX."
   (when (and ctx (stringp path) (plusp (length path)))
-    (let ((obs (make-fs-observation path op stamp)))
+    (let ((tbl (plan-exec-ctx-observation-table ctx)))
       (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
-        (push obs (plan-exec-ctx-observations ctx))))))
+        (when (nth-value 1 (gethash path tbl))
+          (return-from record-fs-observation nil))))
+    (let ((obs (make-fs-observation path op stamp))
+          (sz (observation-entry-bytes path)))
+      (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+        (let ((tbl (plan-exec-ctx-observation-table ctx)))
+          (unless (nth-value 1 (gethash path tbl))
+            (when (>= (hash-table-count tbl) *plan-max-observations*)
+              (error 'plan-budget-error
+                     :reason (format nil "Filesystem observation set exceeds ~D-path limit"
+                                     *plan-max-observations*)))
+            (when (> (+ (plan-exec-ctx-observation-bytes ctx) sz) *plan-max-observation-bytes*)
+              (error 'plan-budget-error
+                     :reason (format nil "Filesystem observation set exceeds ~D-byte limit"
+                                     *plan-max-observation-bytes*)))
+            (setf (gethash (getf obs :path) tbl) obs)
+            (incf (plan-exec-ctx-observation-bytes ctx) sz)
+            (push obs (plan-exec-ctx-observations ctx))))))))
 
 (defun merge-exec-ctx (parent child)
   "Charge CHILD's accumulated wire and overlay-key bytes against PARENT's root owners and commit patches."
@@ -485,15 +514,45 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
                  (reverse (plan-exec-ctx-observations child))))
           (merged (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                     (prog1 (plan-exec-ctx-merged-count child)
-                      (setf (plan-exec-ctx-merged-count child) 0)))))
+                      (setf (plan-exec-ctx-merged-count child) 0))))
+          (child-exec (if (not (eq (or (plan-exec-ctx-overlay-owner child) child)
+                                   (or (plan-exec-ctx-overlay-owner parent) parent)))
+                          (sb-thread:with-mutex ((plan-exec-ctx-lock child))
+                            (prog1 (plan-exec-ctx-executed-count child)
+                              (setf (plan-exec-ctx-executed-count child) 0)))
+                          0))
+          (child-hits (if (not (eq (or (plan-exec-ctx-overlay-owner child) child)
+                                   (or (plan-exec-ctx-overlay-owner parent) parent)))
+                          (sb-thread:with-mutex ((plan-exec-ctx-lock child))
+                            (prog1 (plan-exec-ctx-cache-hit-count child)
+                              (setf (plan-exec-ctx-cache-hit-count child) 0)))
+                          0)))
       (when (plusp merged)
         (record-merged-count parent merged))
+      (when (plusp child-exec)
+        (record-exec-attempt parent child-exec))
+      (when (plusp child-hits)
+        (record-cache-hit parent child-hits))
       (dolist (p patches)
         (record-staged-patch parent p))
       (when obs
         (sb-thread:with-mutex ((plan-exec-ctx-lock parent))
-          (dolist (o obs)
-            (push o (plan-exec-ctx-observations parent))))))))
+          (let ((tbl (plan-exec-ctx-observation-table parent)))
+            (dolist (o obs)
+              (let ((opath (getf o :path)))
+                (when (and (stringp opath) (not (nth-value 1 (gethash opath tbl))))
+                  (let ((sz (observation-entry-bytes opath)))
+                    (when (>= (hash-table-count tbl) *plan-max-observations*)
+                      (error 'plan-budget-error
+                             :reason (format nil "Filesystem observation set exceeds ~D-path limit"
+                                             *plan-max-observations*)))
+                    (when (> (+ (plan-exec-ctx-observation-bytes parent) sz) *plan-max-observation-bytes*)
+                      (error 'plan-budget-error
+                             :reason (format nil "Filesystem observation set exceeds ~D-byte limit"
+                                             *plan-max-observation-bytes*)))
+                    (setf (gethash opath tbl) o)
+                    (incf (plan-exec-ctx-observation-bytes parent) sz)
+                    (push o (plan-exec-ctx-observations parent))))))))))))
 
 (defun build-overlay-index (config root &optional ctx)
   "Build a bounded normalized hash-table index for `:overlay' CONFIG (first-match wins)."
@@ -898,8 +957,19 @@ Returns (values VALUE HANDLED-P)."
                            path))
          (glob-pred (lispm-kernel::make-glob-predicate
                      glob (if is-dir path nil)))
-         (dir-pred (when (algebraic-sandbox-path-constrained-p sandbox)
-                     (lambda (d) (algebraic-sandbox-path-allowed-p d sandbox nil))))
+         (sb-dir-pred (when (algebraic-sandbox-path-constrained-p sandbox)
+                        (lambda (d) (algebraic-sandbox-path-allowed-p d sandbox nil))))
+         (dir-pred (cond
+                     ((and ctx sb-dir-pred)
+                      (lambda (d)
+                        (when (funcall sb-dir-pred d)
+                          (record-fs-observation ctx d :search-files)
+                          t)))
+                     (ctx
+                      (lambda (d)
+                        (record-fs-observation ctx d :search-files)
+                        t))
+                     (t sb-dir-pred)))
          (all-files (lispm-kernel::expand-search-entries (list search-entry) glob-pred dir-pred))
          (items '())
          (count 0))
@@ -1455,7 +1525,7 @@ Returns (values VALUE HANDLED-P)."
                              (:executors t) (:strict-par t) (:threads t) (:max-bytes t)
                              (:sandbox t) (:allow-suspend t) (:consistency keyword)
                              (:workflow-id t) (:source-sexp t) (:splice-depth integer)
-                             (:initial-by-id t))
+                             (:initial-by-id t) (:exec-ctx t))
                           list)
                 execute-plan-with-continuations))
 

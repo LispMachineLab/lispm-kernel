@@ -425,4 +425,90 @@
         (is (not (string= fp1 fp3)))
         (is (not (string= fp1 fp4)))
         (is (null (lispm-kernel/plan::compute-registry-fingerprint r5)))
-        (is (null (lispm-kernel/plan::compute-registry-fingerprint r6)))))))
+        (is (null (lispm-kernel/plan::compute-registry-fingerprint r6)))))
+    ;; H2: Observation set enforces *plan-max-observations* budget fail-closed
+    (let ((lispm-kernel/plan::*plan-max-observations* 2)
+          (f1 (path dir "o1.txt"))
+          (f2 (path dir "o2.txt"))
+          (f3 (path dir "o3.txt")))
+      (dolist (f (list f1 f2 f3))
+        (with-open-file (out f :direction :output :if-exists :supersede)
+          (write-string "x" out)))
+      (signals lispm-kernel/plan:plan-budget-error
+        (lispm-kernel/plan:execute-plan
+         `(:seq (:perform :read-file :id "r1" :path ,f1)
+                (:perform :read-file :id "r2" :path ,f2)
+                (:perform :read-file :id "r3" :path ,f3))
+         :root dir)))
+    ;; H3: :search-files records traversed subdirectories so new file in subdir invalidates :snapshot
+    (let* ((sub (path dir "proj/src"))
+           (existing (path sub "a.txt"))
+           (created (path sub "new.txt")))
+      (ensure-directories-exist (concatenate 'string sub "/"))
+      (with-open-file (out existing :direction :output :if-exists :supersede)
+        (write-string "clean" out))
+      (let* ((plan `(:seq
+                     (:perform :search-files :id "sf" :path ,(path dir "proj") :pattern "TODO")
+                     (:perform :llm-complete :id "l" :prompt "check")
+                     (:call :echo :id "end" :value (:ref "l"))))
+             (susp (lispm-kernel/plan:execute-plan plan :root dir :sandbox :interactive
+                                                   :allow-suspend t :consistency :snapshot)))
+        (is (eq (getf susp :status) :suspended))
+        (with-open-file (out created :direction :output :if-exists :supersede)
+          (write-string "TODO: added during suspend" out))
+        (signals lispm-kernel/plan:plan-snapshot-stale-error
+          (lispm-kernel/plan:resume-plan (getf susp :handle) '((:id "l" :value "ok"))))))
+    ;; H4: retry containing a branch preserves filesystem observations into parent ctx
+    (let ((rfile (path dir "retry-watched.txt")))
+      (with-open-file (out rfile :direction :output :if-exists :supersede)
+        (write-string "v1" out))
+      (let* ((plan `(:seq
+                     (:call :echo :id "flag" :value t)
+                     (:retry (:max 2)
+                      (:branch (:id "rb" :test (:truthy (:ref "flag")))
+                               (:returning (:ref "rd")
+                                 (:perform :read-file :id "rd" :path ,rfile))
+                               (:call :echo :id "el" :value "none")))
+                     (:perform :llm-complete :id "ask" :prompt "ok?")
+                     (:call :echo :id "done" :value (:ref "ask"))))
+             (susp (lispm-kernel/plan:execute-plan plan :root dir :sandbox :interactive
+                                                   :allow-suspend t :consistency :snapshot)))
+        (is (eq (getf susp :status) :suspended))
+        (with-open-file (out rfile :direction :output :if-exists :overwrite)
+          (write-string "v2-longer-mutation" out))
+        (signals lispm-kernel/plan:plan-snapshot-stale-error
+          (lispm-kernel/plan:resume-plan (getf susp :handle) '((:id "ask" :value "ok"))))))
+    ;; M1: Suspending inside fallback :primary does NOT expose speculative patches in :staged-patches
+    (let* ((p-committed (path dir "committed.txt"))
+           (p-spec (path dir "speculative.txt"))
+           (plan `(:seq
+                   (:perform :write-file :id "w0" :path ,p-committed :content "parent")
+                   (:fallback
+                    (:seq
+                     (:perform :write-file :id "w1" :path ,p-spec :content "spec")
+                     (:perform :human-approve :id "ok" :prompt "commit?"))
+                    (:call :echo :id "bk" :value "rolled-back"))))
+           (susp (lispm-kernel/plan:execute-plan
+                  plan :root dir
+                  :sandbox (list :preset :interactive
+                                 :allow-effects '(:read-fs :write-fs :llm :human)
+                                 :stage-writes t)
+                  :allow-suspend t)))
+      (is (eq (getf susp :status) :suspended))
+      (is (= (length (getf susp :staged-patches)) 1))
+      (is (= (length (getf susp :speculative-staged-patches)) 1)))
+    ;; M4: Consumed :one-shot continuation is immediately evicted from *resident-continuations*
+    (let* ((executors (let ((tbl (make-hash-table :test #'equal)))
+                        (setf (gethash :write-file tbl) (lambda (args) (declare (ignore args)) t))
+                        tbl))
+           (plan `(:seq
+                   (:perform :human-approve :id "go" :prompt "ok?")
+                   (:perform :write-file :id "w1" :path ,(path dir "evict.txt") :content "x")))
+           (susp (lispm-kernel/plan:execute-plan plan :root dir :executors executors :allow-suspend t))
+           (h (getf susp :handle)))
+      (is (not (null (gethash h lispm-kernel/plan::*resident-continuations*))))
+      (let ((done (lispm-kernel/plan:resume-plan h '((:id "go" :value t)))))
+        (is (eq (getf done :status) :completed))
+        (is (null (gethash h lispm-kernel/plan::*resident-continuations*)))
+        (signals lispm-kernel/plan:plan-continuation-error
+          (lispm-kernel/plan:resume-plan h '((:id "go" :value t))))))))
