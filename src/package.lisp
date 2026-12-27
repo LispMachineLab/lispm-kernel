@@ -347,3 +347,70 @@
            #:plan-cache-bump-kernel-epoch
            #:execute-plan
            #:clear-plan-caches))
+
+(defpackage #:lispm-kernel/merkle
+  (:use #:common-lisp #:lispm-kernel/files)
+  (:documentation "Pure SBCL content-addressed Merkle tree, ephemeral short-chain DAG, 3-way merge, and reachability GC.")
+  (:import-from #:lispm-kernel
+                #:job-error
+                #:define-job
+                #:checkpoint
+                #:*cache-clearers*)
+  (:export ;; Conditions
+           #:merkle-error
+           #:merkle-path-error
+           #:merkle-object-error
+           #:merkle-toctou-error
+           ;; SHA-256 hashing
+           #:sha256-octets
+           #:octets-hex
+           #:sha256-hex
+           #:sha256-tagged
+           #:valid-oid-p
+           ;; Pure line diff & 3-way merge
+           #:binary-octets-p
+           #:unified-diff
+           #:merge3-octets
+           ;; Store & structs
+           #:merkle-store
+           #:open-merkle-store
+           #:merkle-store-p
+           #:merkle-store-dir
+           #:clear-merkle-caches
+           #:tree-entry
+           #:make-tree-entry
+           #:tree-entry-p
+           #:tree-entry-name
+           #:tree-entry-kind
+           #:tree-entry-mode
+           #:tree-entry-oid
+           #:merkle-commit
+           #:merkle-commit-p
+           #:merkle-commit-oid
+           #:merkle-commit-parents
+           #:merkle-commit-tree-oid
+           #:merkle-commit-git-head
+           #:merkle-commit-timestamp
+           #:merkle-commit-message
+           ;; CAS & Merkle operations
+           #:safe-relative-path-p
+           #:read-git-head
+           #:put-blob
+           #:get-blob
+           #:put-tree
+           #:get-tree
+           #:create-commit
+           #:get-commit
+           #:put-ref
+           #:get-ref
+           #:list-refs
+           #:release-ref
+           #:snapshot-directory
+           #:snapshot-commit
+           #:materialize-tree
+           #:diff-trees
+           #:find-lca
+           #:merge-commits
+           #:finalize-merge
+           #:dag-graph
+           #:gc-store))
