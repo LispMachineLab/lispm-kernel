@@ -373,6 +373,10 @@ with SOCKET-PATH once bound and listening."
         (unlink-socket-quietly socket-path)))))
 ) ; #+win32
 
+#+win32
+(sb-alien:define-alien-routine ("GetStdHandle" %win32-get-std-handle) sb-alien:unsigned-long
+  (n-std-handle sb-alien:int))
+
 (defun open-stdio-streams ()
   "Return (values INPUT OUTPUT) UTF-8 LF streams for talking to Emacs over stdio."
   #+unix
@@ -381,11 +385,11 @@ with SOCKET-PATH once bound and listening."
           (sb-sys:make-fd-stream 1 :output t :buffering :full :name "Emacs"
                                    :external-format :utf-8))
   #+win32
-  (values (sb-sys:make-fd-stream (sb-win32:get-std-handle sb-win32:+std-input-handle+)
+  (values (sb-sys:make-fd-stream (%win32-get-std-handle -10)
                                  :input t :buffering :full :name "Emacs"
                                  :external-format '(:utf-8 :newline :lf
                                                     :replacement #\REPLACEMENT_CHARACTER))
-          (sb-sys:make-fd-stream (sb-win32:get-std-handle sb-win32:+std-output-handle+)
+          (sb-sys:make-fd-stream (%win32-get-std-handle -11)
                                  :output t :buffering :full :name "Emacs"
                                  :external-format '(:utf-8 :newline :lf))))
 
