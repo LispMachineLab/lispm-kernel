@@ -353,6 +353,7 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
   (track-observations nil :type boolean :read-only t)
   (observations '() :type list)
   (observation-table (make-hash-table :test #'equal) :type hash-table :read-only t)
+  (observation-count 0 :type (integer 0))
   (observation-bytes 0 :type (integer 0))
   (max-bytes nil :type (or null (integer 1)) :read-only t)
   (max-clone-bytes *plan-max-clone-bytes* :type (integer 0) :read-only t)
@@ -464,14 +465,15 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
        (eql (getf a :ctime) (getf b :ctime))))
 
 (defun insert-observation-locked (ctx obs)
-  "Insert OBS into CTX under CTX's lock. Deduplicates identical stamps; preserves conflicting stamps."
+  "Insert OBS into CTX under CTX's lock in O(1).
+Deduplicates identical (path, stamp) pairs while preserving conflicting stamps."
   (let* ((opath (getf obs :path))
          (tbl (plan-exec-ctx-observation-table ctx)))
     (when (stringp opath)
-      (multiple-value-bind (existing found-p) (gethash opath tbl)
-        (unless (and found-p (obs-stamp-equal-p existing obs))
+      (let ((prev-list (gethash opath tbl)))
+        (unless (some (lambda (existing) (obs-stamp-equal-p existing obs)) prev-list)
           (let ((sz (observation-entry-bytes opath)))
-            (when (>= (length (plan-exec-ctx-observations ctx)) *plan-max-observations*)
+            (when (>= (plan-exec-ctx-observation-count ctx) *plan-max-observations*)
               (error 'plan-budget-error
                      :reason (format nil "Filesystem observation set exceeds ~D-path limit"
                                      *plan-max-observations*)))
@@ -479,8 +481,8 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
               (error 'plan-budget-error
                      :reason (format nil "Filesystem observation set exceeds ~D-byte limit"
                                      *plan-max-observation-bytes*)))
-            (unless found-p
-              (setf (gethash opath tbl) obs))
+            (setf (gethash opath tbl) (cons obs prev-list))
+            (incf (plan-exec-ctx-observation-count ctx))
             (incf (plan-exec-ctx-observation-bytes ctx) sz)
             (push obs (plan-exec-ctx-observations ctx))))))))
 
@@ -1286,7 +1288,8 @@ Returns (values VALUE HANDLED-P)."
                                                       :budget-owner root-budget
                                                       :overlay-owner root-overlay
                                                       :root (plan-exec-ctx-root ctx)
-                                                      :sandbox (plan-exec-ctx-sandbox ctx)))))
+                                                      :sandbox (plan-exec-ctx-sandbox ctx)
+                                                      :track-observations (plan-exec-ctx-track-observations ctx)))))
                           (entries (loop for it in items
                                          for ictx in item-ctxs
                                          for idx from 0
@@ -1375,7 +1378,8 @@ Returns (values VALUE HANDLED-P)."
                      :root (if parent-ctx
                                (plan-exec-ctx-root parent-ctx)
                                (compiled-plan-root sub-compiled))
-                     :sandbox (and parent-ctx (plan-exec-ctx-sandbox parent-ctx))))
+                     :sandbox (and parent-ctx (plan-exec-ctx-sandbox parent-ctx))
+                     :track-observations (and parent-ctx (plan-exec-ctx-track-observations parent-ctx))))
          (committed nil))
     (unwind-protect
          (let ((triples (execute-scheduled-waves sub-compiled registry cache executors

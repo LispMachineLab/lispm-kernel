@@ -257,6 +257,10 @@
 (defun store-resident-continuation (cont)
   "Register resident continuation CONT in `*resident-continuations*' with count and byte eviction."
   (let ((est (resident-continuation-estimated-bytes cont)))
+    (when (> est *plan-max-resident-bytes*)
+      (error 'plan-budget-error
+             :reason (format nil "Continuation exceeds ~D-byte resident memory budget (~D bytes)"
+                             *plan-max-resident-bytes* est)))
     (sb-thread:with-mutex (*resident-continuations-lock*)
       (loop while (and (plusp (hash-table-count *resident-continuations*))
                        (or (>= (hash-table-count *resident-continuations*) *plan-max-resident-continuations*)
@@ -380,26 +384,39 @@ Deduplicates identical (path, stamp) observations while checking all conflicting
       (push (clone-plan-value item) out))))
 
 (defun snapshot-exec-ctx (ctx)
-  "Capture an immutable deep snapshot plist of CTX's patches, observations, and counters."
-  (multiple-value-bind (patches obs acc clone exec hits merged ex-merged)
-      (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
-        (values (reverse (plan-exec-ctx-staged-patches ctx))
-                (reverse (plan-exec-ctx-observations ctx))
-                (plan-exec-ctx-acc-bytes ctx)
-                (plan-exec-ctx-clone-bytes ctx)
-                (plan-exec-ctx-executed-count ctx)
-                (plan-exec-ctx-cache-hit-count ctx)
-                (plan-exec-ctx-merged-count ctx)
-                (plan-exec-ctx-executed-merged-count ctx)))
-    (list :staged-patches (clone-list-with-checkpoints patches)
-          :observations (clone-list-with-checkpoints obs)
-          :acc-bytes acc
-          :clone-bytes clone
-          :executed-count exec
-          :cache-hit-count hits
-          :merged-count merged
-          :executed-merged-count ex-merged
-          :overlay-key-bytes 0)))
+  "Capture an immutable deep snapshot plist of CTX's patches, observations, and live owner counters."
+  (let ((owner (or (plan-exec-ctx-overlay-owner ctx) ctx)))
+    (multiple-value-bind (patches obs acc clone exec hits merged ex-merged)
+        (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+          (values (reverse (plan-exec-ctx-staged-patches ctx))
+                  (reverse (plan-exec-ctx-observations ctx))
+                  (plan-exec-ctx-acc-bytes ctx)
+                  (plan-exec-ctx-clone-bytes ctx)
+                  (plan-exec-ctx-executed-count ctx)
+                  (plan-exec-ctx-cache-hit-count ctx)
+                  (plan-exec-ctx-merged-count ctx)
+                  (plan-exec-ctx-executed-merged-count ctx)))
+      (multiple-value-bind (o-clone o-exec o-hits o-ex-merged)
+          (if (eq owner ctx)
+              (values clone exec hits ex-merged)
+              (sb-thread:with-mutex ((plan-exec-ctx-lock owner))
+                (values (plan-exec-ctx-clone-bytes owner)
+                        (plan-exec-ctx-executed-count owner)
+                        (plan-exec-ctx-cache-hit-count owner)
+                        (plan-exec-ctx-executed-merged-count owner))))
+        (list :staged-patches (clone-list-with-checkpoints patches)
+              :observations (clone-list-with-checkpoints obs)
+              :acc-bytes acc
+              :clone-bytes clone
+              :executed-count exec
+              :cache-hit-count hits
+              :merged-count merged
+              :executed-merged-count ex-merged
+              :owner-clone-bytes o-clone
+              :owner-executed-count o-exec
+              :owner-cache-hit-count o-hits
+              :owner-executed-merged-count o-ex-merged
+              :overlay-key-bytes 0)))))
 
 (defun restore-exec-ctx (snap root max-bytes sandbox &key budget-owner overlay-owner zero-acc-bytes
                                                           (track-observations t))
@@ -409,14 +426,19 @@ Deduplicates identical (path, stamp) observations while checking all conflicting
                                   :track-observations (and track-observations t)))
          (obs-list (clone-list-with-checkpoints (getf snap :observations)))
          (tbl (plan-exec-ctx-observation-table ctx))
+         (obs-count 0)
          (obs-bytes 0))
     (dolist (o obs-list)
       (let ((p (getf o :path)))
-        (when (and (stringp p) (not (nth-value 1 (gethash p tbl))))
-          (setf (gethash p tbl) o)
-          (incf obs-bytes (observation-entry-bytes p)))))
+        (when (stringp p)
+          (let ((prev (gethash p tbl)))
+            (unless (some (lambda (e) (obs-stamp-equal-p e o)) prev)
+              (setf (gethash p tbl) (cons o prev))
+              (incf obs-count)
+              (incf obs-bytes (observation-entry-bytes p)))))))
     (setf (plan-exec-ctx-staged-patches ctx) (nreverse (clone-list-with-checkpoints (getf snap :staged-patches)))
           (plan-exec-ctx-observations ctx) (nreverse obs-list)
+          (plan-exec-ctx-observation-count ctx) obs-count
           (plan-exec-ctx-observation-bytes ctx) obs-bytes
           (plan-exec-ctx-acc-bytes ctx) (if zero-acc-bytes 0 (getf snap :acc-bytes 0))
           (plan-exec-ctx-clone-bytes ctx) (getf snap :clone-bytes 0)
@@ -806,9 +828,20 @@ and never mixed into committed `:staged-patches'."
                                (replay-policy (compute-replay-policy new-frames registry source-sexp executors))
                                (handle (fresh-continuation-handle))
                                (ctx-snap (snapshot-exec-ctx ctx))
-                               (est-bytes (+ 4096
-                                             (plan-exec-ctx-acc-bytes ctx)
-                                             (plan-exec-ctx-observation-bytes ctx)))
+                               (stat-owner (or (plan-exec-ctx-overlay-owner ctx) ctx))
+                               (frame-bytes
+                                 (let ((sum (+ 4096
+                                               (plan-exec-ctx-acc-bytes ctx)
+                                               (plan-exec-ctx-observation-bytes ctx)
+                                               (estimate-datum-bytes requests *plan-max-resident-bytes*))))
+                                   (dolist (f rest-frames sum)
+                                     (cond
+                                       ((and (fallback-frame-p f) (fallback-frame-parent-ctx-snapshot f))
+                                        (incf sum (getf (fallback-frame-parent-ctx-snapshot f) :acc-bytes 0)))
+                                       ((and (splice-exit-frame-p f) (splice-exit-frame-parent-ctx f))
+                                        (incf sum (+ (plan-exec-ctx-acc-bytes (splice-exit-frame-parent-ctx f))
+                                                     (plan-exec-ctx-observation-bytes (splice-exit-frame-parent-ctx f)))))))))
+                               (est-bytes frame-bytes)
                                (cont (%make-resident-continuation
                                       :handle handle
                                       :workflow-id workflow-id
@@ -844,8 +877,8 @@ and never mixed into committed `:staged-patches'."
                                            :requests requests
                                            :partial-results partial
                                            :staged-patches committed-patches
-                                           :stats (list :executed (plan-exec-ctx-executed-count ctx)
-                                                        :cache-hits (plan-exec-ctx-cache-hit-count ctx)))
+                                           :stats (list :executed (plan-exec-ctx-executed-count stat-owner)
+                                                        :cache-hits (plan-exec-ctx-cache-hit-count stat-owner)))
                                      (when speculative-patches
                                        (list :speculative-staged-patches speculative-patches)))))
                               ;; Validate wire budget BEFORE registering the handle so undeliverable suspensions never leak.
@@ -1113,14 +1146,18 @@ exact context identity, narrowed sandboxes, and accurate budget/overlay ownershi
       ;; Preserve live root owner accounting accumulated while inside nested fallback primaries.
       (let ((root-ctx (aref level-ctxs 0)))
         (setf (plan-exec-ctx-executed-count root-ctx)
-              (max (plan-exec-ctx-executed-count root-ctx) (getf innermost-snap :executed-count 0))
+              (max (plan-exec-ctx-executed-count root-ctx)
+                   (getf innermost-snap :owner-executed-count (getf innermost-snap :executed-count 0)))
               (plan-exec-ctx-cache-hit-count root-ctx)
-              (max (plan-exec-ctx-cache-hit-count root-ctx) (getf innermost-snap :cache-hit-count 0))
+              (max (plan-exec-ctx-cache-hit-count root-ctx)
+                   (getf innermost-snap :owner-cache-hit-count (getf innermost-snap :cache-hit-count 0)))
               (plan-exec-ctx-clone-bytes root-ctx)
-              (max (plan-exec-ctx-clone-bytes root-ctx) (getf innermost-snap :clone-bytes 0))
+              (max (plan-exec-ctx-clone-bytes root-ctx)
+                   (getf innermost-snap :owner-clone-bytes (getf innermost-snap :clone-bytes 0)))
               (plan-exec-ctx-executed-merged-count root-ctx)
               (max (plan-exec-ctx-executed-merged-count root-ctx)
-                   (getf innermost-snap :executed-merged-count 0))))
+                   (getf innermost-snap :owner-executed-merged-count
+                         (getf innermost-snap :executed-merged-count 0)))))
       (loop for i from 1 to k
             for b in boundaries
             for spec in (rest level-specs)
@@ -1145,7 +1182,7 @@ exact context identity, narrowed sandboxes, and accurate budget/overlay ownershi
             (waves-frame
              (push (make-waves-frame (waves-frame-compiled f)
                                      (waves-frame-next-index f)
-                                     (deep-copy-by-id (waves-frame-by-id f))
+                                     (copy-result-table (waves-frame-by-id f))
                                      (copy-list (waves-frame-ordered-ids f))
                                      :refs-by-target (waves-frame-refs-by-target f)
                                      :saw-world (waves-frame-saw-world f)
@@ -1159,7 +1196,7 @@ exact context identity, narrowed sandboxes, and accurate budget/overlay ownershi
                         (cctx (aref level-ctxs (1+ level))))
                    (push (make-splice-exit-frame (splice-exit-frame-splice-id f)
                                                  (splice-exit-frame-return-ref f)
-                                                 (deep-copy-by-id (splice-exit-frame-parent-by-id f))
+                                                 (copy-result-table (splice-exit-frame-parent-by-id f))
                                                  (plan-exec-ctx-sandbox pctx)
                                                  pctx
                                                  cctx
@@ -1168,7 +1205,7 @@ exact context identity, narrowed sandboxes, and accurate budget/overlay ownershi
                    (incf level))
                  (push (make-splice-exit-frame (splice-exit-frame-splice-id f)
                                                (splice-exit-frame-return-ref f)
-                                               (deep-copy-by-id (splice-exit-frame-parent-by-id f))
+                                               (copy-result-table (splice-exit-frame-parent-by-id f))
                                                (narrow-sandbox-policy (splice-exit-frame-parent-sandbox f) req-policy)
                                                nil
                                                (aref level-ctxs level)
@@ -1178,7 +1215,7 @@ exact context identity, narrowed sandboxes, and accurate budget/overlay ownershi
              (if (eq (fallback-frame-phase f) :backup)
                  (push (make-fallback-frame (fallback-frame-backup-node f)
                                             (fallback-frame-backup-compiled f)
-                                            (deep-copy-by-id (fallback-frame-parent-by-id f))
+                                            (copy-result-table (fallback-frame-parent-by-id f))
                                             (aref level-ctxs level)
                                             nil
                                             (fallback-frame-saw-world f)
@@ -1189,7 +1226,7 @@ exact context identity, narrowed sandboxes, and accurate budget/overlay ownershi
                         (cctx (aref level-ctxs (1+ level))))
                    (push (make-fallback-frame (fallback-frame-backup-node f)
                                               (fallback-frame-backup-compiled f)
-                                              (deep-copy-by-id (fallback-frame-parent-by-id f))
+                                              (copy-result-table (fallback-frame-parent-by-id f))
                                               pctx
                                               cctx
                                               (fallback-frame-saw-world f)

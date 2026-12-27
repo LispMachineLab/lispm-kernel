@@ -546,4 +546,29 @@
         (is (eq (getf done :status) :completed))
         (is (null (gethash h lispm-kernel/plan::*resident-continuations*)))
         (signals lispm-kernel/plan:plan-continuation-error
-          (lispm-kernel/plan:resume-plan h '((:id "go" :value t))))))))
+          (lispm-kernel/plan:resume-plan h '((:id "go" :value t))))))
+    ;; K7: Parallel wave (read-file + stat-file) propagates track-observations so in-place edit is caught
+    (let ((pa (path dir "par-a.txt"))
+          (pb (path dir "par-b.txt")))
+      (with-open-file (out pa :direction :output :if-exists :supersede)
+        (write-string "par-v1" out))
+      (with-open-file (out pb :direction :output :if-exists :supersede)
+        (write-string "b-v1" out))
+      (let* ((plan `(:seq
+                     (:par (:perform :read-file :id "ra" :path ,pa)
+                           (:perform :stat-file :id "sb" :path ,pb))
+                     (:perform :llm-complete :id "ask" :prompt "parallel?")
+                     (:call :echo :id "done" :value (:ref "ask"))))
+             (susp (lispm-kernel/plan:execute-plan plan :root dir :sandbox :interactive
+                                                   :allow-suspend t :consistency :snapshot)))
+        (is (eq (getf susp :status) :suspended))
+        (with-open-file (out pa :direction :output :if-exists :overwrite)
+          (write-string "par-v2-modified-in-place" out))
+        (signals lispm-kernel/plan:plan-snapshot-stale-error
+          (lispm-kernel/plan:resume-plan (getf susp :handle) '((:id "ask" :value "ok"))))))
+    ;; K5: Single resident exceeding *plan-max-resident-bytes* is rejected fail-closed
+    (let ((lispm-kernel/plan::*plan-max-resident-bytes* 128))
+      (signals lispm-kernel/plan:plan-budget-error
+        (lispm-kernel/plan:execute-plan
+         '(:perform :llm-complete :id "big" :prompt "exceed tiny resident cap")
+         :root dir :sandbox :interactive :allow-suspend t)))))
