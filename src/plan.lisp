@@ -929,7 +929,7 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
   (else-return nil :type plan-arg-ref :read-only t)
   (compiled-then nil :type t :read-only t)
   (compiled-else nil :type t :read-only t)
-  (out-type :any :type value-type-tag :read-only t)
+  (out-type :any :type value-type-tag)
   (may-suspend nil :type boolean :read-only t))
 
 (defstruct (plan-splice (:include plan-node)
@@ -1813,10 +1813,10 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
   "Dynamic countdown of remaining AST nodes during `parse-plan'.")
 
 (defun check-parse-node-budget ()
-  "Decrement `*parse-remaining-nodes*' and signal `plan-effect-error' when exhausted."
+  "Decrement `*parse-remaining-nodes*' and signal `plan-budget-error' when exhausted."
   (when *parse-remaining-nodes*
     (when (<= *parse-remaining-nodes* 0)
-      (error 'plan-effect-error
+      (error 'plan-budget-error
              :reason (format nil "Plan exceeds maximum of ~D AST nodes" *plan-max-nodes*)))
     (decf *parse-remaining-nodes*)))
 

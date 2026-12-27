@@ -1451,6 +1451,76 @@ Returns (values VALUE HANDLED-P)."
                           list)
                 execute-plan-with-continuations))
 
+(defun validate-consistency-mode (consistency)
+  "Validate CONSISTENCY is `:snapshot' or `:frozen-prefix'; signal `plan-validation-error' otherwise."
+  (unless (member consistency '(:snapshot :frozen-prefix) :test #'eq)
+    (error 'plan-validation-error
+           :reason (format nil "Invalid :consistency ~A (expected :snapshot or :frozen-prefix)"
+                           (format-diagnostic-value consistency))))
+  consistency)
+
+(defun verify-compiled-fs-assumptions (compiled)
+  "Re-verify filesystem topology/inode/symlink assumptions recorded in COMPILED."
+  (let ((*plan-fs-id-cache* (make-hash-table :test #'equal))
+        (checked (make-hash-table :test #'equal))
+        (res-memo (make-hash-table :test #'equal))
+        (par-memo (make-hash-table :test #'equal))
+        (sdeps-memo (make-hash-table :test #'equal))
+        (stamp-memo (make-hash-table :test #'equal))
+        (anc-memo (make-hash-table :test #'equal))
+        (anc-set-memo (make-hash-table :test #'equal)))
+    (dolist (assumption (compiled-plan-fs-assumptions compiled) t)
+      (unless (gethash assumption checked)
+        (setf (gethash assumption checked) t)
+        (destructuring-bind (raw-path raw-res expected-res expected-dev-ino
+                             expected-par expected-sdeps expected-anc expected-anc-set
+                             expected-res-anc expected-res-anc-set)
+            assumption
+          (let* ((cur-res
+                   (multiple-value-bind (hit found-p) (gethash raw-res res-memo)
+                     (if found-p hit (setf (gethash raw-res res-memo) (resolve-disk-resource raw-res)))))
+                 (cur-par
+                   (multiple-value-bind (hit found-p) (gethash raw-res par-memo)
+                     (if found-p hit (setf (gethash raw-res par-memo) (resolve-parent-lexical-resource raw-res)))))
+                 (cur-sdeps
+                   (multiple-value-bind (hit found-p) (gethash raw-path sdeps-memo)
+                     (if found-p hit (setf (gethash raw-path sdeps-memo) (collect-symlink-traversal-deps raw-path)))))
+                 (cur-dev-ino
+                   (multiple-value-bind (hit found-p) (gethash raw-path stamp-memo)
+                     (if found-p
+                         hit
+                         (let ((st (file-stamp raw-path :follow t)))
+                           (setf (gethash raw-path stamp-memo)
+                                 (and st (cons (stamp-device st) (stamp-inode st))))))))
+                 (cur-anc
+                   (multiple-value-bind (hit found-p) (gethash raw-path anc-memo)
+                     (if found-p hit (setf (gethash raw-path anc-memo) (nearest-existing-ancestor-identity raw-path)))))
+                 (cur-anc-set
+                   (multiple-value-bind (hit found-p) (gethash raw-path anc-set-memo)
+                     (if found-p hit (setf (gethash raw-path anc-set-memo) (existing-ancestor-dev-inodes raw-path)))))
+                 (cur-res-path (resource-path-string cur-res))
+                 (cur-res-anc
+                   (and (stringp cur-res-path)
+                        (multiple-value-bind (hit found-p) (gethash cur-res-path anc-memo)
+                          (if found-p hit (setf (gethash cur-res-path anc-memo)
+                                                (nearest-existing-ancestor-identity cur-res-path))))))
+                 (cur-res-anc-set
+                   (and (stringp cur-res-path)
+                        (multiple-value-bind (hit found-p) (gethash cur-res-path anc-set-memo)
+                          (if found-p hit (setf (gethash cur-res-path anc-set-memo)
+                                                (existing-ancestor-dev-inodes cur-res-path)))))))
+            (unless (and (equal cur-res expected-res)
+                         (equal cur-par expected-par)
+                         (equal cur-sdeps expected-sdeps)
+                         (equal cur-dev-ino expected-dev-ino)
+                         (equal cur-anc expected-anc)
+                         (equal cur-anc-set expected-anc-set)
+                         (equal cur-res-anc expected-res-anc)
+                         (equal cur-res-anc-set expected-res-anc-set))
+              (error 'plan-snapshot-stale-error
+                     :reason (format nil "Compiled plan filesystem alias/inode changed for ~S; recompile plan"
+                                     raw-path)))))))))
+
 (defun execute-plan (plan-or-sexp &key (root "." root-supplied-p)
                                        (registry *default-op-registry* registry-supplied-p)
                                        (cache *kernel-plan-cache*) (use-cache t)
@@ -1572,6 +1642,7 @@ When ALLOW-SUSPEND is non-nil, unhandled suspendable host effects (`:llm' / `:hu
          (eff-strict-par (or strict-par (compiled-plan-strict-par compiled)))
          (_ (when policy (verify-algebraic-sandbox compiled policy))))
     (declare (ignore _))
+    (validate-consistency-mode consistency)
     (when (or allow-suspend (compiled-plan-needs-frame-machine-p compiled))
       (return-from execute-plan
         (execute-plan-with-continuations compiled

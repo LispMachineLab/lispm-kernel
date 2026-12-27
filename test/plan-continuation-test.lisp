@@ -259,7 +259,7 @@
         (is (null (getf res :staged-patches)))
         (is (string= (plan-test-result-by-id res "recovered") "safe-backup"))))))
 
-(deftest plan-codex-review-regressions ()
+(deftest plan-continuation-review-regressions ()
   (lispm-kernel/plan:clear-plan-continuations)
   (with-directory (dir)
     ;; #12: Branch self-reference rejected at compile time

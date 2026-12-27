@@ -56,20 +56,30 @@
     buf))
 
 (defun load-or-create-persistent-key (path)
-  "Load a 32-byte HMAC key from PATH, creating it with mode 0600 if absent."
+  "Load a 32-byte HMAC key from PATH (verifying mode 0600) or create atomically with mode 0600."
   (if (probe-file path)
-      (let ((buf (make-array 32 :element-type '(unsigned-byte 8))))
-        (with-open-file (in path :element-type '(unsigned-byte 8))
-          (unless (= (read-sequence buf in) 32)
-            (error 'plan-continuation-error
-                   :reason (format nil "Persistent continuation key ~S is truncated" path))))
-        buf)
+      (let ((st (sb-posix:stat path)))
+        (unless (zerop (logand (sb-posix:stat-mode st) #o077))
+          (error 'plan-continuation-error
+                 :reason (format nil "Persistent continuation key ~S has overly permissive mode ~O (expected 0600)"
+                                 path (logand (sb-posix:stat-mode st) #o777))))
+        (let ((buf (make-array 32 :element-type '(unsigned-byte 8))))
+          (with-open-file (in path :element-type '(unsigned-byte 8))
+            (unless (= (read-sequence buf in) 32)
+              (error 'plan-continuation-error
+                     :reason (format nil "Persistent continuation key ~S is truncated" path))))
+          buf))
       (let ((key (random-octets 32)))
         (ensure-directories-exist path)
-        (with-open-file (out path :direction :output :if-exists :error
-                                  :element-type '(unsigned-byte 8))
-          (write-sequence key out))
-        (ignore-errors (sb-posix:chmod path #o600))
+        (let ((fd (sb-posix:open path
+                                 (logior sb-posix:o-creat sb-posix:o-excl sb-posix:o-wronly)
+                                 #o600)))
+          (unwind-protect
+               (let ((stream (sb-sys:make-fd-stream fd :output t :element-type '(unsigned-byte 8)
+                                                       :auto-close nil)))
+                 (write-sequence key stream)
+                 (finish-output stream))
+            (sb-posix:close fd)))
         key)))
 
 (defun continuation-hmac-key ()
@@ -141,7 +151,8 @@
   (parent-by-id nil :type hash-table :read-only t))
 
 (defstruct (splice-exit-frame (:constructor make-splice-exit-frame
-                                  (splice-id return-ref parent-by-id parent-sandbox parent-ctx child-ctx))
+                                  (splice-id return-ref parent-by-id parent-sandbox parent-ctx child-ctx
+                                   &optional (out-type :any)))
                               (:copier nil))
   "Frame publishing a dynamic spliced sub-plan's explicit RETURN-REF into SPLICE-ID on exit."
   (splice-id "" :type string :read-only t)
@@ -149,7 +160,8 @@
   (parent-by-id nil :type hash-table :read-only t)
   (parent-sandbox nil :type (or null algebraic-sandbox-policy) :read-only t)
   (parent-ctx nil :type (or null plan-exec-ctx) :read-only t)
-  (child-ctx nil :type (or null plan-exec-ctx) :read-only t))
+  (child-ctx nil :type (or null plan-exec-ctx) :read-only t)
+  (out-type :any :type value-type-tag :read-only t))
 
 (defstruct (fallback-frame (:constructor make-fallback-frame
                                (backup-node backup-compiled parent-by-id parent-ctx local-ctx saw-world
@@ -290,18 +302,21 @@
     (list :staged-patches (mapcar #'clone-plan-value (reverse (plan-exec-ctx-staged-patches ctx)))
           :observations (mapcar #'clone-plan-value (reverse (plan-exec-ctx-observations ctx)))
           :acc-bytes (plan-exec-ctx-acc-bytes ctx)
+          :clone-bytes (plan-exec-ctx-clone-bytes ctx)
           :executed-count (plan-exec-ctx-executed-count ctx)
           :cache-hit-count (plan-exec-ctx-cache-hit-count ctx)
           :merged-count (plan-exec-ctx-merged-count ctx)
           :executed-merged-count (plan-exec-ctx-executed-merged-count ctx)
           :overlay-key-bytes (plan-exec-ctx-overlay-key-bytes ctx))))
 
-(defun restore-exec-ctx (snap root max-bytes sandbox)
+(defun restore-exec-ctx (snap root max-bytes sandbox &key budget-owner overlay-owner zero-acc-bytes)
   "Construct a fresh isolated `plan-exec-ctx' from SNAP for a resumed or forked branch."
-  (let ((ctx (make-plan-exec-ctx :max-bytes max-bytes :root root :sandbox sandbox)))
+  (let ((ctx (make-plan-exec-ctx :max-bytes max-bytes :root root :sandbox sandbox
+                                 :budget-owner budget-owner :overlay-owner overlay-owner)))
     (setf (plan-exec-ctx-staged-patches ctx) (reverse (mapcar #'clone-plan-value (getf snap :staged-patches)))
           (plan-exec-ctx-observations ctx) (reverse (mapcar #'clone-plan-value (getf snap :observations)))
-          (plan-exec-ctx-acc-bytes ctx) (getf snap :acc-bytes 0)
+          (plan-exec-ctx-acc-bytes ctx) (if zero-acc-bytes 0 (getf snap :acc-bytes 0))
+          (plan-exec-ctx-clone-bytes ctx) (getf snap :clone-bytes 0)
           (plan-exec-ctx-executed-count ctx) (getf snap :executed-count 0)
           (plan-exec-ctx-cache-hit-count ctx) (getf snap :cache-hit-count 0)
           (plan-exec-ctx-merged-count ctx) (getf snap :merged-count 0)
@@ -377,7 +392,7 @@
       (dolist (it (plan-wave-items w))
         (setf row (effect-row-union row (infer-effect-row it :registry registry)))))))
 
-(defun compute-replay-policy (frames registry &optional source-sexp)
+(defun compute-replay-policy (frames registry &optional source-sexp executors)
   "Compute 4-dimension replay policy across all remaining FRAMES."
   (let ((rem-row '()))
     (dolist (f frames)
@@ -389,17 +404,21 @@
                                                        (waves-frame-next-index f)
                                                        registry))))
         (fallback-frame
-         (setf rem-row (effect-row-union
-                        rem-row
-                        (remaining-effects-of-compiled (fallback-frame-backup-compiled f)
-                                                       0 registry))))))
+         (when (eq (fallback-frame-phase f) :primary)
+           (setf rem-row (effect-row-union
+                          rem-row
+                          (remaining-effects-of-compiled (fallback-frame-backup-compiled f)
+                                                         0 registry)))))))
     (let* ((has-write (some #'effect-write-p rem-row))
            (has-host (some #'effect-host-p rem-row))
            (kernel-replay (if has-write :one-shot :multi-shot))
            (host-replay (if has-host :requires-host-policy :none))
            (forkable (eq kernel-replay :multi-shot))
-           ;; Only top-level frames with preserved source are losslessly exportable.
-           (durable (and forkable (= (length frames) 1) (not (null source-sexp)))))
+           ;; Only top-level frames with preserved source and no custom process-local executors are durable.
+           (durable (and forkable
+                         (= (length frames) 1)
+                         (not (null source-sexp))
+                         (null executors))))
       (list :kernel-replay kernel-replay
             :host-replay host-replay
             :forkable forkable
@@ -589,7 +608,13 @@ Returns `(VALUES CHILD-COMPILED RETURN-REF CHILD-BY-ID CHILD-SANDBOX)'."
                      ((splice-exit-frame-p (first rest-frames))
                       (let* ((sf (first rest-frames))
                              (val (resolve-ref-value (splice-exit-frame-return-ref sf) by-id))
+                             (expected-type (splice-exit-frame-out-type sf))
                              (pf (second rest-frames)))
+                        (unless (value-matches-type-p val expected-type)
+                          (error 'plan-type-error
+                                 :op :splice
+                                 :reason (format nil "SPLICE return value ~A does not match declared :out-type ~S"
+                                                 (format-diagnostic-value val) expected-type)))
                         (when (and (splice-exit-frame-parent-ctx sf) (splice-exit-frame-child-ctx sf))
                           (merge-exec-ctx (splice-exit-frame-parent-ctx sf) (splice-exit-frame-child-ctx sf))
                           (setf ctx (splice-exit-frame-parent-ctx sf)))
@@ -645,7 +670,7 @@ Returns `(VALUES CHILD-COMPILED RETURN-REF CHILD-BY-ID CHILD-SANDBOX)'."
                                                  :saw-world saw-world
                                                  :pending-calls witems))
                                (new-frames (cons suspended-frame rest-frames))
-                               (replay-policy (compute-replay-policy new-frames registry source-sexp))
+                               (replay-policy (compute-replay-policy new-frames registry source-sexp executors))
                                (handle (fresh-continuation-handle))
                                (cont (%make-resident-continuation
                                       :handle handle
@@ -720,7 +745,8 @@ Returns `(VALUES CHILD-COMPILED RETURN-REF CHILD-BY-ID CHILD-SANDBOX)'."
                                                                          :saw-world saw-world)
                                                        (make-splice-exit-frame (plan-splice-id item) ret-ref by-id
                                                                                (plan-exec-ctx-sandbox ctx)
-                                                                               ctx child-ctx)
+                                                                               ctx child-ctx
+                                                                               (plan-splice-out-type item))
                                                        parent-next
                                                        rest-frames)
                                          ctx child-ctx)))))
@@ -894,8 +920,9 @@ Returns `(VALUES CHILD-COMPILED RETURN-REF CHILD-BY-ID CHILD-SANDBOX)'."
                :reason (format nil "Missing resolution for pending call id ~S" (getf req :id)))))
     ordered-ids))
 
-(defun clone-frames-for-resume (frames innermost-ctx root max-bytes sandbox)
-  "Clone mutable result tables and reconstruct nested fallback/splice contexts outermost-to-innermost."
+(defun clone-frames-for-resume (frames innermost-ctx root max-bytes req-policy)
+  "Clone mutable result tables and reconstruct nested splice/fallback contexts accurately.
+Preserves context identity across `:backup'-phase fallbacks and narrows every parent sandbox."
   (let ((cur-local innermost-ctx)
         (out '()))
     (dolist (f frames (nreverse out))
@@ -911,45 +938,81 @@ Returns `(VALUES CHILD-COMPILED RETURN-REF CHILD-BY-ID CHILD-SANDBOX)'."
                out))
         (branch-exit-frame (push f out))
         (splice-exit-frame
-         (let ((restored-parent (if (splice-exit-frame-parent-ctx f)
-                                    (restore-exec-ctx (snapshot-exec-ctx (splice-exit-frame-parent-ctx f))
-                                                      root max-bytes (splice-exit-frame-parent-sandbox f))
-                                    nil)))
+         (let* ((narrowed-parent-sb (narrow-sandbox-policy (splice-exit-frame-parent-sandbox f) req-policy))
+                (restored-parent (when (splice-exit-frame-parent-ctx f)
+                                   (restore-exec-ctx (snapshot-exec-ctx (splice-exit-frame-parent-ctx f))
+                                                     root max-bytes narrowed-parent-sb)))
+                (rebound-child (if restored-parent
+                                   (restore-exec-ctx (snapshot-exec-ctx cur-local)
+                                                     root max-bytes (plan-exec-ctx-sandbox cur-local)
+                                                     :budget-owner restored-parent
+                                                     :overlay-owner restored-parent
+                                                     :zero-acc-bytes t)
+                                   cur-local)))
            (push (make-splice-exit-frame (splice-exit-frame-splice-id f)
                                          (splice-exit-frame-return-ref f)
                                          (deep-copy-by-id (splice-exit-frame-parent-by-id f))
-                                         (splice-exit-frame-parent-sandbox f)
+                                         narrowed-parent-sb
                                          restored-parent
-                                         cur-local)
+                                         rebound-child
+                                         (splice-exit-frame-out-type f))
                  out)
            (when restored-parent
              (setf cur-local restored-parent))))
         (fallback-frame
-         (let ((restored-parent (restore-exec-ctx
-                                 (or (fallback-frame-parent-ctx-snapshot f)
-                                     (snapshot-exec-ctx (fallback-frame-parent-ctx f)))
-                                 root max-bytes sandbox)))
-           (push (make-fallback-frame (fallback-frame-backup-node f)
-                                      (fallback-frame-backup-compiled f)
-                                      (deep-copy-by-id (fallback-frame-parent-by-id f))
-                                      restored-parent
-                                      (when (eq (fallback-frame-phase f) :primary) cur-local)
-                                      (fallback-frame-saw-world f)
-                                      :phase (fallback-frame-phase f)
-                                      :parent-ctx-snapshot (fallback-frame-parent-ctx-snapshot f))
-                 out)
-           (setf cur-local restored-parent)))))))
+         (if (eq (fallback-frame-phase f) :backup)
+             ;; Backup executes directly in its parent's context: preserve context identity!
+             (push (make-fallback-frame (fallback-frame-backup-node f)
+                                        (fallback-frame-backup-compiled f)
+                                        (deep-copy-by-id (fallback-frame-parent-by-id f))
+                                        cur-local
+                                        nil
+                                        (fallback-frame-saw-world f)
+                                        :phase :backup
+                                        :parent-ctx-snapshot (fallback-frame-parent-ctx-snapshot f))
+                   out)
+             (let* ((saved-parent-sb (plan-exec-ctx-sandbox (fallback-frame-parent-ctx f)))
+                    (narrowed-parent-sb (narrow-sandbox-policy saved-parent-sb req-policy))
+                    (restored-parent (restore-exec-ctx
+                                      (or (fallback-frame-parent-ctx-snapshot f)
+                                          (snapshot-exec-ctx (fallback-frame-parent-ctx f)))
+                                      root max-bytes narrowed-parent-sb)))
+               (push (make-fallback-frame (fallback-frame-backup-node f)
+                                          (fallback-frame-backup-compiled f)
+                                          (deep-copy-by-id (fallback-frame-parent-by-id f))
+                                          restored-parent
+                                          cur-local
+                                          (fallback-frame-saw-world f)
+                                          :phase :primary
+                                          :parent-ctx-snapshot (fallback-frame-parent-ctx-snapshot f))
+                     out)
+               (setf cur-local restored-parent))))))))
 
 (defun collect-all-frame-observations (snap frames)
-  "Collect observations from SNAP and every active transactional fallback frame."
+  "Collect observations from SNAP and every active fallback or splice parent frame."
   (let ((all (copy-list (getf snap :observations))))
     (dolist (f frames all)
-      (when (and (fallback-frame-p f) (fallback-frame-parent-ctx-snapshot f))
-        (setf all (append all (getf (fallback-frame-parent-ctx-snapshot f) :observations)))))))
+      (cond
+        ((and (fallback-frame-p f) (fallback-frame-parent-ctx-snapshot f))
+         (setf all (append all (getf (fallback-frame-parent-ctx-snapshot f) :observations))))
+        ((and (splice-exit-frame-p f) (splice-exit-frame-parent-ctx f))
+         (setf all (append all (getf (snapshot-exec-ctx (splice-exit-frame-parent-ctx f))
+                                     :observations))))))))
+
+(defun verify-frame-sandboxes (frames top-sandbox)
+  "Verify each `waves-frame' in FRAMES against its own scoped sandbox policy."
+  (let ((cur-sb top-sandbox))
+    (dolist (f frames t)
+      (cond
+        ((waves-frame-p f)
+         (when cur-sb
+           (verify-algebraic-sandbox (waves-frame-compiled f) cur-sb)))
+        ((splice-exit-frame-p f)
+         (setf cur-sb (splice-exit-frame-parent-sandbox f)))))))
 
 (defun resume-plan (handle-or-snapshot resolutions &key (use-cache t) (threads 4) sandbox consistency)
   "Resume a suspended continuation HANDLE-OR-SNAPSHOT with proper-list RESOLUTIONS.
-Validates policy, observations, and resolutions BEFORE atomically consuming any `:one-shot' handle."
+Validates policy, filesystem topology/observations, and resolutions BEFORE consuming `:one-shot'."
   (let* ((resident-p (stringp handle-or-snapshot))
          (cont (if resident-p
                    (lookup-resident-continuation handle-or-snapshot)
@@ -957,15 +1020,18 @@ Validates policy, observations, and resolutions BEFORE atomically consuming any 
          (root (resident-continuation-root cont))
          (req-policy (when sandbox (parse-algebraic-sandbox sandbox root)))
          (eff-policy (narrow-sandbox-policy (resident-continuation-sandbox cont) req-policy))
-         (eff-consistency (or consistency (resident-continuation-consistency cont)))
+         (eff-consistency (validate-consistency-mode (or consistency (resident-continuation-consistency cont))))
          (snap (resident-continuation-ctx-snapshot cont))
          (ctx (restore-exec-ctx snap root (resident-continuation-max-bytes cont) eff-policy)))
-    (when eff-policy
-      (verify-algebraic-sandbox (resident-continuation-root-compiled cont) eff-policy))
+    ;; Re-verify filesystem topology for all active compiled plans (both :snapshot and :frozen-prefix).
+    (dolist (f (resident-continuation-frames cont))
+      (when (waves-frame-p f)
+        (verify-compiled-fs-assumptions (waves-frame-compiled f))))
     (when (eq eff-consistency :snapshot)
       (verify-observation-set (collect-all-frame-observations snap (resident-continuation-frames cont))))
     (let* ((cloned-frames (clone-frames-for-resume (resident-continuation-frames cont)
-                                                   ctx root (resident-continuation-max-bytes cont) eff-policy))
+                                                   ctx root (resident-continuation-max-bytes cont) req-policy))
+           (_ (verify-frame-sandboxes cloned-frames eff-policy))
            (top (first cloned-frames))
            ;; Validate all resolutions BEFORE atomic one-shot admission!
            (new-ordered (validate-and-apply-resolutions
@@ -982,6 +1048,7 @@ Validates policy, observations, and resolutions BEFORE atomically consuming any 
                                           :refs-by-target (waves-frame-refs-by-target top)
                                           :saw-world (waves-frame-saw-world top)))
            (next-frames (cons updated-top (rest cloned-frames))))
+      (declare (ignore _))
       (when resident-p
         (commit-one-shot-admission cont))
       (run-frame-machine next-frames ctx
@@ -1020,6 +1087,25 @@ Validates policy, observations, and resolutions BEFORE atomically consuming any 
     (loop for k in (sort keys #'string<)
           collect (list :id (copy-seq k) :value (wire-safe-value (gethash k by-id))))))
 
+(defun compute-registry-fingerprint (registry)
+  "Compute a deterministic SHA-256 fingerprint of operator specs in REGISTRY."
+  (let ((entries '()))
+    (maphash (lambda (name spec)
+               (push (list name (op-spec-effect spec) (op-spec-out-type spec)
+                           (op-spec-host spec) (and (op-spec-suspendable spec) t))
+                     entries))
+             registry)
+    (setf entries (sort entries #'string< :key (lambda (e) (symbol-name (first e)))))
+    (lispm-kernel/merkle:sha256-hex
+     (sb-ext:string-to-octets (lispm-kernel/wire:message-string entries) :external-format :utf-8))))
+
+(defun wave-suspension-signature (wave)
+  "Return a deterministic signature list `((:id ID :op OP) ...)' for a `:suspend' WAVE."
+  (when (and wave (eq (plan-wave-kind wave) :suspend))
+    (mapcar (lambda (it)
+              (list :id (copy-seq (plan-call-id it)) :op (plan-call-op it)))
+            (plan-wave-items wave))))
+
 (defun export-durable-continuation (handle)
   "Export top-level durable resident continuation HANDLE as an HMAC-SHA256 authenticated snapshot."
   (let ((cont (sb-thread:with-mutex (*resident-continuations-lock*)
@@ -1029,16 +1115,24 @@ Validates policy, observations, and resolutions BEFORE atomically consuming any 
              :reason (format nil "Cannot export unknown continuation handle ~A"
                              (format-diagnostic-value handle))))
     (unless (and (getf (resident-continuation-replay-policy cont) :durable)
-                 (= (length (resident-continuation-frames cont)) 1))
+                 (= (length (resident-continuation-frames cont)) 1)
+                 (null (resident-continuation-executors cont)))
       (error 'plan-continuation-error
-             :reason "Only top-level durable (:multi-shot) continuations can be exported as snapshots"))
+             :reason "Only top-level durable (:multi-shot, built-in executor) continuations can be exported"))
     (unless (resident-continuation-source-sexp cont)
       (error 'plan-continuation-error
              :reason "Continuation lacks source S-expression required for durable export"))
     (multiple-value-bind (key key-id) (continuation-hmac-key)
       (let* ((top (first (resident-continuation-frames cont)))
+             (susp-idx (1- (waves-frame-next-index top)))
+             (susp-wave (and (>= susp-idx 0)
+                             (nth susp-idx (compiled-plan-waves (waves-frame-compiled top)))))
              (payload (list :version 1
                             :key-id key-id
+                            :registry-fingerprint (compute-registry-fingerprint
+                                                   (resident-continuation-registry cont))
+                            :suspended-wave-sig (wave-suspension-signature susp-wave)
+                            :max-bytes (resident-continuation-max-bytes cont)
                             :workflow-id (copy-seq (resident-continuation-workflow-id cont))
                             :handle (copy-seq (resident-continuation-handle cont))
                             :root (copy-seq (resident-continuation-root cont))
@@ -1058,7 +1152,7 @@ Validates policy, observations, and resolutions BEFORE atomically consuming any 
         (list :snapshot-v1 payload :mac mac)))))
 
 (defun restore-durable-continuation (envelope &key sandbox)
-  "Verify HMAC-SHA256 of durable continuation ENVELOPE and reconstruct a resident continuation."
+  "Verify HMAC-SHA256, registry fingerprint, and structural wave signature of ENVELOPE."
   (unless (and (consp envelope) (valid-plist-p envelope))
     (error 'plan-continuation-error :reason "Durable continuation envelope must be a proper plist"))
   (let ((payload (getf envelope :snapshot-v1))
@@ -1075,6 +1169,11 @@ Validates policy, observations, and resolutions BEFORE atomically consuming any 
                  :reason "Durable continuation MAC verification failed (tampered or wrong key)"))))
     (unless (eql (getf payload :version) 1)
       (error 'plan-continuation-error :reason "Unsupported durable continuation snapshot version"))
+    (let ((saved-fp (getf payload :registry-fingerprint))
+          (cur-fp (compute-registry-fingerprint *default-op-registry*)))
+      (unless (and (stringp saved-fp) (string= saved-fp cur-fp))
+        (error 'plan-continuation-error
+               :reason "Durable continuation registry fingerprint does not match current kernel registry")))
     (let* ((root (getf payload :root))
            (strict-par (getf payload :strict-par))
            (saved-policy (parse-algebraic-sandbox (getf payload :sandbox) root))
@@ -1084,18 +1183,27 @@ Validates policy, observations, and resolutions BEFORE atomically consuming any 
            (compiled (compile-plan (apply-algebraic-sandbox-wrapper source eff-policy)
                                    :root root :strict-par (and strict-par t)))
            (next-idx (getf payload :next-wave-index))
+           (saved-sig (getf payload :suspended-wave-sig))
+           (cur-wave (and (integerp next-idx) (> next-idx 0)
+                          (<= next-idx (length (compiled-plan-waves compiled)))
+                          (nth (1- next-idx) (compiled-plan-waves compiled))))
+           (saved-max-bytes (getf payload :max-bytes))
+           (eff-max-bytes (if (and (integerp saved-max-bytes) (plusp saved-max-bytes))
+                              (min saved-max-bytes *plan-max-wire-bytes*)
+                              *plan-max-wire-bytes*))
            (by-id (make-hash-table :test #'equal)))
       (verify-wire-plan-executable compiled :allow-suspend t)
       (when eff-policy
         (verify-algebraic-sandbox compiled eff-policy))
-      (unless (and (integerp next-idx) (<= 0 next-idx (length (compiled-plan-waves compiled))))
-        (error 'plan-continuation-error :reason "Restored continuation wave index incompatible with recompiled plan"))
+      (unless (and cur-wave (equal saved-sig (wave-suspension-signature cur-wave)))
+        (error 'plan-continuation-error
+               :reason "Restored continuation point is structurally incompatible with recompiled schedule"))
       (dolist (entry (getf payload :env-results))
         (setf (gethash (getf entry :id) by-id) (clone-plan-value (getf entry :value))))
       (let* ((frame (make-waves-frame compiled next-idx by-id (copy-list (getf payload :ordered-ids))
                                       :refs-by-target (build-refs-by-target compiled)))
              (frames (list frame))
-             (replay-policy (compute-replay-policy frames *default-op-registry* source)))
+             (replay-policy (compute-replay-policy frames *default-op-registry* source nil)))
         (%make-resident-continuation
          :handle (or (getf payload :handle) (fresh-continuation-handle))
          :workflow-id (getf payload :workflow-id)
@@ -1108,9 +1216,9 @@ Validates policy, observations, and resolutions BEFORE atomically consuming any 
          :cache *kernel-plan-cache*
          :executors nil
          :strict-par (and strict-par t)
-         :max-bytes *plan-max-wire-bytes*
+         :max-bytes eff-max-bytes
          :sandbox eff-policy
-         :consistency (getf payload :consistency :snapshot)
+         :consistency (validate-consistency-mode (getf payload :consistency :snapshot))
          :splice-depth 0
          :ctx-snapshot (clone-plan-value (getf payload :ctx-snapshot))
          :pending-requests (clone-plan-value (getf payload :pending-requests))

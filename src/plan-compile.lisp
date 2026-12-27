@@ -704,7 +704,8 @@
          (let* ((t-type (check-arm (plan-branch-then-branch node) (plan-branch-then-return node)))
                 (e-type (check-arm (plan-branch-else-branch node) (plan-branch-else-return node)))
                 (joined (join-value-types t-type e-type)))
-           (setf (gethash bid env) (cons node joined))
+           (setf (plan-branch-out-type node) joined
+                 (gethash bid env) (cons node joined))
            joined))))
     (plan-splice
      (let* ((sid (plan-splice-id node))
