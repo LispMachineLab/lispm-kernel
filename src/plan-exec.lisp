@@ -349,6 +349,7 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
   (root "." :type string :read-only t)
   (sandbox nil :type (or null algebraic-sandbox-policy) :read-only t)
   (staged-patches '() :type list)
+  (observations '() :type list)
   (max-bytes nil :type (or null (integer 1)) :read-only t)
   (max-clone-bytes *plan-max-clone-bytes* :type (integer 0) :read-only t)
   (budget-owner nil :type (or null plan-exec-ctx) :read-only t)
@@ -423,6 +424,29 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
     (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
       (push patch (plan-exec-ctx-staged-patches ctx)))))
 
+(defun make-fs-observation (path op &optional stamp)
+  "Construct a wire-safe proper-plist filesystem observation for PATH and OP."
+  (let ((st (or stamp (and (stringp path) (file-stamp path :follow t)))))
+    (if (stamp-p st)
+        (list :path (copy-seq path)
+              :op op
+              :kind (stamp-kind st)
+              :dev (stamp-device st)
+              :ino (stamp-inode st)
+              :size (stamp-size st)
+              :mtime (stamp-mtime st)
+              :ctime (stamp-ctime st))
+        (list :path (copy-seq path)
+              :op op
+              :kind :missing))))
+
+(defun record-fs-observation (ctx path op &optional stamp)
+  "Record a filesystem observation for PATH and OP on CTX."
+  (when (and ctx (stringp path) (plusp (length path)))
+    (let ((obs (make-fs-observation path op stamp)))
+      (sb-thread:with-mutex ((plan-exec-ctx-lock ctx))
+        (push obs (plan-exec-ctx-observations ctx))))))
+
 (defun merge-exec-ctx (parent child)
   "Charge CHILD's accumulated wire and overlay-key bytes against PARENT's root owners and commit patches."
   (when (and parent child)
@@ -457,13 +481,19 @@ When READ-TIME is non-nil, evaluate stamp freshness against READ-TIME (read star
                 (incf (plan-exec-ctx-acc-bytes budget-target) child-bytes))))))
     (let ((patches (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                      (reverse (plan-exec-ctx-staged-patches child))))
+          (obs (sb-thread:with-mutex ((plan-exec-ctx-lock child))
+                 (reverse (plan-exec-ctx-observations child))))
           (merged (sb-thread:with-mutex ((plan-exec-ctx-lock child))
                     (prog1 (plan-exec-ctx-merged-count child)
                       (setf (plan-exec-ctx-merged-count child) 0)))))
       (when (plusp merged)
         (record-merged-count parent merged))
       (dolist (p patches)
-        (record-staged-patch parent p)))))
+        (record-staged-patch parent p))
+      (when obs
+        (sb-thread:with-mutex ((plan-exec-ctx-lock parent))
+          (dolist (o obs)
+            (push o (plan-exec-ctx-observations parent))))))))
 
 (defun build-overlay-index (config root &optional ctx)
   "Build a bounded normalized hash-table index for `:overlay' CONFIG (first-match wins)."
@@ -1097,6 +1127,11 @@ Returns (values VALUE HANDLED-P)."
     (when cache-read-active
       (multiple-value-bind (cached hit-p) (plan-cache-lookup cache effective spec)
         (when hit-p
+          (when (eq (op-spec-effect spec) :read-fs)
+            (let ((obs-path (or (getf (plan-call-args effective) :path)
+                                (resource-path-string (plan-call-resource effective)))))
+              (when (stringp obs-path)
+                (record-fs-observation ctx obs-path op))))
           (record-cache-hit ctx)
           (record-exec-bytes ctx cached)
           (return-from execute-single-call (values (plan-call-id effective) cached t)))))
@@ -1118,6 +1153,11 @@ Returns (values VALUE HANDLED-P)."
                       :op op
                       :reason (format nil "Executor result ~A does not match output type ~S of ~S"
                                       (format-diagnostic-value value) (op-spec-out-type spec) op)))
+             (when (eq (op-spec-effect spec) :read-fs)
+               (let ((obs-path (or (getf (plan-call-args effective) :path)
+                                   (resource-path-string (plan-call-resource effective)))))
+                 (when (stringp obs-path)
+                   (record-fs-observation ctx obs-path op observed-stamp))))
              (record-exec-bytes ctx value)
              (let ((snap (if custom (clone-plan-value-for-ctx ctx value) value)))
                (when (and use-cache cache cache-read-active (not write-op-p))
@@ -1174,7 +1214,8 @@ Returns (values VALUE HANDLED-P)."
                                         (lambda (entry)
                                           (destructuring-bind (it ictx idx) entry
                                             (handler-bind
-                                                (((or plan-budget-error algebraic-sandbox-error)
+                                                (((or plan-budget-error algebraic-sandbox-error
+                                                      plan-continuation-error plan-snapshot-stale-error)
                                                    (lambda (e)
                                                      (sb-ext:compare-and-swap (car budget-box) nil e))))
                                               (if speculative-p
@@ -1182,7 +1223,9 @@ Returns (values VALUE HANDLED-P)."
                                                       (execute-wave-item it registry cache executors
                                                                          use-cache inner-threads by-id plan-root
                                                                          ictx strict-par saw-world)
-                                                    ((or plan-budget-error algebraic-sandbox-error) (e) (error e))
+                                                    ((or plan-budget-error algebraic-sandbox-error
+                                                         plan-continuation-error plan-snapshot-stale-error)
+                                                      (e) (error e))
                                                     (error (e)
                                                       (loop for cur = (car err-box)
                                                             while (or (null cur) (< idx (car cur)))
@@ -1348,7 +1391,9 @@ Returns (values VALUE HANDLED-P)."
                     (return (execute-subplan body registry cache executors
                                              use-cache threads by-id root ctx strict-par saw-world
                                              compiled-body))
-                  ((or plan-budget-error algebraic-sandbox-error) (e)
+                  ((or plan-budget-error algebraic-sandbox-error
+                       plan-continuation-error plan-snapshot-stale-error)
+                    (e)
                     (error e))
                   (error (e)
                     (when (= attempt max-n)
@@ -1359,7 +1404,9 @@ Returns (values VALUE HANDLED-P)."
          (execute-subplan (plan-fallback-primary item) registry cache executors
                           use-cache threads by-id root ctx strict-par saw-world
                           (plan-fallback-compiled-primary item))
-       ((or plan-budget-error algebraic-sandbox-error) (e)
+       ((or plan-budget-error algebraic-sandbox-error
+            plan-continuation-error plan-snapshot-stale-error)
+         (e)
          (error e))
        (error ()
          (checkpoint)
@@ -1391,16 +1438,35 @@ Returns (values VALUE HANDLED-P)."
           (maphash (lambda (k v) (setf (gethash k copy) v)) executors)
           copy))))
 
+(defun compiled-plan-needs-frame-machine-p (compiled)
+  "Return true when COMPILED contains any `:suspend' or `:control' wave."
+  (some (lambda (w) (not (eq (plan-wave-kind w) :compute)))
+        (compiled-plan-waves compiled)))
+
+(declaim (ftype (function (t &key (:root string) (:registry hash-table) (:cache t) (:use-cache t)
+                             (:executors t) (:strict-par t) (:threads t) (:max-bytes t)
+                             (:sandbox t) (:allow-suspend t) (:consistency keyword)
+                             (:workflow-id t) (:source-sexp t) (:splice-depth integer)
+                             (:initial-by-id t))
+                          list)
+                execute-plan-with-continuations))
+
 (defun execute-plan (plan-or-sexp &key (root "." root-supplied-p)
                                        (registry *default-op-registry* registry-supplied-p)
                                        (cache *kernel-plan-cache*) (use-cache t)
                                        executors (strict-par nil) (threads 4)
                                        (max-bytes *plan-max-wire-bytes*)
-                                       sandbox)
+                                       sandbox
+                                       (allow-suspend nil)
+                                       (consistency :snapshot)
+                                       workflow-id
+                                       source-sexp)
   "Compile (if needed) and execute PLAN-OR-SEXP across `lispm-kernel' parallel waves.
 Optional SANDBOX is a `algebraic-sandbox-policy' or wire plist enforcing effect and path bounds.
-Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :stats ...)."
+When ALLOW-SUSPEND is non-nil, unhandled suspendable host effects (`:llm' / `:human') yield a
+`(:ok t :status :suspended :handle ... :requests ...)' response resumable via `resume-plan'."
   (let* ((executors (normalize-executors-table executors))
+         (eff-source-sexp (or source-sexp (unless (compiled-plan-p plan-or-sexp) plan-or-sexp)))
          (policy (parse-algebraic-sandbox sandbox (if (compiled-plan-p plan-or-sexp)
                                                    (compiled-plan-root plan-or-sexp)
                                                    root)))
@@ -1504,91 +1570,137 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
                  (or bound registry))
                (or (compiled-plan-registry compiled) registry)))
          (eff-strict-par (or strict-par (compiled-plan-strict-par compiled)))
-         (_ (when policy (verify-algebraic-sandbox compiled policy)))
-         (ctx (make-plan-exec-ctx :max-bytes max-bytes
-                                  :root (compiled-plan-root compiled)
-                                  :sandbox policy))
-         (by-id (make-hash-table :test #'equal))
-         (triples (execute-scheduled-waves compiled eff-registry cache executors
-                                           use-cache threads by-id ctx eff-strict-par))
-         (ordered-ids '())
-         (sub-deduped 0))
+         (_ (when policy (verify-algebraic-sandbox compiled policy))))
     (declare (ignore _))
-    (dolist (triple triples)
-      (destructuring-bind (id _val status) triple
-        (declare (ignore _val))
-        (push id ordered-ids)
-        (when (eq status :deduped)
-          (incf sub-deduped))))
-    (dolist (ref (compiled-plan-refs compiled))
-      (let* ((id (plan-ref-id ref))
-             (target (plan-ref-target-id ref))
-             (val (gethash target by-id)))
-        (setf (gethash id by-id) val)
-        (push id ordered-ids)))
-    (let* ((results (loop for id in (nreverse ordered-ids)
-                          collect (list :id (copy-seq id)
-                                        :value (clone-plan-value (gethash id by-id)))))
-           (cstats (compiled-plan-stats compiled))
-           (executed (plan-exec-ctx-executed-count ctx))
-           (cache-hits (plan-exec-ctx-cache-hit-count ctx))
-           (response
-             (list :ok t
-                   :effect-row (copy-list (compiled-plan-effect-row compiled))
-                   :staged-patches (mapcar #'clone-plan-value
-                                           (nreverse (copy-list (plan-exec-ctx-staged-patches ctx))))
-                   :results results
-                   :stats (list :original-calls (getf cstats :original-calls 0)
-                                :executed executed
-                                :cache-hits cache-hits
-                                :deduped (+ (getf cstats :deduped 0) sub-deduped)
-                                :merged (+ (getf cstats :merged 0) (plan-exec-ctx-merged-count ctx))
-                                :executed-merged (plan-exec-ctx-executed-merged-count ctx)
-                                :waves (getf cstats :waves 0)))))
-      (when (and max-bytes (> (estimate-datum-bytes response max-bytes) max-bytes))
-        (error 'plan-budget-error
-               :reason (format nil "Plan response exceeds ~D-byte wire budget" max-bytes)))
-      response)))
+    (when (or allow-suspend (compiled-plan-needs-frame-machine-p compiled))
+      (return-from execute-plan
+        (execute-plan-with-continuations compiled
+                                         :root (compiled-plan-root compiled)
+                                         :registry eff-registry
+                                         :cache cache
+                                         :use-cache use-cache
+                                         :executors executors
+                                         :strict-par eff-strict-par
+                                         :threads threads
+                                         :max-bytes max-bytes
+                                         :sandbox policy
+                                         :allow-suspend allow-suspend
+                                         :consistency consistency
+                                         :workflow-id workflow-id
+                                         :source-sexp eff-source-sexp)))
+    (let* ((ctx (make-plan-exec-ctx :max-bytes max-bytes
+                                    :root (compiled-plan-root compiled)
+                                    :sandbox policy))
+           (by-id (make-hash-table :test #'equal))
+           (triples (execute-scheduled-waves compiled eff-registry cache executors
+                                             use-cache threads by-id ctx eff-strict-par))
+           (ordered-ids '())
+           (sub-deduped 0))
+      (dolist (triple triples)
+        (destructuring-bind (id _val status) triple
+          (declare (ignore _val))
+          (push id ordered-ids)
+          (when (eq status :deduped)
+            (incf sub-deduped))))
+      (dolist (ref (compiled-plan-refs compiled))
+        (let* ((id (plan-ref-id ref))
+               (target (plan-ref-target-id ref))
+               (val (gethash target by-id)))
+          (setf (gethash id by-id) val)
+          (push id ordered-ids)))
+      (let* ((results (loop for id in (nreverse ordered-ids)
+                            collect (list :id (copy-seq id)
+                                          :value (clone-plan-value (gethash id by-id)))))
+             (cstats (compiled-plan-stats compiled))
+             (executed (plan-exec-ctx-executed-count ctx))
+             (cache-hits (plan-exec-ctx-cache-hit-count ctx))
+             (response
+               (list :ok t
+                     :status :completed
+                     :effect-row (copy-list (compiled-plan-effect-row compiled))
+                     :staged-patches (mapcar #'clone-plan-value
+                                             (nreverse (copy-list (plan-exec-ctx-staged-patches ctx))))
+                     :results results
+                     :stats (list :original-calls (getf cstats :original-calls 0)
+                                  :executed executed
+                                  :cache-hits cache-hits
+                                  :deduped (+ (getf cstats :deduped 0) sub-deduped)
+                                  :merged (+ (getf cstats :merged 0) (plan-exec-ctx-merged-count ctx))
+                                  :executed-merged (plan-exec-ctx-executed-merged-count ctx)
+                                  :waves (getf cstats :waves 0)))))
+        (when (and max-bytes (> (estimate-datum-bytes response max-bytes) max-bytes))
+          (error 'plan-budget-error
+                 :reason (format nil "Plan response exceeds ~D-byte wire budget" max-bytes)))
+        response))))
 
 ;;;; Kernel wire jobs (:plan-compile and :plan-run)
 
 (defparameter *wire-builtin-ops* '(:echo :read-file :stat-file :list-dir :search-files)
   "Operators with built-in kernel executors available to wire `:plan-compile'/`:plan-run' jobs.")
 
-(defun verify-wire-plan-executable (compiled)
+(defun verify-wire-plan-executable (compiled &key allow-suspend)
   "Reject unhandled operators or incompatible effect handlers in COMPILED."
   (let ((reg (or (compiled-plan-registry compiled) *builtin-op-registry*)))
-    (dolist (wave (compiled-plan-waves compiled))
-      (dolist (item (plan-wave-items wave))
-        (dolist (leaf (item-leaf-calls item))
-          (let* ((op (plan-call-op leaf))
-                 (spec (find-op-spec op reg))
-                 (eff (and spec (op-spec-effect spec)))
-                 (frame (and eff (find eff (plan-call-handlers leaf) :key #'first :test #'eq))))
-            (if frame
-                (destructuring-bind (_h-eff strategy config) frame
-                  (declare (ignore _h-eff))
-                  (ecase strategy
-                    (:mock
-                     (unless (value-matches-type-p config (op-spec-out-type spec))
-                       (error 'plan-type-error
-                              :op op
-                              :reason (format nil ":mock value ~A does not match output type ~S of ~S"
-                                              (format-diagnostic-value config) (op-spec-out-type spec) op))))
-                    (:stage-patch
-                     (unless (value-matches-type-p t (op-spec-out-type spec))
-                       (error 'plan-type-error
-                              :op op
-                              :reason (format nil ":stage-patch returns boolean, incompatible with ~S of ~S"
-                                              (op-spec-out-type spec) op))))
-                    (:overlay
-                     (unless (member op '(:read-file :stat-file) :test #'eq)
-                       (error 'plan-effect-error
-                              :reason (format nil ":overlay handler does not support ~S" op))))))
-                (unless (member op *wire-builtin-ops* :test #'eq)
-                  (error 'plan-effect-error
-                         :reason (format nil "Operator ~S is not executable by wire plan jobs without a handler"
-                                         op))))))))))
+    (labels ((check-compiled (cp)
+               (dolist (wave (compiled-plan-waves cp))
+                 (dolist (item (plan-wave-items wave))
+                   (cond
+                     ((plan-branch-p item)
+                      (when (plan-branch-compiled-then item)
+                        (check-compiled (plan-branch-compiled-then item)))
+                      (when (plan-branch-compiled-else item)
+                        (check-compiled (plan-branch-compiled-else item))))
+                     ((plan-fallback-p item)
+                      (when (plan-fallback-compiled-primary item)
+                        (check-compiled (plan-fallback-compiled-primary item)))
+                      (when (plan-fallback-compiled-backup item)
+                        (check-compiled (plan-fallback-compiled-backup item))))
+                     ((plan-retry-p item)
+                      (when (plan-retry-compiled-body item)
+                        (check-compiled (plan-retry-compiled-body item))))
+                     ((plan-splice-p item)
+                      (when (and (not allow-suspend)
+                                 (node-may-suspend-p item reg))
+                        (error 'plan-effect-error
+                               :reason "SPLICE allowing :llm/:human requires :allow-suspend t")))
+                     (t
+                      (dolist (leaf (item-leaf-calls item))
+                        (let* ((op (plan-call-op leaf))
+                               (spec (find-op-spec op reg))
+                               (eff (and spec (op-spec-effect spec)))
+                               (frame (and eff (find eff (plan-call-handlers leaf) :key #'first :test #'eq))))
+                          (if frame
+                              (destructuring-bind (_h-eff strategy config) frame
+                                (declare (ignore _h-eff))
+                                (ecase strategy
+                                  (:mock
+                                   (unless (value-matches-type-p config (op-spec-out-type spec))
+                                     (error 'plan-type-error
+                                            :op op
+                                            :reason (format nil ":mock value ~A does not match output type ~S of ~S"
+                                                            (format-diagnostic-value config) (op-spec-out-type spec) op))))
+                                  (:stage-patch
+                                   (unless (value-matches-type-p t (op-spec-out-type spec))
+                                     (error 'plan-type-error
+                                            :op op
+                                            :reason (format nil ":stage-patch returns boolean, incompatible with ~S of ~S"
+                                                            (op-spec-out-type spec) op))))
+                                  (:overlay
+                                   (unless (member op '(:read-file :stat-file) :test #'eq)
+                                     (error 'plan-effect-error
+                                            :reason (format nil ":overlay handler does not support ~S" op))))))
+                              (cond
+                                ((member op *wire-builtin-ops* :test #'eq) nil)
+                                ((and spec (op-suspendable-p spec) allow-suspend) nil)
+                                ((and spec (op-suspendable-p spec))
+                                 (error 'plan-effect-error
+                                        :reason (format nil "Suspendable operator ~S requires :allow-suspend t (negotiated via :plan-continuations-v1)"
+                                                        op)))
+                                (t
+                                 (error 'plan-effect-error
+                                        :reason (format nil "Operator ~S is not executable by wire plan jobs without a handler"
+                                                        op)))))))))))))
+      (check-compiled compiled))))
 
 (defun validate-wire-root (root supplied-p)
   "Validate optional wire `:root'; return normalized root string or signal `plan-validation-error'."
@@ -1605,14 +1717,14 @@ Returns a plist (:ok t :effect-row ROW :staged-patches PATCHES :results ... :sta
 Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMENTAL_PLAN=1')."
   (unless *experimental-plan*
     (job-error "Experimental plan IR is disabled (pass --experimental-plan or set LISPM_KERNEL_EXPERIMENTAL_PLAN=1)"))
-  (destructuring-bind (&key plan (root "." root-supplied-p) strict-par sandbox) input
+  (destructuring-bind (&key plan (root "." root-supplied-p) strict-par sandbox allow-suspend) input
     (handler-case
         (let* ((eff-root (validate-wire-root root root-supplied-p))
                (policy (parse-algebraic-sandbox sandbox eff-root))
                (compiled (compile-plan (apply-algebraic-sandbox-wrapper plan policy)
                                        :root eff-root
                                        :strict-par (and strict-par t)))
-               (_ (verify-wire-plan-executable compiled))
+               (_ (verify-wire-plan-executable compiled :allow-suspend (and allow-suspend t)))
                (_sb (when policy (verify-algebraic-sandbox compiled policy)))
                (payload (compiled-plan-to-sexp compiled :max-bytes *plan-max-wire-bytes*)))
           (declare (ignore _ _sb))
@@ -1629,7 +1741,9 @@ Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMEN
 Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMENTAL_PLAN=1')."
   (unless *experimental-plan*
     (job-error "Experimental plan IR is disabled (pass --experimental-plan or set LISPM_KERNEL_EXPERIMENTAL_PLAN=1)"))
-  (destructuring-bind (&key plan (root "." root-supplied-p) (use-cache t) strict-par (threads 4) sandbox) input
+  (destructuring-bind (&key plan (root "." root-supplied-p) (use-cache t) strict-par (threads 4)
+                            sandbox allow-suspend (consistency :snapshot) workflow-id)
+      input
     (check-type threads (integer 1 32))
     (handler-case
         (let* ((eff-root (validate-wire-root root root-supplied-p))
@@ -1637,14 +1751,18 @@ Requires `*experimental-plan*' (`--experimental-plan' or `LISPM_KERNEL_EXPERIMEN
                (compiled (compile-plan (apply-algebraic-sandbox-wrapper plan policy)
                                        :root eff-root
                                        :strict-par (and strict-par t)))
-               (_ (verify-wire-plan-executable compiled))
+               (_ (verify-wire-plan-executable compiled :allow-suspend (and allow-suspend t)))
                (payload (execute-plan compiled
                                       :root eff-root
                                       :use-cache (and use-cache t)
                                       :strict-par (and strict-par t)
                                       :threads threads
                                       :max-bytes *plan-max-wire-bytes*
-                                      :sandbox policy)))
+                                      :sandbox policy
+                                      :allow-suspend (and allow-suspend t)
+                                      :consistency consistency
+                                      :workflow-id workflow-id
+                                      :source-sexp plan)))
           (declare (ignore _))
           (when (> (estimate-datum-bytes payload *plan-max-wire-bytes*) *plan-max-wire-bytes*)
             (error 'plan-budget-error

@@ -273,6 +273,106 @@
       (lispm-kernel-stop rt)
       (delete-directory tmp t))))
 
+(ert-deftest lispm-kernel-plan-continuations-branch-resume-and-abort ()
+  "Verify :plan-continuations-v1, branch, batched suspend, multi-shot resume, and abort over wire."
+  (skip-unless (and lispm-kernel-plan-test-program
+                    (file-executable-p lispm-kernel-plan-test-program)))
+  (let* ((tmp (make-temp-file "lispm-plan-cont-" t))
+         (target (expand-file-name "draft.txt" tmp))
+         (lispm-kernel-experimental-plan t)
+         (rt (lispm-kernel-start lispm-kernel-plan-test-program)))
+    (unwind-protect
+        (progn
+          (should (lispm-kernel-plan-test--wait
+                   rt (lambda () (lispm-kernel-runtime-hello rt))))
+          (should (lispm-kernel-feature-p rt :plan-continuations-v1))
+          (let* ((plan (lispm-plan-seq
+                        (lispm-plan-par
+                         (lispm-plan-llm "draft" "write greeting")
+                         (lispm-plan-human-approve "ok" "proceed?"))
+                        (lispm-plan-branch
+                         "act" (list :truthy (lispm-plan-ref "ok"))
+                         (lispm-plan-returning
+                          (lispm-plan-ref "w1")
+                          (lispm-plan-perform :write-file :id "w1"
+                                              :path target
+                                              :content (lispm-plan-ref "draft")))
+                         (lispm-plan-returning
+                          (lispm-plan-ref "skip")
+                          (lispm-plan-call :echo :id "skip" :value "skipped")))))
+                 (sb (lispm-algebraic-sandbox :preset :interactive))
+                 (done nil) (status nil) (payload nil))
+            ;; Legacy caller without :allow-suspend t fails cleanly instead of suspending
+            (lispm-kernel-plan-run
+             rt plan :root tmp :sandbox sb :allow-suspend nil
+             :on-result (lambda (k v) (unless (eq k 'chunk) (setq status k payload v done t))))
+            (should (lispm-kernel-plan-test--wait rt (lambda () done)))
+            (should (eq status 'failed))
+            ;; With :allow-suspend t, suspends with 2 batched host requests
+            (setq done nil status nil payload nil)
+            (lispm-kernel-plan-run
+             rt plan :root tmp :sandbox sb :allow-suspend t
+             :on-result (lambda (k v) (unless (eq k 'chunk) (setq status k payload v done t))))
+            (should (lispm-kernel-plan-test--wait rt (lambda () done)))
+            (should (eq status 'success))
+            (should (eq (plist-get payload :status) :suspended))
+            (should (= 2 (length (plist-get payload :requests))))
+            (let ((handle (plist-get payload :handle)))
+              (should (stringp handle))
+              ;; Multi-shot fork 1: approve with Unicode text
+              (setq done nil status nil payload nil)
+              (lispm-kernel-plan-resume
+               rt :handle handle :root tmp
+               :resolutions '((:id "draft" :value "你好-A") (:id "ok" :value t))
+               :on-result (lambda (k v) (unless (eq k 'chunk) (setq status k payload v done t))))
+              (should (lispm-kernel-plan-test--wait rt (lambda () done)))
+              (should (eq status 'success))
+              (should (eq (plist-get payload :status) :completed))
+              (should (= 1 (length (plist-get payload :staged-patches))))
+              (should (equal "你好-A" (plist-get (plist-get (car (plist-get payload :staged-patches)) :args) :content)))
+              ;; Multi-shot fork 2: explicit nil boolean skips write
+              (setq done nil status nil payload nil)
+              (lispm-kernel-plan-resume
+               rt :handle handle :root tmp
+               :resolutions '((:id "draft" :value "unused") (:id "ok" :value nil))
+               :on-result (lambda (k v) (unless (eq k 'chunk) (setq status k payload v done t))))
+              (should (lispm-kernel-plan-test--wait rt (lambda () done)))
+              (should (eq status 'success))
+              (should (eq (plist-get payload :status) :completed))
+              (should (null (plist-get payload :staged-patches)))
+              (should (equal "skipped" (lispm-plan-result-get payload "act")))
+              ;; Export durable snapshot over wire (:plan-export) and resume from :snapshot
+              (setq done nil status nil payload nil)
+              (lispm-kernel-plan-export
+               rt handle
+               :on-result (lambda (k v) (unless (eq k 'chunk) (setq status k payload v done t))))
+              (should (lispm-kernel-plan-test--wait rt (lambda () done)))
+              (should (eq status 'success))
+              (should (plist-get payload :snapshot-v1))
+              (should (stringp (plist-get payload :mac)))
+              (let ((snap payload))
+                (setq done nil status nil payload nil)
+                (lispm-kernel-plan-resume
+                 rt :snapshot snap :root tmp
+                 :resolutions '((:id "draft" :value "from-snapshot") (:id "ok" :value t))
+                 :on-result (lambda (k v) (unless (eq k 'chunk) (setq status k payload v done t))))
+                (should (lispm-kernel-plan-test--wait rt (lambda () done)))
+                (should (eq status 'success))
+                (should (eq (plist-get payload :status) :completed))
+                (should (equal "from-snapshot"
+                               (plist-get (plist-get (car (plist-get payload :staged-patches)) :args)
+                                          :content))))
+              ;; Abort retires the handle
+              (setq done nil status nil payload nil)
+              (lispm-kernel-plan-abort
+               rt handle
+               :on-result (lambda (k v) (unless (eq k 'chunk) (setq status k payload v done t))))
+              (should (lispm-kernel-plan-test--wait rt (lambda () done)))
+              (should (eq status 'success))
+              (should (plist-get payload :aborted)))))
+      (lispm-kernel-stop rt)
+      (delete-directory tmp t))))
+
 (provide 'lispm-kernel-plan-test)
 
 ;;; lispm-kernel-plan-test.el ends here

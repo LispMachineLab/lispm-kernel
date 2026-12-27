@@ -65,6 +65,13 @@
     (plan-fallback
      (effect-row-union (infer-effect-row (plan-fallback-primary node) :registry registry)
                        (infer-effect-row (plan-fallback-backup node) :registry registry)))
+    (plan-branch
+     (effect-row-union (infer-effect-row (plan-branch-then-branch node) :registry registry)
+                       (infer-effect-row (plan-branch-else-branch node) :registry registry)))
+    (plan-splice
+     (let ((row (copy-list (plan-splice-allowed-effects node))))
+       (dolist (frame (plan-splice-handlers node) (canonical-effect-row row))
+         (setf row (effect-row-remove row (first frame))))))
     (plan-batch
      (reduce #'effect-row-union
              (mapcar (lambda (m) (infer-effect-row m :registry registry))
@@ -86,6 +93,9 @@
     (plan-retry (all-calls-idempotent-p (plan-retry-body node) registry))
     (plan-fallback (and (all-calls-idempotent-p (plan-fallback-primary node) registry)
                         (all-calls-idempotent-p (plan-fallback-backup node) registry)))
+    (plan-branch (and (all-calls-idempotent-p (plan-branch-then-branch node) registry)
+                      (all-calls-idempotent-p (plan-branch-else-branch node) registry)))
+    (plan-splice nil)
     (plan-batch (every (lambda (m) (all-calls-idempotent-p m registry)) (plan-batch-members node)))
     (plan-ref t)))
 
@@ -101,6 +111,9 @@
     (plan-retry (count-plan-calls (plan-retry-body node)))
     (plan-fallback (+ (count-plan-calls (plan-fallback-primary node))
                       (count-plan-calls (plan-fallback-backup node))))
+    (plan-branch (+ (count-plan-calls (plan-branch-then-branch node))
+                    (count-plan-calls (plan-branch-else-branch node))))
+    (plan-splice 1)
     (plan-batch (loop for m in (plan-batch-members node) sum (count-plan-calls m)))
     (plan-ref 0)))
 
@@ -230,6 +243,15 @@
                 :left node
                 :reason (format nil "FALLBACK primary has unhandled write effects ~S (wrap in `handle' first)"
                                 primary-row)))))
+    (plan-branch
+     (check-effect-isolation (plan-branch-then-branch node) registry handled-frames)
+     (check-effect-isolation (plan-branch-else-branch node) registry handled-frames))
+    (plan-splice
+     (dolist (eff (plan-splice-allowed-effects node))
+       (unless (typep eff 'effect-kind)
+         (error 'plan-effect-error
+                :left node
+                :reason (format nil "SPLICE declares unknown effect ~S" eff)))))
     (plan-batch (dolist (m (plan-batch-members node)) (check-effect-isolation m registry handled-frames)))
     (plan-ref nil)))
 
@@ -254,8 +276,24 @@
       (and (eq source-type :pos-int) (eq target-type :integer))
       (and (eq source-type :plist) (eq target-type :list))))
 
+(defun join-value-types (type-a type-b)
+  "Return the least upper bound of static value types TYPE-A and TYPE-B."
+  (cond
+    ((eq type-a type-b) type-a)
+    ((or (and (eq type-a :pos-int) (eq type-b :integer))
+         (and (eq type-a :integer) (eq type-b :pos-int)))
+     :integer)
+    ((or (and (eq type-a :plist) (eq type-b :list))
+         (and (eq type-a :list) (eq type-b :plist)))
+     :list)
+    (t :any)))
+
+(defun branch-predicate-ref (predicate)
+  "Return the `plan-arg-ref' tested by branch PREDICATE."
+  (second predicate))
+
 (defun item-leaf-calls (node)
-  "Return all leaf `plan-call' structs nested inside NODE."
+  "Return all leaf `plan-call' structs nested inside NODE (including both arms of `plan-branch')."
   (etypecase node
     (plan-call (list node))
     (plan-par (mapcan #'item-leaf-calls (plan-par-children node)))
@@ -266,45 +304,124 @@
     (plan-retry (item-leaf-calls (plan-retry-body node)))
     (plan-fallback (append (item-leaf-calls (plan-fallback-primary node))
                            (item-leaf-calls (plan-fallback-backup node))))
+    (plan-branch (append (item-leaf-calls (plan-branch-then-branch node))
+                         (item-leaf-calls (plan-branch-else-branch node))))
+    (plan-splice '())
     (plan-batch (copy-list (plan-batch-members node)))
     (plan-ref '())))
 
 (defun item-produced-ids (node)
-  "Return all call IDs produced by NODE."
-  (mapcar #'plan-call-id (item-leaf-calls node)))
+  "Return externally visible exported IDs produced by NODE (branch arm-local IDs stay private)."
+  (etypecase node
+    (plan-call (list (plan-call-id node)))
+    (plan-branch (list (plan-branch-id node)))
+    (plan-splice (list (plan-splice-id node)))
+    (plan-par (mapcan #'item-produced-ids (plan-par-children node)))
+    (plan-seq (mapcan #'item-produced-ids (plan-seq-children node)))
+    (plan-pure (item-produced-ids (plan-pure-body node)))
+    (plan-allow (item-produced-ids (plan-allow-body node)))
+    (plan-handle (item-produced-ids (plan-handle-body node)))
+    (plan-retry (item-produced-ids (plan-retry-body node)))
+    (plan-fallback (append (item-produced-ids (plan-fallback-primary node))
+                           (item-produced-ids (plan-fallback-backup node))))
+    (plan-batch (mapcar #'plan-call-id (plan-batch-members node)))
+    (plan-ref '())))
 
 (defun item-external-dep-ids (node)
   "Return unique dataflow target IDs referenced by NODE that are produced outside NODE."
-  (let ((calls (item-leaf-calls node))
-        (local (make-hash-table :test #'equal))
+  (let ((local (make-hash-table :test #'equal))
         (seen (make-hash-table :test #'equal))
         (deps '()))
-    (dolist (c calls)
-      (checkpoint)
-      (setf (gethash (plan-call-id c) local) t))
-    (dolist (c calls)
-      (checkpoint)
-      (dolist (d (plan-call-dep-ids c))
-        (checkpoint)
-        (unless (or (gethash d local) (gethash d seen))
-          (setf (gethash d seen) t)
-          (push d deps))))
+    (dolist (id (item-produced-ids node))
+      (setf (gethash id local) t))
+    (labels ((add-dep (id)
+               (unless (or (gethash id local) (gethash id seen))
+                 (setf (gethash id seen) t)
+                 (push id deps)))
+             (walk (n)
+               (checkpoint)
+               (etypecase n
+                 (plan-call
+                  (dolist (d (plan-call-dep-ids n)) (add-dep d)))
+                 (plan-branch
+                  (add-dep (plan-arg-ref-target-id (branch-predicate-ref (plan-branch-predicate n))))
+                  (let ((then-locals (make-hash-table :test #'equal))
+                        (else-locals (make-hash-table :test #'equal)))
+                    (dolist (id (item-produced-ids (plan-branch-then-branch n)))
+                      (setf (gethash id then-locals) t))
+                    (dolist (id (item-produced-ids (plan-branch-else-branch n)))
+                      (setf (gethash id else-locals) t))
+                    (dolist (d (item-external-dep-ids (plan-branch-then-branch n)))
+                      (unless (gethash d then-locals) (add-dep d)))
+                    (let ((tr (plan-arg-ref-target-id (plan-branch-then-return n))))
+                      (unless (gethash tr then-locals) (add-dep tr)))
+                    (dolist (d (item-external-dep-ids (plan-branch-else-branch n)))
+                      (unless (gethash d else-locals) (add-dep d)))
+                    (let ((er (plan-arg-ref-target-id (plan-branch-else-return n))))
+                      (unless (gethash er else-locals) (add-dep er)))))
+                 (plan-splice
+                  (add-dep (plan-arg-ref-target-id (plan-splice-source-ref n)))
+                  (dolist (imp (plan-splice-imports n))
+                    (add-dep (plan-arg-ref-target-id (getf imp :ref)))))
+                 (plan-par (dolist (c (plan-par-children n)) (walk c)))
+                 (plan-seq (dolist (c (plan-seq-children n)) (walk c)))
+                 (plan-pure (walk (plan-pure-body n)))
+                 (plan-allow (walk (plan-allow-body n)))
+                 (plan-handle (walk (plan-handle-body n)))
+                 (plan-retry (walk (plan-retry-body n)))
+                 (plan-fallback
+                  (walk (plan-fallback-primary n))
+                  (walk (plan-fallback-backup n)))
+                 (plan-batch (dolist (m (plan-batch-members n)) (walk m)))
+                 (plan-ref nil))))
+      (walk node))
     (nreverse deps)))
 
+(defun producer-out-type (entry)
+  "Return static `value-type-tag' for producer ENTRY `(NODE . SPEC-OR-TYPE)'."
+  (let ((rhs (cdr entry)))
+    (if (op-spec-p rhs) (op-spec-out-type rhs) rhs)))
+
+(defun producer-dep-ids (entry)
+  "Return dataflow dependency IDs for producer ENTRY `(NODE . SPEC-OR-TYPE)'."
+  (let ((node (car entry)))
+    (if (plan-call-p node)
+        (plan-call-dep-ids node)
+        (item-external-dep-ids node))))
+
 (defun collect-call-specs (node registry table)
-  "Populate TABLE mapping call ID -> (CALL . SPEC), rejecting unknown ops and duplicate IDs."
-  (dolist (call (item-leaf-calls node))
-    (let ((spec (find-op-spec (plan-call-op call) registry))
-          (id (plan-call-id call)))
-      (unless spec
-        (error 'plan-type-error
-               :op (plan-call-op call)
-               :reason (format nil "Unknown operator ~S" (plan-call-op call))))
-      (when (gethash id table)
-        (error 'plan-type-error
-               :op (plan-call-op call)
-               :reason (format nil "Duplicate call id ~A" (format-diagnostic-value id))))
-      (setf (gethash id table) (cons call spec)))))
+  "Populate TABLE mapping exported producer ID -> (NODE . SPEC-OR-TYPE), rejecting unknown ops and duplicate IDs."
+  (labels ((register-id (id node rhs op)
+             (when (gethash id table)
+               (error 'plan-type-error
+                      :op op
+                      :reason (format nil "Duplicate call id ~A" (format-diagnostic-value id))))
+             (setf (gethash id table) (cons node rhs)))
+           (walk (n)
+             (etypecase n
+               (plan-call
+                (let ((spec (find-op-spec (plan-call-op n) registry)))
+                  (unless spec
+                    (error 'plan-type-error
+                           :op (plan-call-op n)
+                           :reason (format nil "Unknown operator ~S" (plan-call-op n))))
+                  (register-id (plan-call-id n) n spec (plan-call-op n))))
+               (plan-branch
+                (register-id (plan-branch-id n) n (plan-branch-out-type n) :branch))
+               (plan-splice
+                (register-id (plan-splice-id n) n (plan-splice-out-type n) :splice))
+               (plan-par (dolist (c (plan-par-children n)) (walk c)))
+               (plan-seq (dolist (c (plan-seq-children n)) (walk c)))
+               (plan-pure (walk (plan-pure-body n)))
+               (plan-allow (walk (plan-allow-body n)))
+               (plan-handle (walk (plan-handle-body n)))
+               (plan-retry (walk (plan-retry-body n)))
+               (plan-fallback
+                (walk (plan-fallback-primary n))
+                (walk (plan-fallback-backup n)))
+               (plan-batch (dolist (m (plan-batch-members n)) (walk m)))
+               (plan-ref nil))))
+    (walk node)))
 
 (defun check-dataflow-cycles (table)
   "Verify the dataflow reference graph in TABLE is acyclic."
@@ -320,7 +437,7 @@
                   (setf (gethash id state) :visiting)
                   (let ((entry (gethash id table)))
                     (when entry
-                      (dolist (dep (plan-call-dep-ids (car entry)))
+                      (dolist (dep (producer-dep-ids entry))
                         (visit dep))))
                   (setf (gethash id state) :visited)))))
       (maphash (lambda (id _entry)
@@ -331,22 +448,21 @@
 (defun collect-conditional-ids (node)
   "Return all call IDs produced inside any `plan-fallback' nested in NODE."
   (etypecase node
-    (plan-call '())
+    ((or plan-call plan-branch plan-splice plan-batch plan-ref) '())
     (plan-par (mapcan #'collect-conditional-ids (plan-par-children node)))
     (plan-seq (mapcan #'collect-conditional-ids (plan-seq-children node)))
     (plan-pure (collect-conditional-ids (plan-pure-body node)))
     (plan-allow (collect-conditional-ids (plan-allow-body node)))
     (plan-handle (collect-conditional-ids (plan-handle-body node)))
     (plan-retry (collect-conditional-ids (plan-retry-body node)))
-    (plan-fallback (item-produced-ids node))
-    (plan-batch '())
-    (plan-ref '())))
+    (plan-fallback (item-produced-ids node))))
 
 (defun ast-has-any-ref-p (node)
-  "Return true when any `plan-call' inside NODE references another call via `plan-arg-ref'."
+  "Return true when any node inside NODE references another producer via `plan-arg-ref'."
   (checkpoint)
   (etypecase node
     (plan-call (not (null (plan-call-dep-ids node))))
+    ((or plan-branch plan-splice) t)
     (plan-seq (some #'ast-has-any-ref-p (plan-seq-children node)))
     (plan-par (some #'ast-has-any-ref-p (plan-par-children node)))
     (plan-pure (ast-has-any-ref-p (plan-pure-body node)))
@@ -370,6 +486,24 @@
                 :reason (format nil "Reference ~A is not guaranteed available at ~A"
                                 (format-diagnostic-value dep)
                                 (format-diagnostic-value (plan-call-id node)))))))
+    (plan-branch
+     (dolist (dep (item-external-dep-ids node))
+       (when (plusp (gethash dep forbidden 0))
+         (error 'plan-type-error
+                :op :branch
+                :reason (format nil "Reference ~A is not guaranteed available at branch ~A"
+                                (format-diagnostic-value dep)
+                                (format-diagnostic-value (plan-branch-id node))))))
+     (check-ref-availability-set (plan-branch-then-branch node) forbidden)
+     (check-ref-availability-set (plan-branch-else-branch node) forbidden))
+    (plan-splice
+     (dolist (dep (item-external-dep-ids node))
+       (when (plusp (gethash dep forbidden 0))
+         (error 'plan-type-error
+                :op :splice
+                :reason (format nil "Reference ~A is not guaranteed available at splice ~A"
+                                (format-diagnostic-value dep)
+                                (format-diagnostic-value (plan-splice-id node)))))))
     (plan-seq
      (let* ((children (plan-seq-children node))
             (child-ids (mapcar #'item-produced-ids children))
@@ -447,7 +581,7 @@
                          :op op :field key
                          :reason (format nil "Unbound dataflow reference ~A"
                                          (format-diagnostic-value tid))))
-                (let ((src-type (op-spec-out-type (cdr target))))
+                (let ((src-type (producer-out-type target)))
                   (if tfield
                       (unless (member src-type '(:plist :any) :test #'eq)
                         (error 'plan-type-error
@@ -486,12 +620,12 @@
                       :op op :field k
                       :reason (format nil "Unknown argument ~S for operator ~S" k op)))))
 
-(declaim (ftype (function (plan-node &key (:registry hash-table)) plan-node) type-check-plan))
+(declaim (ftype (function (plan-node &key (:registry hash-table) (:initial-env t)) plan-node) type-check-plan))
 
 (defun max-retry-product (node)
   "Return the worst-case nested retry multiplier across NODE."
   (etypecase node
-    ((or plan-call plan-batch plan-ref) 1)
+    ((or plan-call plan-splice plan-batch plan-ref) 1)
     (plan-par (loop for c in (plan-par-children node) maximize (max-retry-product c)))
     (plan-seq (loop for c in (plan-seq-children node) maximize (max-retry-product c)))
     (plan-pure (max-retry-product (plan-pure-body node)))
@@ -500,22 +634,112 @@
     (plan-retry (* (plan-retry-max-attempts node)
                    (max-retry-product (plan-retry-body node))))
     (plan-fallback (max (max-retry-product (plan-fallback-primary node))
-                        (max-retry-product (plan-fallback-backup node))))))
+                        (max-retry-product (plan-fallback-backup node))))
+    (plan-branch (max (max-retry-product (plan-branch-then-branch node))
+                      (max-retry-product (plan-branch-else-branch node))))))
 
-(defun type-check-plan (node &key (registry *default-op-registry*))
+(defun check-arg-ref-in-env (ref env op field &optional expected-type)
+  "Verify REF resolves in ENV and satisfies optional EXPECTED-TYPE; return resolved type."
+  (let* ((tid (plan-arg-ref-target-id ref))
+         (tfield (plan-arg-ref-field ref))
+         (target (and env (gethash tid env))))
+    (unless target
+      (error 'plan-type-error
+             :op op :field field
+             :reason (format nil "Unbound dataflow reference ~A"
+                             (format-diagnostic-value tid))))
+    (let ((src-type (producer-out-type target)))
+      (if tfield
+          (progn
+            (unless (member src-type '(:plist :any) :test #'eq)
+              (error 'plan-type-error
+                     :op op :field field
+                     :reason (format nil "Cannot project :field ~S from non-plist output ~S of ~A"
+                                     tfield src-type (format-diagnostic-value tid))))
+            :any)
+          (progn
+            (when (and expected-type (not (type-assignable-p src-type expected-type)))
+              (error 'plan-type-error
+                     :op op :field field
+                     :reason (format nil "Output type ~S of ~A is not assignable to ~S"
+                                     src-type (format-diagnostic-value tid) expected-type)))
+            src-type)))))
+
+(defun copy-env-table (env &optional exclude-id)
+  "Return a shallow copy of producer environment hash table ENV, optionally omitting EXCLUDE-ID."
+  (let ((copy (make-hash-table :test #'equal)))
+    (maphash (lambda (k v)
+               (unless (and exclude-id (equal k exclude-id))
+                 (setf (gethash k copy) v)))
+             env)
+    copy))
+
+(defun type-check-composite-node (node env registry)
+  "Type-check `plan-branch' or `plan-splice' NODE against outer ENV and REGISTRY."
+  (etypecase node
+    (plan-branch
+     (let* ((bid (plan-branch-id node))
+            (outer-without-self (copy-env-table env bid))
+            (pred (plan-branch-predicate node)))
+       (check-arg-ref-in-env (branch-predicate-ref pred) outer-without-self :branch :test)
+       (labels ((check-arm (arm-body arm-ret)
+                  (let ((arm-env (copy-env-table outer-without-self)))
+                    (collect-call-specs arm-body registry arm-env)
+                    (check-dataflow-cycles arm-env)
+                    (check-ref-availability arm-body)
+                    (check-combined-dag-cycles arm-body)
+                    (maphash (lambda (id entry)
+                               (unless (gethash id outer-without-self)
+                                 (if (plan-call-p (car entry))
+                                     (check-call-schema (car entry) (cdr entry) arm-env)
+                                     (type-check-composite-node (car entry) arm-env registry))))
+                             arm-env)
+                    (let ((cond-ids (collect-conditional-ids arm-body)))
+                      (when (member (plan-arg-ref-target-id arm-ret) cond-ids :test #'equal)
+                        (error 'plan-type-error
+                               :op :branch :field :returning
+                               :reason (format nil "Branch return reference ~A is conditional (inside fallback)"
+                                               (format-diagnostic-value (plan-arg-ref-target-id arm-ret))))))
+                    (check-arg-ref-in-env arm-ret arm-env :branch :returning))))
+         (let* ((t-type (check-arm (plan-branch-then-branch node) (plan-branch-then-return node)))
+                (e-type (check-arm (plan-branch-else-branch node) (plan-branch-else-return node)))
+                (joined (join-value-types t-type e-type)))
+           (setf (gethash bid env) (cons node joined))
+           joined))))
+    (plan-splice
+     (let* ((sid (plan-splice-id node))
+            (outer-without-self (copy-env-table env sid))
+            (src-type (check-arg-ref-in-env (plan-splice-source-ref node) outer-without-self :splice :plan)))
+       (unless (member src-type '(:list :string :any) :test #'eq)
+         (error 'plan-type-error
+                :op :splice :field :plan
+                :reason (format nil "SPLICE :plan ref must yield :list, :string, or :any, got ~S"
+                                src-type)))
+       (dolist (imp (plan-splice-imports node))
+         (check-arg-ref-in-env (getf imp :ref) outer-without-self :splice :imports))
+       (plan-splice-out-type node)))))
+
+(defun type-check-plan (node &key (registry *default-op-registry*) initial-env)
   "Verify every call, effect isolation boundary, retry budget, dataflow availability, and DAG acyclicity."
   (when (> (max-retry-product node) 64)
     (error 'plan-effect-error
            :reason "Nested retry attempts exceed maximum budget of 64"))
-  (let ((env (make-hash-table :test #'equal)))
+  (let ((env (if initial-env (copy-env-table initial-env) (make-hash-table :test #'equal))))
     (collect-call-specs node registry env)
     (check-effect-isolation node registry)
     (check-dataflow-cycles env)
     (check-ref-availability node)
     (check-combined-dag-cycles node)
-    (maphash (lambda (_id entry)
-               (declare (ignore _id))
-               (check-call-schema (car entry) (cdr entry) env))
+    ;; Type-check composite producers first so their joined output types are published in ENV.
+    (maphash (lambda (id entry)
+               (unless (and initial-env (gethash id initial-env))
+                 (when (or (plan-branch-p (car entry)) (plan-splice-p (car entry)))
+                   (type-check-composite-node (car entry) env registry))))
+             env)
+    (maphash (lambda (id entry)
+               (unless (and initial-env (gethash id initial-env))
+                 (when (plan-call-p (car entry))
+                   (check-call-schema (car entry) (cdr entry) env))))
              env)
     node))
 
@@ -580,7 +804,8 @@
                         tail cell
                         cur (cdr cur))))
        (when cur
-         (setf (cdr tail) (wire-safe-value cur charge-fn)))
+         (error 'plan-validation-error
+                :reason "Wire-serialized plan values must be proper lists (dotted pairs are not allowed)"))
        head))
     ((symbolp val)
      (when charge-fn (funcall charge-fn (+ 2 (length (symbol-name val)))))
@@ -721,6 +946,22 @@
     (plan-fallback
      (make-plan-fallback (canonicalize-with-handlers (plan-fallback-primary node) root registry handlers)
                          (canonicalize-with-handlers (plan-fallback-backup node) root registry handlers)))
+    (plan-branch
+     (make-plan-branch (clone-plan-value (plan-branch-id node))
+                       (clone-plan-value (plan-branch-predicate node))
+                       (canonicalize-with-handlers (plan-branch-then-branch node) root registry handlers)
+                       (canonicalize-with-handlers (plan-branch-else-branch node) root registry handlers)
+                       (clone-plan-value (plan-branch-then-return node))
+                       (clone-plan-value (plan-branch-else-return node))
+                       nil nil
+                       (plan-branch-out-type node)))
+    (plan-splice
+     (make-plan-splice (clone-plan-value (plan-splice-id node))
+                       (clone-plan-value (plan-splice-source-ref node))
+                       (copy-list (plan-splice-allowed-effects node))
+                       (clone-plan-value (plan-splice-imports node))
+                       :out-type (plan-splice-out-type node)
+                       :handlers (append (plan-splice-handlers node) handlers)))
     (plan-batch node)
     (plan-ref node)))
 
@@ -775,7 +1016,7 @@
   "Flatten NODE into top-level executable items while recording `seq' barrier EDGES-TABLE.
 EDGES-TABLE maps each item object to the list of item objects that must precede it."
   (etypecase node
-    ((or plan-call plan-retry plan-fallback)
+    ((or plan-call plan-retry plan-fallback plan-branch plan-splice)
      (when (> (incf (car count-box)) *plan-max-items*)
        (error 'plan-effect-error
               :reason (format nil "Plan exceeds maximum of ~D scheduled items"
@@ -852,8 +1093,67 @@ Signals `plan-type-error' if the combined graph contains a cycle."
         (plan-retry (check-combined-dag-cycles (plan-retry-body it)))
         (plan-fallback
          (check-combined-dag-cycles (plan-fallback-primary it))
-         (check-combined-dag-cycles (plan-fallback-backup it))))))
+         (check-combined-dag-cycles (plan-fallback-backup it)))
+        (plan-branch
+         (check-combined-dag-cycles (plan-branch-then-branch it))
+         (check-combined-dag-cycles (plan-branch-else-branch it))))))
   nil)
+
+(defun node-may-suspend-p (node registry)
+  "Return true when executing NODE may yield an unhandled suspendable host effect."
+  (etypecase node
+    (plan-call
+     (let* ((spec (find-op-spec (plan-call-op node) registry))
+            (eff (and spec (op-spec-effect spec))))
+       (and spec
+            (op-suspendable-p spec)
+            (not (find eff (plan-call-handlers node) :key #'first :test #'eq)))))
+    (plan-branch
+     (or (node-may-suspend-p (plan-branch-then-branch node) registry)
+         (node-may-suspend-p (plan-branch-else-branch node) registry)))
+    (plan-splice
+     (some (lambda (eff)
+             (and (effect-host-p eff)
+                  (not (find eff (plan-splice-handlers node) :key #'first :test #'eq))))
+           (plan-splice-allowed-effects node)))
+    (plan-fallback
+     (or (node-may-suspend-p (plan-fallback-primary node) registry)
+         (node-may-suspend-p (plan-fallback-backup node) registry)))
+    (plan-retry (node-may-suspend-p (plan-retry-body node) registry))
+    (plan-par (some (lambda (c) (node-may-suspend-p c registry)) (plan-par-children node)))
+    (plan-seq (some (lambda (c) (node-may-suspend-p c registry)) (plan-seq-children node)))
+    (plan-pure (node-may-suspend-p (plan-pure-body node) registry))
+    (plan-allow (node-may-suspend-p (plan-allow-body node) registry))
+    (plan-handle (node-may-suspend-p (plan-handle-body node) registry))
+    (plan-batch (some (lambda (m) (node-may-suspend-p m registry)) (plan-batch-members node)))
+    (plan-ref nil)))
+
+(defun node-needs-frame-machine-p (node registry)
+  "Return true when NODE contains any `plan-branch', `plan-splice', or unhandled suspendable call."
+  (etypecase node
+    ((or plan-branch plan-splice) t)
+    (plan-call (node-may-suspend-p node registry))
+    (plan-fallback
+     (or (node-needs-frame-machine-p (plan-fallback-primary node) registry)
+         (node-needs-frame-machine-p (plan-fallback-backup node) registry)))
+    (plan-retry (node-needs-frame-machine-p (plan-retry-body node) registry))
+    (plan-par (some (lambda (c) (node-needs-frame-machine-p c registry)) (plan-par-children node)))
+    (plan-seq (some (lambda (c) (node-needs-frame-machine-p c registry)) (plan-seq-children node)))
+    (plan-pure (node-needs-frame-machine-p (plan-pure-body node) registry))
+    (plan-allow (node-needs-frame-machine-p (plan-allow-body node) registry))
+    (plan-handle (node-needs-frame-machine-p (plan-handle-body node) registry))
+    (plan-batch (some (lambda (m) (node-needs-frame-machine-p m registry)) (plan-batch-members node)))
+    (plan-ref nil)))
+
+(defun item-wave-kind (item registry)
+  "Return the scheduling `wave-kind' (`:compute', `:suspend', or `:control') for ITEM."
+  (cond
+    ((or (plan-branch-p item) (plan-splice-p item)) :control)
+    ((and (plan-call-p item) (node-may-suspend-p item registry)) :suspend)
+    ((and (or (plan-fallback-p item) (plan-retry-p item))
+          (node-needs-frame-machine-p item registry))
+     :control)
+    (t :compute)))
 
 (defun call-fs-topology-barrier-p (call spec)
   "Return true when CALL is an unhandled `:world' or `:write-fs' barrier."
@@ -925,6 +1225,7 @@ Returns (values WAVES NEW-BARRIER-INFO)."
          (prev-owner (second barrier-info))
          (prev-second (third barrier-info))
          (waves (make-array 0 :adjustable t :fill-pointer 0))
+         (wave-kinds (make-array 0 :adjustable t :fill-pointer 0))
          (wave-has-writer (make-array 0 :adjustable t :fill-pointer 0))
          (wave-of-item (make-hash-table :test #'eq))
          (wave-of-id (make-hash-table :test #'equal)))
@@ -976,28 +1277,37 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                                     (error 'plan-effect-error
                                            :left item :right other
                                            :reason "Conflicting operations inside strict par"))))))))
-             (find-target-wave (item min-wave)
-               (if (item-pure-call-p item)
-                   min-wave
-                   (let ((ro-p (item-read-only-call-p item))
-                         (eff-floor (effective-barrier-floor item))
-                         (candidate min-wave))
-                     (loop
-                       (let ((last-conflict
+             (find-target-wave (item min-wave wkind)
+               (when (eq wkind :control)
+                 (return-from find-target-wave (max min-wave (length waves))))
+               (let ((ro-p (item-read-only-call-p item))
+                     (pure-p (item-pure-call-p item))
+                     (eff-floor (effective-barrier-floor item))
+                     (candidate min-wave))
+                 (loop
+                   (when (>= candidate (length waves))
+                     (return candidate))
+                   (let ((last-conflict
+                           (if pure-p
+                               nil
                                (loop for widx from (1- (length waves)) downto candidate
                                      for barrier-before-p = (or initial-world
                                                                 (and eff-floor (< eff-floor (min candidate widx))))
                                      when (or (not ro-p) (aref wave-has-writer widx))
                                        when (item-conflicts-with-wave-barrier-p
                                              item (aref waves widx) registry after-world barrier-before-p)
-                                         return widx)))
-                         (if last-conflict
-                             (setf candidate (1+ last-conflict))
-                             (return candidate))))))))
+                                         return widx))))
+                     (cond
+                       (last-conflict
+                        (setf candidate (1+ last-conflict)))
+                       ((not (eq (aref wave-kinds candidate) wkind))
+                        (incf candidate))
+                       (t (return candidate))))))))
       (loop for item in sorted
             for idx from 0
             do (checkpoint)
-               (let* ((deps (item-external-dep-ids item))
+               (let* ((wkind (item-wave-kind item registry))
+                      (deps (item-external-dep-ids item))
                       (seq-preds (gethash item seq-edges))
                       (min-from-data (loop for d in deps
                                            for dw = (gethash d wave-of-id)
@@ -1023,12 +1333,13 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                          (visit-pred prod)))))
                  (when pred-has-world
                    (setf (gethash item after-world) t))
-                 (let ((target-wave (find-target-wave item min-wave)))
+                 (let ((target-wave (find-target-wave item min-wave wkind)))
                    (unless (item-pure-call-p item)
                      (check-strict-conflicts item idx target-wave))
                    (when (item-has-unhandled-world-p item registry)
                      (record-barrier item target-wave))
-                   (let ((is-writer (not (item-read-only-call-p item))))
+                   (let ((is-writer (or (not (eq wkind :compute))
+                                        (not (item-read-only-call-p item)))))
                      (if (< target-wave (length waves))
                          (progn
                            (push item (aref waves target-wave))
@@ -1037,11 +1348,13 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                          (progn
                            (setf target-wave (length waves))
                            (vector-push-extend (list item) waves)
+                           (vector-push-extend wkind wave-kinds)
                            (vector-push-extend is-writer wave-has-writer))))
                    (setf (gethash item wave-of-item) target-wave)
                    (dolist (id (item-produced-ids item))
                      (setf (gethash id wave-of-id) target-wave))))))
-    (values (map 'list #'nreverse waves)
+    (values (loop for i from 0 below (length waves)
+                  collect (cons (aref wave-kinds i) (nreverse (aref waves i))))
             (when earliest-wave (list earliest-wave earliest-owner second-wave)))))
 
 (defun merge-barrier-info (old new)
@@ -1120,6 +1433,37 @@ Returns (values WAVES NEW-BARRIER-INFO)."
         (plan-fallback
          (make-plan-fallback (rewrite-item-aliases (plan-fallback-primary item) alias-map)
                              (rewrite-item-aliases (plan-fallback-backup item) alias-map)))
+        (plan-branch
+         (flet ((rw-ref (r)
+                  (let ((mapped (gethash (plan-arg-ref-target-id r) alias-map)))
+                    (if mapped (make-plan-arg-ref mapped (plan-arg-ref-field r)) r))))
+           (let* ((pred (plan-branch-predicate item))
+                  (new-pred (if (eq (first pred) :eq)
+                                (list :eq (rw-ref (second pred)) (third pred))
+                                (list (first pred) (rw-ref (second pred))))))
+             (make-plan-branch (plan-branch-id item)
+                               new-pred
+                               (rewrite-item-aliases (plan-branch-then-branch item) alias-map)
+                               (rewrite-item-aliases (plan-branch-else-branch item) alias-map)
+                               (rw-ref (plan-branch-then-return item))
+                               (rw-ref (plan-branch-else-return item))
+                               (plan-branch-compiled-then item)
+                               (plan-branch-compiled-else item)
+                               (plan-branch-out-type item)
+                               (plan-branch-may-suspend item)))))
+        (plan-splice
+         (flet ((rw-ref (r)
+                  (let ((mapped (gethash (plan-arg-ref-target-id r) alias-map)))
+                    (if mapped (make-plan-arg-ref mapped (plan-arg-ref-field r)) r))))
+           (make-plan-splice (plan-splice-id item)
+                             (rw-ref (plan-splice-source-ref item))
+                             (plan-splice-allowed-effects item)
+                             (mapcar (lambda (imp)
+                                       (list :name (getf imp :name)
+                                             :ref (rw-ref (getf imp :ref))))
+                                     (plan-splice-imports item))
+                             :out-type (plan-splice-out-type item)
+                             :handlers (plan-splice-handlers item))))
         (plan-par (make-plan-par (mapcar (lambda (c) (rewrite-item-aliases c alias-map))
                                          (plan-par-children item))))
         (plan-seq (make-plan-seq (mapcar (lambda (c) (rewrite-item-aliases c alias-map))
@@ -1194,6 +1538,26 @@ Returns (values WAVES NEW-BARRIER-INFO)."
               (sub-p (compile-canonical-node prim root registry strict-par eff-p saw-world))
               (sub-b (compile-canonical-node back root registry strict-par eff-b saw-world)))
          (make-plan-fallback prim back sub-p sub-b))))
+    (plan-branch
+     (let ((*plan-recovery-depth* (1+ *plan-recovery-depth*)))
+       (when (> *plan-recovery-depth* *plan-max-recovery-depth*)
+         (error 'plan-validation-error
+                :reason (format nil "Control nesting depth exceeds maximum of ~D"
+                                *plan-max-recovery-depth*)))
+       (let* ((tb (plan-branch-then-branch item))
+              (eb (plan-branch-else-branch item))
+              (eff-t (infer-effect-row tb :registry registry))
+              (eff-e (infer-effect-row eb :registry registry))
+              (sub-t (compile-canonical-node tb root registry strict-par eff-t saw-world))
+              (sub-e (compile-canonical-node eb root registry strict-par eff-e saw-world)))
+         (make-plan-branch (plan-branch-id item)
+                           (plan-branch-predicate item)
+                           tb eb
+                           (plan-branch-then-return item)
+                           (plan-branch-else-return item)
+                           sub-t sub-e
+                           (plan-branch-out-type item)
+                           (node-may-suspend-p item registry)))))
     (t item)))
 
 (defun compile-canonical-node (canon root registry strict-par effect-row &optional initial-world)
@@ -1211,15 +1575,17 @@ Returns (values WAVES NEW-BARRIER-INFO)."
          (merged 0)
          (wave-idx 0)
          (saw-world initial-world))
-    (dolist (wave-items raw-waves)
-      (let ((kept '())
+    (dolist (raw-wave raw-waves)
+      (let ((wkind (car raw-wave))
+            (wave-items (cdr raw-wave))
+            (kept '())
             (wave-has-world nil))
         (dolist (raw-item wave-items)
           (let ((item (rewrite-item-aliases raw-item alias-map)))
             (if (not (plan-call-p item))
                 (let* ((compiled-item (validate-recovery-item item root registry strict-par saw-world))
                        (leaves (item-leaf-calls compiled-item)))
-                  (incf original-calls (length leaves))
+                  (incf original-calls (max 1 (length leaves)))
                   ;; Conservatively invalidate CSE bindings for any mutating leaf inside wrapper.
                   (dolist (leaf leaves)
                     (let ((lspec (find-op-spec (plan-call-op leaf) registry)))
@@ -1267,9 +1633,11 @@ Returns (values WAVES NEW-BARRIER-INFO)."
         (setf kept (nreverse kept))
         (when kept
           (multiple-value-bind (items wave-merged)
-              (coalesce-wave-calls kept registry)
+              (if (eq wkind :compute)
+                  (coalesce-wave-calls kept registry)
+                  (values kept 0))
             (incf merged wave-merged)
-            (push (make-plan-wave wave-idx items) final-waves)
+            (push (make-plan-wave wave-idx items wkind) final-waves)
             (incf wave-idx)))))
     (let ((waves (nreverse final-waves))
           (all-refs (nreverse refs))
@@ -1388,6 +1756,31 @@ Returns (values WAVES NEW-BARRIER-INFO)."
            :backup (if (plan-fallback-compiled-backup item)
                        (compiled-plan-to-sexp-with-charge (plan-fallback-compiled-backup item) charge-fn)
                        (plan-item-to-sexp (plan-fallback-backup item) charge-fn))))
+    (plan-branch
+     (when charge-fn (funcall charge-fn 48))
+     (list :kind :branch
+           :id (copy-seq (plan-branch-id item))
+           :test (wire-safe-value (plan-branch-predicate item) charge-fn)
+           :then-return (plan-arg-ref-sexp (plan-branch-then-return item))
+           :else-return (plan-arg-ref-sexp (plan-branch-else-return item))
+           :out-type (plan-branch-out-type item)
+           :then (if (plan-branch-compiled-then item)
+                     (compiled-plan-to-sexp-with-charge (plan-branch-compiled-then item) charge-fn)
+                     (plan-item-to-sexp (plan-branch-then-branch item) charge-fn))
+           :else (if (plan-branch-compiled-else item)
+                     (compiled-plan-to-sexp-with-charge (plan-branch-compiled-else item) charge-fn)
+                     (plan-item-to-sexp (plan-branch-else-branch item) charge-fn))))
+    (plan-splice
+     (when charge-fn (funcall charge-fn 48))
+     (list :kind :splice
+           :id (copy-seq (plan-splice-id item))
+           :plan (plan-arg-ref-sexp (plan-splice-source-ref item))
+           :allow (copy-list (plan-splice-allowed-effects item))
+           :imports (mapcar (lambda (imp)
+                              (list :name (copy-seq (getf imp :name))
+                                    :ref (plan-arg-ref-sexp (getf imp :ref))))
+                            (plan-splice-imports item))
+           :out-type (plan-splice-out-type item)))
     (plan-par
      (when charge-fn (funcall charge-fn 16))
      (list :kind :par
@@ -1422,6 +1815,7 @@ Returns (values WAVES NEW-BARRIER-INFO)."
         :waves (mapcar (lambda (w)
                          (when charge (funcall charge 24))
                          (list :index (plan-wave-index w)
+                               :kind (plan-wave-kind w)
                                :items (mapcar (lambda (it) (plan-item-to-sexp it charge))
                                               (plan-wave-items w))))
                        (compiled-plan-waves plan))))
