@@ -308,10 +308,10 @@
              :on-result (lambda (k v) (unless (eq k 'chunk) (setq status k payload v done t))))
             (should (lispm-kernel-plan-test--wait rt (lambda () done)))
             (should (eq status 'failed))
-            ;; With :allow-suspend t, suspends with 2 batched host requests
+            ;; With :allow-suspend t, suspends with 2 batched host requests (keyword preset supported)
             (setq done nil status nil payload nil)
             (lispm-kernel-plan-run
-             rt plan :root tmp :sandbox sb :allow-suspend t
+             rt plan :root tmp :sandbox :interactive :allow-suspend t
              :on-result (lambda (k v) (unless (eq k 'chunk) (setq status k payload v done t))))
             (should (lispm-kernel-plan-test--wait rt (lambda () done)))
             (should (eq status 'success))

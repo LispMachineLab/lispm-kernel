@@ -453,11 +453,13 @@ WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
     (or out (list :world-policy :route))))
 
 (defun lispm-kernel-plan--normalize-sandbox (runtime sandbox &optional remote-prefix)
-  "Normalize TRAMP and home-relative paths in SANDBOX plist for RUNTIME."
+  "Normalize TRAMP and home-relative paths in SANDBOX plist or preset keyword."
   (when sandbox
+    (when (keywordp sandbox)
+      (setq sandbox (list :preset sandbox)))
     (unless (proper-list-p sandbox)
       (signal 'lispm-kernel-wire-error
-              (list (format "Plan :sandbox must be a proper plist: %S" sandbox))))
+              (list (format "Plan :sandbox must be a proper plist or preset keyword: %S" sandbox))))
     (let ((out '())
           (tail sandbox))
       (while (consp tail)
