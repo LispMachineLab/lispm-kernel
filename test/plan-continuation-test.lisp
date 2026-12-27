@@ -489,6 +489,9 @@
              (susp (lispm-kernel/plan:execute-plan plan :root dir :sandbox :interactive
                                                    :allow-suspend t :consistency :snapshot)))
         (is (eq (getf susp :status) :suspended))
+        ;; Wait past Linux coarse filesystem timestamp granularity (~4ms) so
+        ;; creating a sibling file advances the directory's mtime/ctime.
+        (sleep 0.05)
         (with-open-file (out created :direction :output :if-exists :supersede)
           (write-string "TODO: added during suspend" out))
         (signals lispm-kernel/plan:plan-snapshot-stale-error
