@@ -105,6 +105,8 @@
            #:stamp=
            #:file-stamp
            #:directory-names
+           #:map-directory-names
+           #:split-path-root
            #:transcript-read
            #:transcript-read-head
            #:transcript-read-tail

@@ -332,13 +332,39 @@ with SOCKET-PATH once bound and listening."
       (ignore-errors (sb-bsd-sockets:socket-close client)))
     quit-requested))
 
+(defun read-win32-endpoint-port (socket-path)
+  "Read the TCP port from Windows endpoint descriptor SOCKET-PATH, or nil."
+  (handler-case
+      (with-open-file (in (sb-ext:parse-native-namestring socket-path)
+                          :direction :input :if-does-not-exist nil)
+        (when in
+          (let* ((*read-eval* nil)
+                 (data (read in nil nil)))
+            (and (listp data) (integerp (getf data :port)) (getf data :port)))))
+    ((or file-error stream-error reader-error) () nil)))
+
+(defun win32-endpoint-in-use-p (socket-path)
+  "Return true when an active loopback TCP listener responds on SOCKET-PATH's port."
+  (let ((port (read-win32-endpoint-port socket-path)))
+    (when (and port (plusp port))
+      (let ((probe (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+        (unwind-protect
+             (handler-case
+                 (progn
+                   (sb-bsd-sockets:socket-connect probe #(127 0 0 1) port)
+                   t)
+               ((or sb-bsd-sockets:socket-error file-error sb-posix:syscall-error) () nil))
+          (ignore-errors (sb-bsd-sockets:socket-close probe)))))))
+
 (defun run-socket-server (socket-path &key cpu-workers io-workers subworkers reactor-slots on-ready)
   "Serve the CSP kernel over loopback TCP on Windows, recording the port at SOCKET-PATH."
+  (when (win32-endpoint-in-use-p socket-path)
+    (message-error "Socket ~A is already in use by an active kernel" socket-path))
   (unlink-socket-quietly socket-path)
   (let* ((server (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
          (writer (make-socket-writer))
          (kernel nil)
-         (bound nil))
+         (bound-port nil))
     (unwind-protect
          (progn
            (setf (sb-bsd-sockets:sockopt-reuse-address server) t)
@@ -351,9 +377,9 @@ with SOCKET-PATH once bound and listening."
                                   :direction :output
                                   :if-exists :supersede
                                   :external-format '(:utf-8 :newline :lf))
-               (format out "(:host \"127.0.0.1\" :port ~D)~%" port)))
-           (setf bound t
-                 kernel (start-kernel (socket-sink writer)
+               (format out "(:host \"127.0.0.1\" :port ~D)~%" port))
+             (setf bound-port port))
+           (setf kernel (start-kernel (socket-sink writer)
                                       :cpu-workers (or cpu-workers *cpu-workers*)
                                       :io-workers (or io-workers *io-workers*)
                                       :subworkers (or subworkers *subworkers*)
@@ -369,12 +395,12 @@ with SOCKET-PATH once bound and listening."
         (handler-case (stop-kernel kernel :timeout 2)
           (serious-condition () nil)))
       (ignore-errors (sb-bsd-sockets:socket-close server))
-      (when bound
+      (when (and bound-port (eql (read-win32-endpoint-port socket-path) bound-port))
         (unlink-socket-quietly socket-path)))))
 ) ; #+win32
 
 #+win32
-(sb-alien:define-alien-routine ("GetStdHandle" %win32-get-std-handle) sb-alien:unsigned-long
+(sb-alien:define-alien-routine ("GetStdHandle" %win32-get-std-handle) sb-alien:size-t
   (n-std-handle sb-alien:int))
 
 (defun open-stdio-streams ()

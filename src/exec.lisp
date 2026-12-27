@@ -242,7 +242,7 @@ Return byte count (> 0), 0 on EOF, or `:would-block'."
 #+win32
 (progn
 (sb-alien:define-alien-routine ("PeekNamedPipe" %win32-peek-named-pipe) sb-alien:int
-  (handle sb-alien:unsigned-long)
+  (handle sb-alien:size-t)
   (buffer sb-alien:system-area-pointer)
   (buf-size sb-alien:unsigned-int)
   (bytes-read sb-alien:system-area-pointer)
@@ -250,14 +250,14 @@ Return byte count (> 0), 0 on EOF, or `:would-block'."
   (bytes-left sb-alien:system-area-pointer))
 
 (sb-alien:define-alien-routine ("ReadFile" %win32-read-file) sb-alien:int
-  (handle sb-alien:unsigned-long)
+  (handle sb-alien:size-t)
   (buffer sb-alien:system-area-pointer)
   (to-read sb-alien:unsigned-int)
   (nread sb-alien:system-area-pointer)
   (overlapped sb-alien:system-area-pointer))
 
 (sb-alien:define-alien-routine ("WriteFile" %win32-write-file) sb-alien:int
-  (handle sb-alien:unsigned-long)
+  (handle sb-alien:size-t)
   (buffer sb-alien:system-area-pointer)
   (to-write sb-alien:unsigned-int)
   (nwritten sb-alien:system-area-pointer)
@@ -427,29 +427,35 @@ Return (values OPEN-P NEXT-OFFSET), closing STREAM on completion or EPIPE."
     (values nil total)))
 
 #+win32
+(defun start-win32-stdin-writer (handle octets stream pipe)
+  "Write OCTETS to Win32 stdin pipe HANDLE on a background thread so `P_reactor' never blocks."
+  (sb-thread:make-thread
+   (lambda ()
+     (unwind-protect
+          (let ((total (length octets))
+                (offset 0)
+                (nwritten (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)))
+            (loop while (< offset total)
+                  for chunk = (min 4096 (- total offset))
+                  do (sb-sys:with-pinned-objects (octets nwritten)
+                       (when (zerop (%win32-write-file handle
+                                                       (sb-sys:sap+ (sb-sys:vector-sap octets) offset)
+                                                       chunk (sb-sys:vector-sap nwritten)
+                                                       (sb-sys:int-sap 0)))
+                         (return))
+                       (let ((w (sb-sys:sap-ref-32 (sb-sys:vector-sap nwritten) 0)))
+                         (when (zerop w) (return))
+                         (incf offset w)))))
+       (ignore-errors (close stream :abort t))
+       (when pipe (wakeup-poke pipe))))
+   :name "lispm-win32-stdin"))
+
+#+win32
 (defun pump-stdin-fd (handle octets offset stream &optional max-writes)
-  "Write slices of OCTETS from OFFSET to Win32 pipe HANDLE.
-Return (values OPEN-P NEXT-OFFSET), closing STREAM on completion or broken pipe."
-  (let ((total (length octets))
-        (writes 0)
-        (nwritten (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)))
-    (loop while (< offset total)
-          when (and max-writes (>= writes max-writes))
-            do (return-from pump-stdin-fd (values t offset))
-          do (let ((chunk (min 4096 (- total offset))))
-               (sb-sys:with-pinned-objects (octets nwritten)
-                 (if (zerop (%win32-write-file handle
-                                               (sb-sys:sap+ (sb-sys:vector-sap octets) offset)
-                                               chunk (sb-sys:vector-sap nwritten)
-                                               (sb-sys:int-sap 0)))
-                     (progn
-                       (close stream :abort t)
-                       (return-from pump-stdin-fd (values nil total)))
-                     (let ((w (sb-sys:sap-ref-32 (sb-sys:vector-sap nwritten) 0)))
-                       (incf offset w)
-                       (incf writes))))))
-    (close stream :abort t)
-    (values nil total)))
+  "Fallback stub on Windows; stdin is written off-thread by `start-win32-stdin-writer'."
+  (declare (ignore handle octets offset max-writes))
+  (ignore-errors (close stream :abort t))
+  (values nil 0))
 
 (defun compute-poll-timeout-ms (alive deadline)
   "Compute the `poll(2)' timeout in milliseconds."
@@ -562,7 +568,7 @@ Return (values OPEN-P NEXT-OFFSET), closing STREAM on completion or broken pipe.
                         (write-sequence octets stream)
                         (finish-output stream)
                         (setf ok t)
-                        (return path))
+                        (return-from temporary-request-file path))
                    (close stream)
                    (unless ok (lispm-kernel/files:unlink-file-quietly path)))))
     (exec-error "Failed to create temporary HTTP request file in ~A" base)))

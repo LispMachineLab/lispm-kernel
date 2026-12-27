@@ -109,6 +109,29 @@
   #-win32
   path)
 
+(defun split-path-root (path)
+  "Split normalized PATH into (values ROOT REMAINDER ABSOLUTE-P).
+ROOT is \"/\", \"X:/\" (Windows drive), \"//server/share\" (Windows UNC), or \"\"."
+  (let ((norm (normalize-path-separators path)))
+    (cond
+      ((and (>= (length norm) 3)
+            (drive-prefix-p norm)
+            (char= (char norm 2) #\/))
+       (values (subseq norm 0 3) (subseq norm 3) t))
+      #+win32
+      ((and (>= (length norm) 2)
+            (char= (char norm 0) #\/)
+            (char= (char norm 1) #\/))
+       (let* ((s1 (position #\/ norm :start 2))
+              (s2 (and s1 (position #\/ norm :start (1+ s1)))))
+         (cond (s2 (values (subseq norm 0 s2) (subseq norm (1+ s2)) t))
+               (s1 (values norm "" t))
+               (t (values "//" (subseq norm 2) t)))))
+      ((and (plusp (length norm)) (char= (char norm 0) #\/))
+       (values "/" (subseq norm 1) t))
+      (t
+       (values "" norm nil)))))
+
 (defun trim-trailing-separator (path)
   "Return PATH without trailing separators, preserving root `/' or `X:/'."
   (let* ((norm (normalize-path-separators path))
@@ -350,22 +373,45 @@ FOLLOW nil stamps a symbolic link itself, not what it points to."
   "100-nanosecond intervals between 1601-01-01 and 1970-01-01.")
 (defconstant +win32-file-attribute-directory+ #x0010)
 (defconstant +win32-file-attribute-reparse-point+ #x0400)
+(defconstant +win32-file-flag-backup-semantics+ #x02000000)
+(defconstant +win32-file-flag-open-reparse-point+ #x00200000)
+(defconstant +win32-file-share-all+ #x00000007)
+(defconstant +win32-open-existing+ 3)
+(defconstant +win32-error-file-not-found+ 2)
+(defconstant +win32-error-no-more-files+ 18)
 
-(sb-alien:define-alien-routine ("GetFileAttributesExW" %win32-get-file-attributes-ex-w) sb-alien:int
+(sb-alien:define-alien-routine ("CreateFileW" %win32-create-file-w) sb-alien:size-t
   (path (sb-alien:c-string :external-format :ucs-2))
-  (info-level sb-alien:int)
-  (data sb-alien:system-area-pointer))
+  (desired-access sb-alien:unsigned-int)
+  (share-mode sb-alien:unsigned-int)
+  (security-attrs sb-alien:system-area-pointer)
+  (creation-disposition sb-alien:unsigned-int)
+  (flags-and-attrs sb-alien:unsigned-int)
+  (template-file sb-alien:size-t))
 
-(sb-alien:define-alien-routine ("FindFirstFileW" %win32-find-first-file-w) sb-alien:unsigned-long
+(sb-alien:define-alien-routine ("GetFileInformationByHandle" %win32-get-file-info-by-handle) sb-alien:int
+  (handle sb-alien:size-t)
+  (info sb-alien:system-area-pointer))
+
+(sb-alien:define-alien-routine ("CloseHandle" %win32-close-handle) sb-alien:int
+  (handle sb-alien:size-t))
+
+(sb-alien:define-alien-routine ("GetLastError" %win32-files-get-last-error) sb-alien:unsigned-int)
+
+(sb-alien:define-alien-routine ("FindFirstFileW" %win32-find-first-file-w) sb-alien:size-t
   (pattern (sb-alien:c-string :external-format :ucs-2))
   (data sb-alien:system-area-pointer))
 
 (sb-alien:define-alien-routine ("FindNextFileW" %win32-find-next-file-w) sb-alien:int
-  (handle sb-alien:unsigned-long)
+  (handle sb-alien:size-t)
   (data sb-alien:system-area-pointer))
 
 (sb-alien:define-alien-routine ("FindClose" %win32-find-close) sb-alien:int
-  (handle sb-alien:unsigned-long))
+  (handle sb-alien:size-t))
+
+(defun win32-invalid-handle-value ()
+  "Return Win32 INVALID_HANDLE_VALUE as an unsigned pointer-sized integer."
+  (1- (ash 1 #+64-bit 64 #-64-bit 32)))
 
 (defun win32-filetime-ns (sap offset)
   "Read a Win32 FILETIME at OFFSET in SAP and return Unix nanoseconds."
@@ -375,33 +421,77 @@ FOLLOW nil stamps a symbolic link itself, not what it points to."
     (* (- ticks +win32-epoch-diff-100ns+) 100)))
 
 (defun native-stat-p ()
-  "Return true on Windows where GetFileAttributesExW provides 100ns timestamps."
+  "Return true on Windows where GetFileInformationByHandle provides 100ns timestamps."
   t)
 
 (defun file-stamp (path &key (follow t))
-  "Return the stamp of the file PATH names using Win32 GetFileAttributesExW."
+  "Return the stamp of PATH using Win32 CreateFileW + GetFileInformationByHandle.
+When FOLLOW is true, follows symbolic links and returns nil for dangling links.
+Provides real volume serial (device) and 64-bit file index (inode)."
   (handler-case
-      (let ((buf (make-array 36 :element-type '(unsigned-byte 8) :initial-element 0)))
-        (sb-sys:with-pinned-objects (buf)
-          (when (not (zerop (%win32-get-file-attributes-ex-w path 0 (sb-sys:vector-sap buf))))
-            (let* ((sap (sb-sys:vector-sap buf))
-                   (attrs (sb-sys:sap-ref-32 sap 0))
-                   (ctime (win32-filetime-ns sap 4))
-                   (mtime (win32-filetime-ns sap 20))
-                   (size-hi (sb-sys:sap-ref-32 sap 28))
-                   (size-lo (sb-sys:sap-ref-32 sap 32))
-                   (size (logior size-lo (ash size-hi 32)))
-                   (kind (cond ((and (not follow)
-                                     (plusp (logand attrs +win32-file-attribute-reparse-point+)))
-                                :symlink)
-                               ((plusp (logand attrs +win32-file-attribute-directory+))
-                                :directory)
-                               (t :regular))))
-              (make-stamp kind size mtime ctime 0 0)))))
+      (let* ((flags (if follow
+                        +win32-file-flag-backup-semantics+
+                        (logior +win32-file-flag-backup-semantics+
+                                +win32-file-flag-open-reparse-point+)))
+             (handle (%win32-create-file-w path 0 +win32-file-share-all+
+                                           (sb-sys:int-sap 0)
+                                           +win32-open-existing+ flags 0)))
+        (unless (= handle (win32-invalid-handle-value))
+          (unwind-protect
+               (let ((buf (make-array 52 :element-type '(unsigned-byte 8) :initial-element 0)))
+                 (sb-sys:with-pinned-objects (buf)
+                   (when (not (zerop (%win32-get-file-info-by-handle handle (sb-sys:vector-sap buf))))
+                     (let* ((sap (sb-sys:vector-sap buf))
+                            (attrs (sb-sys:sap-ref-32 sap 0))
+                            (ctime (win32-filetime-ns sap 4))
+                            (mtime (win32-filetime-ns sap 20))
+                            (device (sb-sys:sap-ref-32 sap 28))
+                            (size-hi (sb-sys:sap-ref-32 sap 32))
+                            (size-lo (sb-sys:sap-ref-32 sap 36))
+                            (size (logior size-lo (ash size-hi 32)))
+                            (ino-hi (sb-sys:sap-ref-32 sap 44))
+                            (ino-lo (sb-sys:sap-ref-32 sap 48))
+                            (inode (logior ino-lo (ash ino-hi 32)))
+                            (kind (cond ((and (not follow)
+                                              (plusp (logand attrs +win32-file-attribute-reparse-point+)))
+                                         :symlink)
+                                        ((plusp (logand attrs +win32-file-attribute-directory+))
+                                         :directory)
+                                        (t :regular))))
+                       (make-stamp kind size mtime ctime inode device)))))
+            (%win32-close-handle handle))))
     ((or file-error sb-int:character-encoding-error) () nil)))
 ) ; #+win32
 
 ;;;; Directories
+
+#+unix
+(defun map-directory-names (path fn &key on-error on-undecodable)
+  "Stream entry names of directory PATH (excluding . and ..) to FN.
+Return T on success or NIL if PATH could not be opened.
+When ON-ERROR is non-nil, call it with any read error instead of stopping quietly.
+When ON-UNDECODABLE is non-nil, call it with any decoding error."
+  (let ((directory (handler-case (sb-posix:opendir path)
+                     ((or sb-posix:syscall-error file-error sb-int:character-encoding-error) () nil))))
+    (if (or (null directory) (sb-alien:null-alien directory))
+        nil
+        (unwind-protect
+             (progn
+               (loop
+                 (let ((entry (handler-case (sb-posix:readdir directory)
+                                (sb-posix:syscall-error (err)
+                                  (when on-error (funcall on-error err))
+                                  nil))))
+                   (when (or (null entry) (sb-alien:null-alien entry))
+                     (return))
+                   (let ((name (handler-case (sb-posix:dirent-name entry)
+                                 ((or sb-int:character-decoding-error sb-posix:syscall-error) (err)
+                                   (when on-undecodable (funcall on-undecodable err))
+                                   nil))))
+                     (when (and name (string/= name ".") (string/= name ".."))
+                       (funcall fn name)))))
+               t)
+          (sb-posix:closedir directory)))))
 
 #+unix
 (defun directory-names (path)
@@ -409,26 +499,16 @@ FOLLOW nil stamps a symbolic link itself, not what it points to."
 The caller owns the returned list and may sort or mutate it in place.
 The second value counts entries whose names could not be decoded, which
 are left out; the third is nil when PATH could not be listed at all."
-  (let ((directory (handler-case (sb-posix:opendir path)
-                     ((or sb-posix:syscall-error file-error sb-int:character-encoding-error) () nil))))
-    (if (or (null directory) (sb-alien:null-alien directory))
-        (values '() 0 nil)
-        (unwind-protect
-             (let ((names '()) (undecodable 0))
-               (declare (type fixnum undecodable))
-               (loop
-                 (let ((entry (handler-case (sb-posix:readdir directory)
-                                (sb-posix:syscall-error () nil))))
-                   (when (or (null entry) (sb-alien:null-alien entry))
-                     (return))
-                   (let ((name (handler-case (sb-posix:dirent-name entry)
-                                 ((or sb-int:character-decoding-error sb-posix:syscall-error) ()
-                                   (incf undecodable)
-                                   nil))))
-                     (when (and name (string/= name ".") (string/= name ".."))
-                       (push name names)))))
-               (values names undecodable t))
-          (sb-posix:closedir directory)))))
+  (let ((names '())
+        (undecodable 0))
+    (declare (type fixnum undecodable))
+    (if (map-directory-names path
+                             (lambda (name) (push name names))
+                             :on-undecodable (lambda (err)
+                                               (declare (ignore err))
+                                               (incf undecodable)))
+        (values names undecodable t)
+        (values '() 0 nil))))
 
 #+win32
 (defun win32-find-data-name (buf)
@@ -441,31 +521,56 @@ are left out; the third is nil when PATH could not be listed at all."
     (sb-ext:octets-to-string buf :start start :end end :external-format :ucs-2le)))
 
 #+win32
-(defun directory-names (path)
-  "Return a fresh list of entry names of directory PATH on Windows."
+(defun map-directory-names (path fn &key on-error on-undecodable)
+  "Stream entry names of directory PATH (excluding . and ..) to FN on Windows.
+Return T on success or NIL if PATH cannot be opened as a directory.
+Calls ON-ERROR with the Win32 error code on enumeration failure."
+  (declare (ignore on-undecodable))
   (let* ((st (file-stamp path))
          (pattern (concatenate 'string (trim-trailing-separator path) "/*")))
     (if (not (and st (eq (stamp-kind st) :directory)))
-        (values '() 0 nil)
+        nil
         (let* ((buf (make-array 592 :element-type '(unsigned-byte 8) :initial-element 0))
-               (invalid (1- (ash 1 #+64-bit 64 #-64-bit 32)))
+               (invalid (win32-invalid-handle-value))
                (handle (sb-sys:with-pinned-objects (buf)
                          (%win32-find-first-file-w pattern (sb-sys:vector-sap buf)))))
           (if (= handle invalid)
-              (values '() 0 t)
+              (let ((err (%win32-files-get-last-error)))
+                (if (= err +win32-error-file-not-found+)
+                    t
+                    (progn
+                      (when on-error (funcall on-error err))
+                      nil)))
               (unwind-protect
-                   (let ((names '()))
+                   (progn
                      (loop
                        (let ((name (win32-find-data-name buf)))
                          (when (and (plusp (length name))
                                     (string/= name ".")
                                     (string/= name ".."))
-                           (push name names)))
+                           (funcall fn name)))
                        (when (zerop (sb-sys:with-pinned-objects (buf)
                                       (%win32-find-next-file-w handle (sb-sys:vector-sap buf))))
+                         (let ((err (%win32-files-get-last-error)))
+                           (unless (= err +win32-error-no-more-files+)
+                             (when on-error (funcall on-error err))))
                          (return)))
-                     (values names 0 t))
+                     t)
                 (%win32-find-close handle)))))))
+
+#+win32
+(defun directory-names (path)
+  "Return a fresh list of entry names of directory PATH on Windows."
+  (let ((names '())
+        (had-error nil))
+    (if (and (map-directory-names path
+                                  (lambda (name) (push name names))
+                                  :on-error (lambda (err)
+                                              (declare (ignore err))
+                                              (setf had-error t)))
+             (not had-error))
+        (values names 0 t)
+        (values '() 0 nil))))
 
 ;;;; Reading
 

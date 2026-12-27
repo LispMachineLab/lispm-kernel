@@ -792,45 +792,48 @@ Returns (values VALUE HANDLED-P)."
                                 (plan-exec-ctx-acc-bytes budget-target))))
                     *plan-max-wire-bytes*))
            (reserved 0))
-      (multiple-value-bind (raw-names undecodable ok)
-          (lispm-kernel/files:directory-names path)
-        (unless ok
-          (error 'plan-effect-error :reason (format nil "Cannot open directory: ~A" path)))
-        (when (plusp undecodable)
-          (error 'plan-effect-error
-                 :reason (format nil "Undecodable entry in directory ~A" path)))
-        (unwind-protect
-             (let ((names '())
-                   (count 0)
-                   (est-bytes 2))
-               (declare (type fixnum count))
-               (flet ((reserve-delta (delta)
-                        (when (and shared-cap (plusp delta))
-                          (sb-thread:with-mutex ((plan-exec-ctx-lock budget-target))
-                            (when (> (+ (plan-exec-ctx-acc-bytes budget-target) delta) shared-cap)
-                              (error 'plan-budget-error
-                                     :reason (format nil "Directory listing exceeds ~D-byte wire budget" shared-cap)))
-                            (incf (plan-exec-ctx-acc-bytes budget-target) delta)
-                            (incf reserved delta)))))
-                 (dolist (name raw-names)
-                   (when (zerop (logand count 255))
-                     (checkpoint))
-                   (incf count)
-                   (incf est-bytes (+ 1 (estimate-string-wire-bytes name (or shared-cap cap))))
-                   (when (> est-bytes cap)
-                     (error 'plan-budget-error
-                            :reason (format nil "Directory listing exceeds ~D-byte wire budget"
-                                            (or shared-cap cap))))
-                   (when (>= (- est-bytes reserved) 4096)
-                     (reserve-delta (- est-bytes reserved)))
-                   (push name names))
-                 (when (> est-bytes reserved)
-                   (reserve-delta (- est-bytes reserved)))
-                 (values (sort names #'string<) st)))
-          (when (and budget-target (plusp reserved))
-            (sb-thread:with-mutex ((plan-exec-ctx-lock budget-target))
-              (setf (plan-exec-ctx-acc-bytes budget-target)
-                    (max 0 (- (plan-exec-ctx-acc-bytes budget-target) reserved))))))))))
+      (unwind-protect
+           (let ((names '())
+                 (count 0)
+                 (est-bytes 2))
+             (declare (type fixnum count))
+             (flet ((reserve-delta (delta)
+                      (when (and shared-cap (plusp delta))
+                        (sb-thread:with-mutex ((plan-exec-ctx-lock budget-target))
+                          (when (> (+ (plan-exec-ctx-acc-bytes budget-target) delta) shared-cap)
+                            (error 'plan-budget-error
+                                   :reason (format nil "Directory listing exceeds ~D-byte wire budget" shared-cap)))
+                          (incf (plan-exec-ctx-acc-bytes budget-target) delta)
+                          (incf reserved delta)))))
+               (unless (lispm-kernel/files:map-directory-names
+                        path
+                        (lambda (name)
+                          (when (zerop (logand count 255))
+                            (checkpoint))
+                          (incf count)
+                          (incf est-bytes (+ 1 (estimate-string-wire-bytes name (or shared-cap cap))))
+                          (when (> est-bytes cap)
+                            (error 'plan-budget-error
+                                   :reason (format nil "Directory listing exceeds ~D-byte wire budget"
+                                                   (or shared-cap cap))))
+                          (when (>= (- est-bytes reserved) 4096)
+                            (reserve-delta (- est-bytes reserved)))
+                          (push name names))
+                        :on-error (lambda (err)
+                                    (error 'plan-effect-error
+                                           :reason (format nil "Failed reading directory ~A: ~A" path err)))
+                        :on-undecodable (lambda (err)
+                                          (error 'plan-effect-error
+                                                 :reason (format nil "Undecodable entry in directory ~A: ~A"
+                                                                 path err))))
+                 (error 'plan-effect-error :reason (format nil "Cannot open directory: ~A" path)))
+               (when (> est-bytes reserved)
+                 (reserve-delta (- est-bytes reserved)))
+               (values (sort names #'string<) st)))
+        (when (and budget-target (plusp reserved))
+          (sb-thread:with-mutex ((plan-exec-ctx-lock budget-target))
+            (setf (plan-exec-ctx-acc-bytes budget-target)
+                  (max 0 (- (plan-exec-ctx-acc-bytes budget-target) reserved)))))))))
 
 (defun exec-search-files-op (args &optional ctx)
   "Search `:path' (defaulting to plan root) for `:pattern'; return (values ITEMS NIL)."

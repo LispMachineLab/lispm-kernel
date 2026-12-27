@@ -452,8 +452,9 @@ Return (values NEW-STATUS NEW-VALUE TRAILING-WIRES)."
 
 ;;;; Starting and shutting down slots
 
-(defun build-slot-from-process (request spec process)
+(defun build-slot-from-process (request spec process &optional pipe)
   "Wrap running PROCESS spawned for REQUEST and SPEC into a `reactor-slot'."
+  #+unix (declare (ignore pipe))
   (let* ((stdin-str (exec-spec-stdin spec))
          (stdin-stream (and stdin-str (sb-ext:process-input process)))
          (stdin-octets (and stdin-str (sb-ext:string-to-octets stdin-str :external-format :utf-8)))
@@ -467,9 +468,16 @@ Return (values NEW-STATUS NEW-VALUE TRAILING-WIRES)."
          (stdin-open (and stdin-fd t))
          (stdin-pos 0))
     (when stdin-fd
-      (set-fd-nonblocking stdin-fd)
-      (multiple-value-setq (stdin-open stdin-pos)
-        (pump-stdin-fd stdin-fd stdin-octets 0 stdin-stream *reactor-reads-per-tick*)))
+      #+unix
+      (progn
+        (set-fd-nonblocking stdin-fd)
+        (multiple-value-setq (stdin-open stdin-pos)
+          (pump-stdin-fd stdin-fd stdin-octets 0 stdin-stream *reactor-reads-per-tick*)))
+      #+win32
+      (progn
+        (start-win32-stdin-writer stdin-fd stdin-octets stdin-stream pipe)
+        (setf stdin-open nil
+              stdin-pos (length stdin-octets))))
     (set-fd-nonblocking output-fd)
     (when error-fd
       (set-fd-nonblocking error-fd))
@@ -533,7 +541,7 @@ Return (values NEW-STATUS NEW-VALUE TRAILING-WIRES)."
                         :status-hook (lambda (proc)
                                        (unless (sb-ext:process-alive-p proc)
                                          (wakeup-poke pipe)))))
-                 (vector-push-extend (build-slot-from-process request spec process)
+                 (vector-push-extend (build-slot-from-process request spec process pipe)
                                      (reactor-slots reactor))
                  (setf enrolled t))
              (serious-condition (condition)

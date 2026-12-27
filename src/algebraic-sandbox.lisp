@@ -125,10 +125,12 @@ Signals `algebraic-sandbox-error' on dangling symlinks."
                                (or (ignore-errors (lispm-kernel/files:normalize-path-separators
                                                    (sb-posix:getcwd)))
                                    "/"))))
-                 (lispm-kernel/files:join-path base expanded))))
-         (cur "/")
-         (existing-prefix-p t))
-    (dolist (seg (split-slash-segments anchored))
+                 (lispm-kernel/files:join-path base expanded)))))
+    (multiple-value-bind (root-prefix tail)
+        (lispm-kernel/files:split-path-root anchored)
+      (let ((cur (if (plusp (length root-prefix)) root-prefix "/"))
+            (existing-prefix-p t))
+        (dolist (seg (split-slash-segments tail))
       (checkpoint)
       (cond
         ((string= seg "."))
@@ -144,9 +146,7 @@ Signals `algebraic-sandbox-error' on dangling symlinks."
              (t
               (setf existing-prefix-p nil)))))
         (t
-         (let ((cand (if (string= cur "/")
-                         (concatenate 'string "/" seg)
-                         (concatenate 'string cur "/" seg))))
+         (let ((cand (lispm-kernel/files:join-path cur seg)))
            (if existing-prefix-p
                (let ((real (try-native-realpath cand)))
                  (cond
@@ -158,7 +158,7 @@ Signals `algebraic-sandbox-error' on dangling symlinks."
                    (t
                     (setf cur cand existing-prefix-p nil))))
                (setf cur cand))))))
-    (strip-trailing-slashes cur)))
+        (lispm-kernel/files:trim-trailing-separator cur)))))
 
 (defun path-within-prefix-p (path prefix)
   "Return T when canonical PATH equals PREFIX or lies strictly under directory PREFIX."
