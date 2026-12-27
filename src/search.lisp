@@ -524,34 +524,38 @@ return (values MIN MAX END); else nil."
          (not (char= (char name 0) #\.))
          (not (member name *excluded-directories* :test #'string=)))))
 
-(defun expand-search-entries (entries glob-predicate)
+(defun expand-search-entries (entries glob-predicate &optional dir-predicate)
   "Expand any directory entries (ending in /) in ENTRIES in depth-first
-lexicographical order, filtering discovered files by GLOB-PREDICATE."
+lexicographical order, filtering discovered files by GLOB-PREDICATE.
+When DIR-PREDICATE is non-nil, directories for which it returns NIL are
+pruned before descending."
   (let ((stack (copy-list entries))
         (files '()))
     (loop while stack
           do (checkpoint)
              (let ((next (pop stack)))
                (if (and (plusp (length next)) (char= (char next (1- (length next))) #\/))
-                   (let* ((dir (directory-file-name next))
-                          (names (sort (copy-list (lispm-kernel/files:directory-names dir)) #'string<)))
-                     (dolist (name (nreverse names))
-                       (unless (char= (char name 0) #\.)
-                         (let* ((full (concatenate 'string dir "/" name))
-                                (lstamp (lispm-kernel/files:file-stamp full :follow nil)))
-                           (when lstamp
-                             (case (lispm-kernel/files:stamp-kind lstamp)
-                               (:directory
-                                (when (searchable-directory-p full)
-                                  (push (concatenate 'string full "/") stack)))
-                               (:regular
-                                (when (or (null glob-predicate) (funcall glob-predicate full))
-                                  (push full stack)))
-                               (:symlink
-                                (let ((fstamp (lispm-kernel/files:file-stamp full :follow t)))
-                                  (when (and fstamp (eq (lispm-kernel/files:stamp-kind fstamp) :regular))
+                   (let ((dir (directory-file-name next)))
+                     (when (or (null dir-predicate) (funcall dir-predicate dir))
+                       (let ((names (sort (copy-list (lispm-kernel/files:directory-names dir)) #'string<)))
+                         (dolist (name (nreverse names))
+                           (unless (char= (char name 0) #\.)
+                             (let* ((full (concatenate 'string dir "/" name))
+                                    (lstamp (lispm-kernel/files:file-stamp full :follow nil)))
+                               (when lstamp
+                                 (case (lispm-kernel/files:stamp-kind lstamp)
+                                   (:directory
+                                    (when (and (searchable-directory-p full)
+                                               (or (null dir-predicate) (funcall dir-predicate full)))
+                                      (push (concatenate 'string full "/") stack)))
+                                   (:regular
                                     (when (or (null glob-predicate) (funcall glob-predicate full))
-                                      (push full stack)))))))))))
+                                      (push full stack)))
+                                   (:symlink
+                                    (let ((fstamp (lispm-kernel/files:file-stamp full :follow t)))
+                                      (when (and fstamp (eq (lispm-kernel/files:stamp-kind fstamp) :regular))
+                                        (when (or (null glob-predicate) (funcall glob-predicate full))
+                                          (push full stack)))))))))))))
                    (push next files))))
     (nreverse files)))
 
