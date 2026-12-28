@@ -34,6 +34,7 @@ BENCH_AGENT_OUTPUT ?= docs/agent-benchmark.json
 AGENT_SHELL ?= ../agent-shell
 ACP_EL ?= ../acp.el
 SHELL_MAKER ?= ../shell-maker
+LISPM_ACP ?= ../lispm-acp
 BENCH_ACP_REPEATS ?= 3
 BENCH_ACP_OUTPUT ?= docs/acp-benchmark.json
 SBCL_RUN = $(SBCL) --non-interactive --no-sysinit --no-userinit
@@ -88,8 +89,8 @@ bench-agents: $(PROGRAM)
 bench-acp: $(PROGRAM)
 	python3 scripts/bench-acp.py --emacs $(EMACS) --program $(PROGRAM) \
 	  --agent-shell $(AGENT_SHELL) --acp-el $(ACP_EL) \
-	  --shell-maker $(SHELL_MAKER) --repeats $(BENCH_ACP_REPEATS) \
-	  --output $(BENCH_ACP_OUTPUT)
+	  --shell-maker $(SHELL_MAKER) --lispm-acp $(LISPM_ACP) \
+	  --repeats $(BENCH_ACP_REPEATS) --output $(BENCH_ACP_OUTPUT)
 
 pin:
 	$(EMACS) -Q --batch -L lisp -l lispm-kernel-program -f lispm-kernel-program-batch-pin

@@ -35,6 +35,11 @@
 (declare-function agent-shell--start "agent-shell" (&rest args))
 (declare-function agent-shell-subscribe-to "agent-shell" (&rest args))
 (declare-function agent-shell--send-command "agent-shell" (&rest args))
+(declare-function lispm-acp-start "lispm-acp" (program &rest args))
+(declare-function lispm-acp-initialize "lispm-acp" (client on-ready &optional on-error client-capabilities timeout))
+(declare-function lispm-acp-session-new "lispm-acp" (client cwd &optional mcp-servers on-session on-error timeout))
+(declare-function lispm-acp-prompt "lispm-acp" (client prompt &optional on-done on-error timeout))
+(declare-function lispm-acp-stop "lispm-acp" (client))
 
 (defun lispm-bench-acp--percentile (sorted-vec pct)
   "Return the PCT-th percentile from SORTED-VEC, or 0.0 when empty."
@@ -319,6 +324,104 @@
         (when rt (ignore-errors (lispm-kernel-stop rt)))))
     (lispm-bench-acp--emit-result arm handshake-ms wall-ms lags gcs gc-ms notif-calls hashes)))
 
+(defun lispm-bench-acp--run-lispm-acp (arm mock-script n-clients chunks delay-ms)
+  "Run one isolated `lispm-acp' arm with N-CLIENTS streaming CHUNKS at DELAY-MS."
+  (require 'lispm-acp)
+  (let ((clients nil)
+        (ready-count 0)
+        (done-per-client (make-hash-table :test #'eq))
+        (done-count 0)
+        (notif-calls 0)
+        (errors nil)
+        (interval 0.002)
+        (lags nil)
+        (last 0.0)
+        (timer nil)
+        (handshake-ms 0.0)
+        (wall-ms 0.0)
+        (gcs 0)
+        (gc-ms 0.0)
+        (hashes nil))
+    (garbage-collect)
+    (unwind-protect
+        (progn
+          (let ((handshake-t0 (float-time)))
+            (dotimes (i n-clients)
+              (let* ((buf (generate-new-buffer (format "*bench-lispm-acp-%d*" i)))
+                     (client
+                      (lispm-acp-start
+                       "python3"
+                       :args (list "-u" mock-script)
+                       :directory "/tmp"
+                       :on-update
+                       (lambda (_c ev)
+                         (cl-incf notif-calls)
+                         (let ((text (plist-get ev :text)))
+                           (when (and (stringp text) (buffer-live-p buf))
+                             (with-current-buffer buf
+                               (goto-char (point-max))
+                               (insert text))))))))
+                (push (cons client buf) clients)
+                (puthash client 0 done-per-client)
+                (lispm-acp-initialize
+                 client
+                 (lambda (_r)
+                   (lispm-acp-session-new
+                    client "/tmp" nil
+                    (lambda (_s) (cl-incf ready-count))
+                    (lambda (e) (push e errors) (cl-incf ready-count))))
+                 (lambda (e) (push e errors) (cl-incf ready-count)))))
+            (setq clients (nreverse clients))
+            (let ((deadline (+ (float-time) 15.0)))
+              (while (and (< ready-count n-clients) (< (float-time) deadline))
+                (accept-process-output nil 0.005)))
+            (when errors (error "lispm-acp handshake errors: %S" errors))
+            (unless (= ready-count n-clients) (error "lispm-acp handshake timeout"))
+            (setq handshake-ms (* 1000.0 (- (float-time) handshake-t0))))
+          (garbage-collect)
+          (let ((gc0 gcs-done)
+                (gct0 gc-elapsed)
+                (t0 (float-time)))
+            (setq lags nil last t0 notif-calls 0)
+            (setq timer
+                  (run-at-time interval interval
+                               (lambda ()
+                                 (let* ((now (float-time))
+                                        (lag-ms (max 0.0 (* 1000.0 (- (- now last) interval)))))
+                                   (push lag-ms lags)
+                                   (setq last now)))))
+            (dolist (pair clients)
+              (let ((c (car pair)))
+                (lispm-acp-prompt
+                 c
+                 (format "mode=markdown chunks=%d delay_ms=%s" chunks delay-ms)
+                 (lambda (_r)
+                   (puthash c (1+ (gethash c done-per-client 0)) done-per-client)
+                   (cl-incf done-count))
+                 (lambda (e) (push e errors) (cl-incf done-count)))))
+            (let ((deadline (+ (float-time) 45.0)))
+              (while (and (< done-count n-clients) (< (float-time) deadline))
+                (accept-process-output nil 0.005)))
+            (when (timerp timer) (cancel-timer timer) (setq timer nil))
+            (setq wall-ms (* 1000.0 (- (float-time) t0))
+                  gcs (- gcs-done gc0)
+                  gc-ms (* 1000.0 (- gc-elapsed gct0))))
+          (when errors (error "lispm-acp turn errors: %S" errors))
+          (dolist (pair clients)
+            (unless (= (gethash (car pair) done-per-client 0) 1)
+              (error "Expected exactly 1 completion per lispm-acp client")))
+          (setq hashes
+                (mapcar (lambda (pair)
+                          (with-current-buffer (cdr pair)
+                            (secure-hash 'sha256 (buffer-substring-no-properties (point-min) (point-max)))))
+                        clients)))
+      (when (timerp timer) (cancel-timer timer))
+      (dolist (pair clients)
+        (ignore-errors (lispm-acp-stop (car pair)))
+        (when (buffer-live-p (cdr pair))
+          (kill-buffer (cdr pair)))))
+    (lispm-bench-acp--emit-result arm handshake-ms wall-ms lags gcs gc-ms notif-calls hashes)))
+
 (defun lispm-bench-acp-batch ()
   "Batch entry point invoked by `scripts/bench-acp.py'."
   (let ((arm (getenv "BENCH_ARM"))
@@ -328,6 +431,8 @@
         (chunks (string-to-number (or (getenv "BENCH_CHUNKS") "300")))
         (delay (string-to-number (or (getenv "BENCH_DELAY") "0"))))
     (pcase arm
+      ("lispm-acp"
+       (lispm-bench-acp--run-lispm-acp arm mock n chunks delay))
       ("native-acp"
        (lispm-bench-acp--run-acp arm program mock nil 0 n chunks delay))
       ("kernel-acp-0ms"

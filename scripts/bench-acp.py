@@ -167,9 +167,10 @@ def run_arm(args, mock_path, arm, shells, chunks, delay):
         "-L", os.path.abspath(args.acp_el),
         "-L", os.path.abspath(args.agent_shell),
         "-L", os.path.abspath(args.shell_maker),
-        "-l", "bench/acp-proxy.el",
-        "-f", "lispm-bench-acp-batch",
     ]
+    if args.lispm_acp and os.path.exists(args.lispm_acp):
+        cmd.extend(["-L", os.path.abspath(args.lispm_acp)])
+    cmd.extend(["-l", "bench/acp-proxy.el", "-f", "lispm-bench-acp-batch"])
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
     if res.returncode != 0:
         raise RuntimeError(f"Arm {arm} failed ({res.returncode}):\n{res.stderr}\n{res.stdout}")
@@ -186,6 +187,7 @@ def main():
     parser.add_argument("--agent-shell", required=True)
     parser.add_argument("--acp-el", required=True)
     parser.add_argument("--shell-maker", required=True)
+    parser.add_argument("--lispm-acp", default=None)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--output", default="docs/acp-benchmark.json")
     args = parser.parse_args()
@@ -207,8 +209,11 @@ def main():
         "scenarios": [],
     }
     try:
-        arm_keys = [a for a, _ in ARMS]
-        layer_of = dict(ARMS)
+        arms = list(ARMS)
+        if args.lispm_acp and os.path.exists(args.lispm_acp):
+            arms.insert(0, ("lispm-acp", "acp"))
+        arm_keys = [a for a, _ in arms]
+        layer_of = dict(arms)
         for sid, title, shells, chunks, delay in SCENARIOS:
             print(f"=== {title} (medians of {args.repeats} rotated fresh-process runs) ===", flush=True)
             runs = {a: [] for a in arm_keys}
