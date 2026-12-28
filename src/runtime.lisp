@@ -319,6 +319,17 @@ A VALUE that cannot be sent, or is too long, fails the request instead."
 (defvar *agent-manager-starter* nil
   "Function (KERNEL) returning an `agent-manager-handle', installed by `agent.lisp'.")
 
+(defstruct (acp-manager-handle
+            (:constructor make-acp-manager-handle (thread send-fn stop-fn))
+            (:copier nil))
+  "Handle to the multiplexed ACP subprocess proxy `P_acp'."
+  (thread nil :read-only t)
+  (send-fn #'identity :type function :read-only t)
+  (stop-fn #'identity :type function :read-only t))
+
+(defvar *acp-manager-starter* nil
+  "Function (KERNEL) returning an `acp-manager-handle', installed by `acp-proxy.lisp'.")
+
 (defstruct (epoch-counter (:constructor make-epoch-counter ()) (:copier nil))
   "Atomic counter cell for monotonic kernel epochs."
   (value 0 :type sb-ext:word))
@@ -340,6 +351,7 @@ A VALUE that cannot be sent, or is too long, fails the request instead."
   (subworkers nil :type work-group :read-only t)
   (reactor nil :type (or null reactor-handle))
   (agents nil :type (or null agent-manager-handle))
+  (acp nil :type (or null acp-manager-handle))
   (scheduler nil)
   (writer nil)
   (workers '() :type list)
@@ -707,6 +719,8 @@ CPU-WORKERS, IO-WORKERS, SUBWORKERS and REACTOR-SLOTS bound the concurrency pool
             (append (spawn-pool :cpu cpu-workers) (spawn-pool :io io-workers))))
     (when *agent-manager-starter*
       (setf (kernel-agents kernel) (funcall *agent-manager-starter* kernel)))
+    (when *acp-manager-starter*
+      (setf (kernel-acp kernel) (funcall *acp-manager-starter* kernel)))
     kernel))
 
 (defun close-control-channel (kernel)
@@ -725,6 +739,13 @@ CPU-WORKERS, IO-WORKERS, SUBWORKERS and REACTOR-SLOTS bound the concurrency pool
   "Close KERNEL cleanly: cancel active work, join agents, scheduler,
 reactor, workers, subworkers and writer within TIMEOUT seconds."
   (when (cancel! (kernel-closed kernel))
+    (let ((acp (kernel-acp kernel)))
+      (when acp
+        (handler-case (funcall (acp-manager-handle-stop-fn acp))
+          (serious-condition () nil))
+        (when (acp-manager-handle-thread acp)
+          (sb-thread:join-thread (acp-manager-handle-thread acp)
+                                 :default nil :timeout timeout))))
     (let ((agents (kernel-agents kernel)))
       (when agents
         (handler-case (funcall (agent-manager-handle-stop-fn agents))
@@ -857,6 +878,13 @@ Uses lock-free sender pinning so every accepted EVENT arrives before `:shutdown'
       (funcall (agent-manager-handle-send-fn agents) command)
       t)))
 
+(defun send-acp-command (kernel command)
+  "Forward COMMAND to KERNEL's `P_acp' proxy if active and open."
+  (let ((acp (kernel-acp kernel)))
+    (when (and acp (logbitp 0 (kernel-control-state kernel)))
+      (funcall (acp-manager-handle-send-fn acp) command)
+      t)))
+
 (defun handle-message (kernel message)
   "Validate MESSAGE from Emacs and forward it to `P_scheduler' or `P_agents'.
 Return :quit when Emacs asks the kernel to end."
@@ -931,6 +959,20 @@ Return :quit when Emacs asks the kernel to end."
        (destructuring-bind (session) arguments
          (check-type session string)
          (send-agent-command kernel (list :agent-stop session))))
+      (:acp-start
+       (destructuring-bind (id spec) arguments
+         (check-type id (integer 0))
+         (check-type spec list)
+         (send-acp-command kernel (list :acp-start id spec))))
+      (:acp-write
+       (destructuring-bind (id payload) arguments
+         (check-type id (integer 0))
+         (check-type payload string)
+         (send-acp-command kernel (list :acp-write id payload))))
+      (:acp-stop
+       (destructuring-bind (id) arguments
+         (check-type id (integer 0))
+         (send-acp-command kernel (list :acp-stop id))))
       (:quit :quit))))
 
 (defun submit-id (line)

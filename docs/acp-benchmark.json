@@ -1,0 +1,244 @@
+{
+  "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "repeats": 3,
+  "scenarios": [
+    {
+      "id": "1_shell_500_burst",
+      "title": "1 shell x 500 md (0ms burst)",
+      "shells": 1,
+      "chunks": 500,
+      "delay_ms": 0,
+      "hashes": {
+        "acp": "54c2c24c97563dda2128ac5bcfba5fa9606f635f3a13e38c8b71c321b560d636",
+        "agent-shell": "4dd584f31f18a8f29eddbdae61415c25235c7745ba37f5973bf96ab95613f6ce"
+      },
+      "medians": {
+        "native-acp": {
+          "handshake_ms": 31.19,
+          "wall_ms": 24.35,
+          "p95_ms": 2.94,
+          "p99_ms": 2.94,
+          "max_ms": 14.57,
+          "stalls_16ms": 0,
+          "gcs": 1,
+          "gc_ms": 8.86,
+          "notifs": 602
+        },
+        "kernel-acp-0ms": {
+          "handshake_ms": 56.05,
+          "wall_ms": 42.28,
+          "p95_ms": 3.08,
+          "p99_ms": 3.08,
+          "max_ms": 9.25,
+          "stalls_16ms": 0,
+          "gcs": 1,
+          "gc_ms": 9.16,
+          "notifs": 602
+        },
+        "kernel-acp-16ms": {
+          "handshake_ms": 62.93,
+          "wall_ms": 5.35,
+          "p95_ms": 0.05,
+          "p99_ms": 0.05,
+          "max_ms": 0.28,
+          "stalls_16ms": 0,
+          "gcs": 0,
+          "gc_ms": 0.0,
+          "notifs": 4
+        },
+        "native-agent-shell": {
+          "handshake_ms": 60.93,
+          "wall_ms": 97.78,
+          "p95_ms": 19.45,
+          "p99_ms": 19.52,
+          "max_ms": 68.38,
+          "stalls_16ms": 2,
+          "gcs": 1,
+          "gc_ms": 18.03,
+          "notifs": 602
+        },
+        "kernel-agent-shell-0ms": {
+          "handshake_ms": 78.6,
+          "wall_ms": 130.46,
+          "p95_ms": 3.63,
+          "p99_ms": 13.73,
+          "max_ms": 46.87,
+          "stalls_16ms": 1,
+          "gcs": 1,
+          "gc_ms": 18.6,
+          "notifs": 602
+        },
+        "kernel-agent-shell-16ms": {
+          "handshake_ms": 82.97,
+          "wall_ms": 39.97,
+          "p95_ms": 1.78,
+          "p99_ms": 1.78,
+          "max_ms": 32.16,
+          "stalls_16ms": 1,
+          "gcs": 0,
+          "gc_ms": 0.0,
+          "notifs": 4
+        }
+      }
+    },
+    {
+      "id": "8_shells_300_burst",
+      "title": "8 shells x 300 md (0ms burst)",
+      "shells": 8,
+      "chunks": 300,
+      "delay_ms": 0,
+      "hashes": {
+        "acp": "4f1d2281d36d45d8481ca52073909fcec36ec72f87c9a51e900b3c3ed69f73e7",
+        "agent-shell": "12c96160578d80386dfabd97fb4fdbcd87c0d36a1ff21872b7a3c43cab36226a"
+      },
+      "medians": {
+        "native-acp": {
+          "handshake_ms": 46.35,
+          "wall_ms": 141.72,
+          "p95_ms": 13.75,
+          "p99_ms": 14.98,
+          "max_ms": 28.27,
+          "stalls_16ms": 1,
+          "gcs": 8,
+          "gc_ms": 70.92,
+          "notifs": 2896
+        },
+        "kernel-acp-0ms": {
+          "handshake_ms": 266.43,
+          "wall_ms": 226.72,
+          "p95_ms": 8.85,
+          "p99_ms": 10.39,
+          "max_ms": 10.91,
+          "stalls_16ms": 0,
+          "gcs": 8,
+          "gc_ms": 73.0,
+          "notifs": 2896
+        },
+        "kernel-acp-16ms": {
+          "handshake_ms": 265.52,
+          "wall_ms": 16.16,
+          "p95_ms": 0.08,
+          "p99_ms": 0.08,
+          "max_ms": 0.27,
+          "stalls_16ms": 0,
+          "gcs": 0,
+          "gc_ms": 0.0,
+          "notifs": 32
+        },
+        "native-agent-shell": {
+          "handshake_ms": 151.97,
+          "wall_ms": 462.55,
+          "p95_ms": 180.41,
+          "p99_ms": 180.41,
+          "max_ms": 245.46,
+          "stalls_16ms": 2,
+          "gcs": 4,
+          "gc_ms": 80.79,
+          "notifs": 2896
+        },
+        "kernel-agent-shell-0ms": {
+          "handshake_ms": 313.34,
+          "wall_ms": 836.69,
+          "p95_ms": 18.54,
+          "p99_ms": 41.04,
+          "max_ms": 52.03,
+          "stalls_16ms": 15,
+          "gcs": 4,
+          "gc_ms": 82.86,
+          "notifs": 2896
+        },
+        "kernel-agent-shell-16ms": {
+          "handshake_ms": 247.34,
+          "wall_ms": 253.2,
+          "p95_ms": 22.66,
+          "p99_ms": 28.45,
+          "max_ms": 63.94,
+          "stalls_16ms": 8,
+          "gcs": 1,
+          "gc_ms": 21.32,
+          "notifs": 32
+        }
+      }
+    },
+    {
+      "id": "8_shells_60_cloud_10ms",
+      "title": "8 shells x 60 md (10ms cloud)",
+      "shells": 8,
+      "chunks": 60,
+      "delay_ms": 10,
+      "hashes": {
+        "acp": "bc5613d057bfd16ec17b8263c6ba1216ccde27e40cc7585cb4472a18e8e41fe8",
+        "agent-shell": "0be98e3afd4feebb302a91f21df88f676b5ae33c42cb0e2869ee65a7ad6c2103"
+      },
+      "medians": {
+        "native-acp": {
+          "handshake_ms": 48.77,
+          "wall_ms": 871.76,
+          "p95_ms": 0.44,
+          "p99_ms": 0.5,
+          "max_ms": 8.15,
+          "stalls_16ms": 0,
+          "gcs": 1,
+          "gc_ms": 9.39,
+          "notifs": 592
+        },
+        "kernel-acp-0ms": {
+          "handshake_ms": 262.17,
+          "wall_ms": 868.43,
+          "p95_ms": 0.45,
+          "p99_ms": 0.5,
+          "max_ms": 13.4,
+          "stalls_16ms": 0,
+          "gcs": 2,
+          "gc_ms": 27.02,
+          "notifs": 592
+        },
+        "kernel-acp-16ms": {
+          "handshake_ms": 262.46,
+          "wall_ms": 878.44,
+          "p95_ms": 0.49,
+          "p99_ms": 3.15,
+          "max_ms": 11.28,
+          "stalls_16ms": 0,
+          "gcs": 1,
+          "gc_ms": 11.75,
+          "notifs": 306
+        },
+        "native-agent-shell": {
+          "handshake_ms": 151.43,
+          "wall_ms": 877.09,
+          "p95_ms": 1.8,
+          "p99_ms": 6.81,
+          "max_ms": 20.13,
+          "stalls_16ms": 2,
+          "gcs": 2,
+          "gc_ms": 38.79,
+          "notifs": 592
+        },
+        "kernel-agent-shell-0ms": {
+          "handshake_ms": 313.25,
+          "wall_ms": 883.95,
+          "p95_ms": 2.6,
+          "p99_ms": 10.85,
+          "max_ms": 23.56,
+          "stalls_16ms": 3,
+          "gcs": 2,
+          "gc_ms": 41.68,
+          "notifs": 592
+        },
+        "kernel-agent-shell-16ms": {
+          "handshake_ms": 282.83,
+          "wall_ms": 887.84,
+          "p95_ms": 2.87,
+          "p99_ms": 15.1,
+          "max_ms": 26.24,
+          "stalls_16ms": 5,
+          "gcs": 2,
+          "gc_ms": 39.41,
+          "notifs": 304
+        }
+      }
+    }
+  ]
+}
