@@ -942,17 +942,17 @@ Returns (values VALUE HANDLED-P)."
          (pattern (getf args :pattern))
          (glob (getf args :glob))
          (case-fold (and (getf args :case-fold) t))
-         (matcher (handler-case (lispm-kernel::compile-matcher pattern case-fold)
+         (matcher (handler-case (compile-matcher pattern case-fold)
                     (error (err)
                       (error 'plan-validation-error
                              :reason (format nil "Invalid :search-files pattern ~S: ~A"
                                              pattern err)))))
-         (is-dir (lispm-kernel::searchable-directory-p path))
+         (is-dir (searchable-directory-p path))
          (search-entry (if (and is-dir (plusp (length path))
                                 (not (char= (char path (1- (length path))) #\/)))
                            (concatenate 'string path "/")
                            path))
-         (glob-pred (lispm-kernel::make-glob-predicate
+         (glob-pred (make-glob-predicate
                      glob (if is-dir path nil)))
          (track-obs (and ctx (plan-exec-ctx-track-observations ctx)))
          (sb-dir-pred (when (algebraic-sandbox-path-constrained-p sandbox)
@@ -973,7 +973,7 @@ Returns (values VALUE HANDLED-P)."
                             (when (or (not (algebraic-sandbox-path-constrained-p sandbox))
                                       (algebraic-sandbox-path-allowed-p file sandbox nil))
                               (record-fs-observation ctx file :search-files)))))
-         (all-files (lispm-kernel::expand-search-entries (list search-entry) glob-pred dir-pred file-observer))
+         (all-files (expand-search-entries (list search-entry) glob-pred dir-pred file-observer))
          (items '())
          (count 0))
     (declare (ignore _) (type fixnum count))
@@ -983,7 +983,7 @@ Returns (values VALUE HANDLED-P)."
       (incf count)
       (when (or (not (algebraic-sandbox-path-constrained-p sandbox))
                 (algebraic-sandbox-path-allowed-p file sandbox nil))
-        (let ((entry (lispm-kernel::scan-one-file file matcher (* 1024 1024) 200)))
+        (let ((entry (scan-one-file file matcher (* 1024 1024) 200)))
           (when (consp entry)
             (push entry items)))))
     (values (nreverse items) nil)))

@@ -177,7 +177,13 @@
            #:kernel-epoch
            #:kernel-agent-snapshot
            #:kernel-agent-list
-           #:run-socket-server))
+           #:run-socket-server
+           ;; Search helpers shared with plan execution
+           #:compile-matcher
+           #:searchable-directory-p
+           #:make-glob-predicate
+           #:expand-search-entries
+           #:scan-one-file))
 
 (defpackage #:lispm-kernel/sessions
   (:use #:common-lisp #:lispm-kernel/csp #:lispm-kernel/json #:lispm-kernel/files)
@@ -206,7 +212,12 @@
                 #:checkpoint
                 #:parallel-map
                 #:*cache-clearers*
-                #:*experimental-plan*)
+                #:*experimental-plan*
+                #:compile-matcher
+                #:searchable-directory-p
+                #:make-glob-predicate
+                #:expand-search-entries
+                #:scan-one-file)
   (:export ;; Conditions
            #:plan-error
            #:plan-syntax-error
