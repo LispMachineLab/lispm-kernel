@@ -390,5 +390,14 @@ holding FOO and BAR; return a function that does, given a callback."
               (should (string-match-p "concurrent stream line" (gethash i http-results))))))
       (delete-directory dir t))))
 
+(ert-deftest lispm-kernel-exec-public-runtime-accessor ()
+  "Public `lispm-kernel-exec-runtime' returns live runtimes supporting JOB."
+  (lispm-kernel-exec-test--with (runtime _local)
+    (should (eq runtime (lispm-kernel-exec-runtime :exec)))
+    (should (eq runtime (lispm-kernel-exec-runtime :search-files temporary-file-directory)))
+    (should-not (lispm-kernel-exec-runtime :nonexistent-kernel-job))
+    (let ((lispm-kernel-exec-runtime-function (lambda (&optional _dir) nil)))
+      (should-not (lispm-kernel-exec-runtime :exec)))))
+
 (provide 'lispm-kernel-exec-test)
 ;;; lispm-kernel-exec-test.el ends here
