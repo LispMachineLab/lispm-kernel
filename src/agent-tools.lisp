@@ -289,27 +289,39 @@ Validates and reuses the kernel's nanosecond file-stamp cache when unchanged."
 
 ;;;; Tool classification, routing guards, and job-plan builders
 
+(defun agent-kernel-tool-handler-p (name)
+  "Return true when tool NAME has an executable kernel-side handler."
+  (and (stringp name)
+       (member name *agent-default-kernel-tools* :test #'string=)
+       t))
+
 (defun agent-classify-tool (policies name
                             &key (editor-tools *agent-default-editor-tools*)
                                  (kernel-tools *agent-default-kernel-tools*))
   "Return (values HOST APPROVAL REASONS) for tool NAME under POLICIES.
 Caller-supplied EDITOR-TOOLS and KERNEL-TOOLS override the default host
-routing sets when provided; safe defaults apply when POLICIES omits a tool:
-`read_file' and `search_files' auto-run inside `:kernel'; `run_shell' and
-`workspace_cmd' require `:ask'; editor and unknown tools route to `:editor'
-with `:ask'."
+routing sets when provided; only tools satisfying `agent-kernel-tool-handler-p'
+may route to `:kernel' (all others route to `:editor').  Safe defaults apply
+when POLICIES omits a tool: `read_file' and `search_files' auto-run inside
+`:kernel'; `run_shell' and `workspace_cmd' require `:ask'; editor and unknown
+tools route to `:editor' with `:ask'."
   (let* ((plist-p (and (listp policies) (keywordp (first policies))))
          (override (and (listp policies) (not plist-p)
                         (assoc name policies :test #'equal)))
          (host (cond ((and override (member (getf (cdr override) :host) '(:kernel :editor)))
-                      (getf (cdr override) :host))
+                      (if (and (eq (getf (cdr override) :host) :kernel)
+                               (not (agent-kernel-tool-handler-p name)))
+                          :editor
+                          (getf (cdr override) :host)))
                      ((and plist-p (member name (getf policies :editor) :test #'string=))
                       :editor)
-                     ((and plist-p (member name (getf policies :kernel) :test #'string=))
+                     ((and plist-p (member name (getf policies :kernel) :test #'string=)
+                           (agent-kernel-tool-handler-p name))
                       :kernel)
                      ((member name editor-tools :test #'string=)
                       :editor)
-                     ((member name kernel-tools :test #'string=)
+                     ((and (member name kernel-tools :test #'string=)
+                           (agent-kernel-tool-handler-p name))
                       :kernel)
                      (t :editor)))
          (approval (cond ((and override (member (getf (cdr override) :approval) '(:auto :ask :deny)))

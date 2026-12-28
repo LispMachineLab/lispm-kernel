@@ -434,7 +434,8 @@ holding FOO and BAR; return a function that does, given a callback."
     (should-not (lispm-kernel-exec-sessions-runtime)))
   ;; `lispm-kernel-exec-enabled-p' tracks mode state and active advice on `lispm-exec-function'.
   (let ((had (boundp 'lispm-exec-function))
-        (old (bound-and-true-p lispm-exec-function)))
+        (old (bound-and-true-p lispm-exec-function))
+        (was-enabled (bound-and-true-p lispm-kernel-exec-mode)))
     (unwind-protect
         (progn
           (setq lispm-exec-function #'ignore)
@@ -445,7 +446,7 @@ holding FOO and BAR; return a function that does, given a callback."
           ;; Shadowing `lispm-exec-function' without our advice reports nil.
           (let ((lispm-exec-function #'ignore))
             (should-not (lispm-kernel-exec-enabled-p))))
-      (lispm-kernel-exec-mode -1)
+      (lispm-kernel-exec-mode (if was-enabled 1 -1))
       (if had (setq lispm-exec-function old) (makunbound 'lispm-exec-function))))
   ;; `lispm-kernel-exec-submit' submits to a live kernel and returns a cancel function.
   (lispm-kernel-exec-test--with (runtime _local)

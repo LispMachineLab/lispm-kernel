@@ -891,20 +891,29 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
 
 (deftest agent-caller-supplied-tool-sets-decoupled ()
   "Caller-supplied :editor-tools and :kernel-tools override hardcoded defaults in config and turns."
-  ;; 1) Pure classification unit checks: custom lists override defaults, including empty lists.
+  ;; 1) Pure classification unit checks: custom lists override defaults, including empty lists,
+  ;;    and unknown tool names without an executable kernel handler always route to :editor.
   (multiple-value-bind (host approval)
-      (lispm-kernel::agent-classify-tool '(:auto ("read_file" "custom_kernel_tool"))
+      (lispm-kernel::agent-classify-tool '(:auto ("read_file" "search_files"))
                                          "read_file"
                                          :editor-tools '("read_file")
-                                         :kernel-tools '("custom_kernel_tool"))
+                                         :kernel-tools '("search_files"))
     (is (eq :editor host))
     (is (eq :auto approval)))
+  (multiple-value-bind (host approval)
+      (lispm-kernel::agent-classify-tool '(:auto ("search_files"))
+                                         "search_files"
+                                         :editor-tools '()
+                                         :kernel-tools '("search_files"))
+    (is (eq :kernel host))
+    (is (eq :auto approval)))
+  ;; Unhandled custom tool name cannot route to :kernel even if listed in :kernel-tools.
   (multiple-value-bind (host approval)
       (lispm-kernel::agent-classify-tool '(:auto ("custom_kernel_tool"))
                                          "custom_kernel_tool"
                                          :editor-tools '()
                                          :kernel-tools '("custom_kernel_tool"))
-    (is (eq :kernel host))
+    (is (eq :editor host))
     (is (eq :auto approval)))
   ;; Explicit empty :kernel-tools prevents default kernel routing for read_file.
   (multiple-value-bind (host approval)
@@ -995,38 +1004,46 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
                                     done2))
                       (res2 (first (getf (third ev2) :tool-results))))
                  (is (eq :kernel (getf (third tr2) :host)))
-                 (is (search "caller-configured-content" (getf res2 :result)))))
-          (stop-mock-http-server srv)))))
-  ;; 3) Wave reclassification preserves :kernel host for non-default custom kernel tools.
-  (with-kernel (kernel collector)
-    (let* ((mgr (lispm-kernel::%make-agent-manager kernel (lispm-kernel/csp:make-mbox)))
-           (actor (lispm-kernel::agent-ensure-actor
-                   mgr "s-wave-custom"
-                   '(:editor-tools ()
-                     :kernel-tools ("custom_kernel_tool")
-                     :tool-policies (:ask ("custom_kernel_tool")))))
-           (turn (lispm-kernel::make-agent-turn
-                  "t-wave" "http://127.0.0.1/v1/messages" '() 4 nil "{}" '()
-                  "." '() nil '(:ask ("custom_kernel_tool")) :anthropic "curl" nil
-                  '() t '("custom_kernel_tool") t
-                  (lispm-kernel::agent-actor-editor-tools-gen actor)
-                  (lispm-kernel::agent-actor-kernel-tools-gen actor)))
-           (call (lispm-kernel::make-agent-call
-                  "c-custom" "c-custom" "custom_kernel_tool" "{}" :kernel :ask)))
-      (setf (lispm-kernel::agent-actor-turn actor) turn
-            (lispm-kernel::agent-turn-calls turn) (list call)
-            (lispm-kernel::agent-turn-pending-waves turn) (list (list (cons call nil))))
-      (lispm-kernel::agent-launch-next-wave mgr actor)
-      (is (eq :kernel (lispm-kernel::agent-call-host call)))
-      (is (eq :awaiting-approval (lispm-kernel::agent-call-status call)))
-      (let ((msgs (await collector
-                         (lambda (ms)
-                           (some (lambda (m)
-                                   (and (eq (first m) :approval-request)
-                                        (equal (second m) "s-wave-custom")))
-                                 ms)))))
-        (is (some (lambda (m)
-                    (and (eq (first m) :approval-request)
-                         (equal (second m) "s-wave-custom")
-                         (equal (fourth m) "custom_kernel_tool")))
-                  msgs))))))
+                 (is (search "caller-configured-content" (getf res2 :result))))
+               ;; Turn 3 on the SAME session: approval flow + wave reclassification + post-approval dispatch
+               ;; with explicit turn-level :kernel-tools ("read_file") and :ask policy.
+               (send kernel (message-string
+                             `(agent-start "s-custom-tools"
+                                           (:tool-policies (:ask ("read_file"))))))
+               (send kernel (message-string
+                             '(agent-turn "s-custom-tools"
+                                          (:turn-id "t3" :body "{}"
+                                           :editor-tools ()
+                                           :kernel-tools ("read_file")))))
+               (let* ((am (await collector
+                                 (lambda (ms)
+                                   (some (lambda (m)
+                                           (and (eq (first m) :approval-request)
+                                                (equal (second m) "s-custom-tools")))
+                                         ms))))
+                      (ap (find-if (lambda (m)
+                                     (and (eq (first m) :approval-request)
+                                          (equal (second m) "s-custom-tools")))
+                                   am)))
+                 (is (not (null ap)))
+                 (is (string= "read_file" (fourth ap)))
+                 (send kernel (message-string
+                               `(agent-approval-decision "s-custom-tools" ,(third ap) :approve))))
+               (let* ((done3 (await collector
+                                    (lambda (ms)
+                                      (some (lambda (m)
+                                              (and (turn-event-p m "s-custom-tools" :turn-done)
+                                                   (equal (getf (third m) :turn-id) "t3")))
+                                            ms))))
+                      (ev3 (find-if (lambda (m)
+                                      (and (turn-event-p m "s-custom-tools" :turn-done)
+                                           (equal (getf (third m) :turn-id) "t3")))
+                                    done3))
+                      (tr3 (find-if (lambda (m)
+                                      (and (turn-event-p m "s-custom-tools" :tool-result)
+                                           (equal (getf (third m) :turn-id) "t3")))
+                                    done3))
+                      (res3 (first (getf (third ev3) :tool-results))))
+                 (is (eq :kernel (getf (third tr3) :host)))
+                 (is (search "caller-configured-content" (getf res3 :result)))))
+          (stop-mock-http-server srv))))))
