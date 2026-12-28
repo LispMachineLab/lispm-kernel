@@ -47,6 +47,7 @@
            #:cancelled-p
            #:await-cancel
            #:register-cancel-hook
+           #:unregister-cancel-hook
            #:credit-sink
            #:make-credit-sink
            #:stream-credit
@@ -58,6 +59,7 @@
            #:credit-sink-put-chunk
            #:credit-sink-try-put-chunk
            #:credit-sink-register-room-hook
+           #:credit-sink-unregister-room-hook
            #:credit-sink-take
            #:credit-sink-close
            #:credit-sink-waiting
