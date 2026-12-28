@@ -111,7 +111,7 @@ Routed directly to `P_acp` (`src/acp-proxy.lisp`):
 |---|---|
 | `(acp-start ID SPEC)` | `(acp-event ID (:kind :started ...))`, `:text-chunk`, `:json`, `:stderr`, `:error`, `:exit` |
 | `(acp-write ID PAYLOAD)` | writes NDJSON payload to subprocess stdin |
-| `(acp-stop ID)` | terminates subprocess and emits `:exit` |
+| `(acp-stop ID)` | terminates subprocess (SIGTERM, then SIGKILL fallback) and suppresses `:exit` (unlike spontaneous subprocess exit) |
 
 The kernel says `(hello :protocol 1 :pid … :lisp … :jobs … :features …)` first. Emacs
 refuses a kernel of another protocol.

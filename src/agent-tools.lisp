@@ -693,7 +693,8 @@ with `:ask'."
                                    (tool-policies '()) (dialect :anthropic) (curl "curl")
                                    (batch-editor-reads nil)
                                    (editor-tools '()) (editor-tools-supplied-p nil)
-                                   (kernel-tools '()) (kernel-tools-supplied-p nil)))
+                                   (kernel-tools '()) (kernel-tools-supplied-p nil)
+                                   (editor-tools-gen 0) (kernel-tools-gen 0)))
                        (:copier nil))
   "Transient active turn state, released cleanly upon returning to `:idle'."
   (id "" :type string :read-only t)
@@ -715,6 +716,8 @@ with `:ask'."
   (editor-tools-supplied-p nil :type boolean :read-only t)
   (kernel-tools '() :type list :read-only t)
   (kernel-tools-supplied-p nil :type boolean :read-only t)
+  (editor-tools-gen 0 :type integer :read-only t)
+  (kernel-tools-gen 0 :type integer :read-only t)
   (stream-job-id nil :type (or null integer))
   (decoder nil)
   (text-chunks '() :type list)
@@ -749,8 +752,10 @@ with `:ask'."
   (tool-policies '() :type list)
   (editor-tools '() :type list)
   (editor-tools-supplied-p nil :type boolean)
+  (editor-tools-gen 0 :type integer)
   (kernel-tools '() :type list)
   (kernel-tools-supplied-p nil :type boolean)
+  (kernel-tools-gen 0 :type integer)
   (experimental-plan nil :type boolean)
   (batch-editor-reads nil :type boolean)
   (viewport :visible :type (member :visible :hidden))
@@ -873,19 +878,33 @@ with `:ask'."
       *agent-default-kernel-tools*))
 
 (defun agent-actor-effective-editor-tools (actor &optional turn)
-  "Return ACTOR's effective editor tools, inheriting TURN overrides when ACTOR omits them."
-  (cond ((agent-actor-editor-tools-supplied-p actor)
+  "Return effective editor tools for ACTOR and optional TURN.
+Explicit TURN overrides take precedence over pre-existing session defaults,
+while mid-turn `agent-start' updates to ACTOR take precedence over TURN."
+  (cond ((and turn
+              (agent-actor-editor-tools-supplied-p actor)
+              (> (agent-actor-editor-tools-gen actor)
+                 (agent-turn-editor-tools-gen turn)))
          (agent-actor-editor-tools actor))
         ((and turn (agent-turn-editor-tools-supplied-p turn))
          (agent-turn-editor-tools turn))
+        ((agent-actor-editor-tools-supplied-p actor)
+         (agent-actor-editor-tools actor))
         (t *agent-default-editor-tools*)))
 
 (defun agent-actor-effective-kernel-tools (actor &optional turn)
-  "Return ACTOR's effective kernel tools, inheriting TURN overrides when ACTOR omits them."
-  (cond ((agent-actor-kernel-tools-supplied-p actor)
+  "Return effective kernel tools for ACTOR and optional TURN.
+Explicit TURN overrides take precedence over pre-existing session defaults,
+while mid-turn `agent-start' updates to ACTOR take precedence over TURN."
+  (cond ((and turn
+              (agent-actor-kernel-tools-supplied-p actor)
+              (> (agent-actor-kernel-tools-gen actor)
+                 (agent-turn-kernel-tools-gen turn)))
          (agent-actor-kernel-tools actor))
         ((and turn (agent-turn-kernel-tools-supplied-p turn))
          (agent-turn-kernel-tools turn))
+        ((agent-actor-kernel-tools-supplied-p actor)
+         (agent-actor-kernel-tools actor))
         (t *agent-default-kernel-tools*)))
 
 (defun agent-apply-config (actor config)
@@ -913,11 +932,13 @@ with `:ask'."
   (when (agent-plist-member-p config :editor-tools)
     (setf (agent-actor-editor-tools actor)
           (agent-normalize-tool-names (getf config :editor-tools))
-          (agent-actor-editor-tools-supplied-p actor) t))
+          (agent-actor-editor-tools-supplied-p actor) t)
+    (incf (agent-actor-editor-tools-gen actor)))
   (when (agent-plist-member-p config :kernel-tools)
     (setf (agent-actor-kernel-tools actor)
           (agent-normalize-tool-names (getf config :kernel-tools))
-          (agent-actor-kernel-tools-supplied-p actor) t))
+          (agent-actor-kernel-tools-supplied-p actor) t)
+    (incf (agent-actor-kernel-tools-gen actor)))
   (when (agent-plist-member-p config :experimental-plan)
     (setf (agent-actor-experimental-plan actor) (and (getf config :experimental-plan) t)))
   (when (agent-plist-member-p config :batch-editor-reads)

@@ -568,7 +568,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                  (old-approval (agent-call-approval call))
                                  (old-reasons (agent-call-reasons call)))
                             (multiple-value-bind (host approval reasons)
-                                (agent-classify-tool (agent-actor-tool-policies actor) (agent-call-name call))
+                                (agent-classify-tool (agent-actor-tool-policies actor) (agent-call-name call)
+                                                     :editor-tools (agent-actor-effective-editor-tools actor turn)
+                                                     :kernel-tools (agent-actor-effective-kernel-tools actor turn))
                               (let* ((eff-host (if (eq old-host :editor) :editor host))
                                      (eff-approval (cond ((or (eq old-approval :deny) (eq approval :deny)) :deny)
                                                          ((or (eq old-approval :ask) (eq approval :ask)) :ask)
@@ -795,7 +797,9 @@ When URGENT is nil and outbox is full, keep buffered text and retry on room hook
                                 (copy-seq (agent-actor-curl actor))
                                 (and (agent-actor-batch-editor-reads actor) t)
                                 editor-tools editor-tools-supplied
-                                kernel-tools kernel-tools-supplied)))
+                                kernel-tools kernel-tools-supplied
+                                (agent-actor-editor-tools-gen actor)
+                                (agent-actor-kernel-tools-gen actor))))
     (setf (agent-actor-turn actor) turn)
     (agent-emit-turn-event mgr actor (list :turn-id turn-id :step 1 :type :turn-started))
     (agent-start-http-step mgr actor)))

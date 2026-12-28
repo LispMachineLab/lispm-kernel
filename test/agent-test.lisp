@@ -972,27 +972,61 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
                       (res1 (first (getf (third ev1) :tool-results))))
                  (is (eq :editor (getf (third tr1) :host)))
                  (is (string= "from-editor" (getf res1 :result))))
-               ;; Turn 2: fresh session omits config tool lists and supplies them per-turn.
+               ;; Turn 2 on the SAME session overrides :editor-tools and :kernel-tools per-turn,
+               ;; so read_file executes autonomously on :kernel instead of inheriting Turn 1's :editor routing.
                (send kernel (message-string
-                             `(agent-start "s-turn-tools"
-                                           (:dialect :anthropic
-                                            :url ,(format nil "http://127.0.0.1:~D/v1/messages"
-                                                          (mock-http-server-port srv))
-                                            :root ,dir
-                                            :auto-continue nil
-                                            :tool-policies (:auto ("read_file"))))))
-               (send kernel (message-string
-                             '(agent-turn "s-turn-tools"
+                             '(agent-turn "s-custom-tools"
                                           (:turn-id "t2" :body "{}"
                                            :editor-tools ()
                                            :kernel-tools ("read_file")))))
                (let* ((done2 (await collector
                                     (lambda (ms)
-                                      (some (lambda (m) (turn-event-p m "s-turn-tools" :turn-done))
+                                      (some (lambda (m)
+                                              (and (turn-event-p m "s-custom-tools" :turn-done)
+                                                   (equal (getf (third m) :turn-id) "t2")))
                                             ms))))
-                      (ev2 (find-if (lambda (m) (turn-event-p m "s-turn-tools" :turn-done)) done2))
-                      (tr2 (find-if (lambda (m) (turn-event-p m "s-turn-tools" :tool-result)) done2))
+                      (ev2 (find-if (lambda (m)
+                                      (and (turn-event-p m "s-custom-tools" :turn-done)
+                                           (equal (getf (third m) :turn-id) "t2")))
+                                    done2))
+                      (tr2 (find-if (lambda (m)
+                                      (and (turn-event-p m "s-custom-tools" :tool-result)
+                                           (equal (getf (third m) :turn-id) "t2")))
+                                    done2))
                       (res2 (first (getf (third ev2) :tool-results))))
                  (is (eq :kernel (getf (third tr2) :host)))
                  (is (search "caller-configured-content" (getf res2 :result)))))
-          (stop-mock-http-server srv))))))
+          (stop-mock-http-server srv)))))
+  ;; 3) Wave reclassification preserves :kernel host for non-default custom kernel tools.
+  (with-kernel (kernel collector)
+    (let* ((mgr (lispm-kernel::%make-agent-manager kernel (lispm-kernel/csp:make-mbox)))
+           (actor (lispm-kernel::agent-ensure-actor
+                   mgr "s-wave-custom"
+                   '(:editor-tools ()
+                     :kernel-tools ("custom_kernel_tool")
+                     :tool-policies (:ask ("custom_kernel_tool")))))
+           (turn (lispm-kernel::make-agent-turn
+                  "t-wave" "http://127.0.0.1/v1/messages" '() 4 nil "{}" '()
+                  "." '() nil '(:ask ("custom_kernel_tool")) :anthropic "curl" nil
+                  '() t '("custom_kernel_tool") t
+                  (lispm-kernel::agent-actor-editor-tools-gen actor)
+                  (lispm-kernel::agent-actor-kernel-tools-gen actor)))
+           (call (lispm-kernel::make-agent-call
+                  "c-custom" "c-custom" "custom_kernel_tool" "{}" :kernel :ask)))
+      (setf (lispm-kernel::agent-actor-turn actor) turn
+            (lispm-kernel::agent-turn-calls turn) (list call)
+            (lispm-kernel::agent-turn-pending-waves turn) (list (list (cons call nil))))
+      (lispm-kernel::agent-launch-next-wave mgr actor)
+      (is (eq :kernel (lispm-kernel::agent-call-host call)))
+      (is (eq :awaiting-approval (lispm-kernel::agent-call-status call)))
+      (let ((msgs (await collector
+                         (lambda (ms)
+                           (some (lambda (m)
+                                   (and (eq (first m) :approval-request)
+                                        (equal (second m) "s-wave-custom")))
+                                 ms)))))
+        (is (some (lambda (m)
+                    (and (eq (first m) :approval-request)
+                         (equal (second m) "s-wave-custom")
+                         (equal (fourth m) "custom_kernel_tool")))
+                  msgs))))))
