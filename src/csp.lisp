@@ -32,10 +32,12 @@
 ;;; SBCL's mailbox wraps its CAS queue in a semaphore whose signal and
 ;;; receive paths take a mutex. Use the queue directly. A sleeping receive
 ;;; publishes its own one-word flag before rechecking the queue. A send
-;;; enqueues first, then marks and wakes each published flag. The OS compares
-;;; the word to zero when parking, so a wake racing that transition cannot
-;;; disappear. Separate flags avoid a wrapping mailbox-wide sequence number
-;;; and prevent one timed-out receive from consuming another's wakeup.
+;;; enqueues first, then claims and wakes a single unmarked waiter via CAS
+;;; (while exiting receivers relay a wakeup if messages remain). The OS
+;;; compares the word to zero when parking, so a wake racing that
+;;; transition cannot disappear. Separate flags avoid a wrapping
+;;; mailbox-wide sequence number and prevent one timed-out receive from
+;;; consuming another's wakeup.
 ;;;
 ;;; SBCL's own futex ABI maps to futex on Linux and ulock on current macOS.
 ;;; It is not an external library or a stable SBCL API. On builds that lack
@@ -91,6 +93,10 @@
   "Create an unbounded FIFO CSP mailbox named NAME."
   (%make-mbox (sb-concurrency:make-queue :name name) (native-mbox-wakeup-p)))
 
+(defun mbox-empty-p (mbox)
+  "Return true when MBOX holds no published messages."
+  (sb-concurrency:queue-empty-p (mbox-queue mbox)))
+
 (defun add-mbox-waiter (mbox waiter)
   (loop for old = (mbox-waiters mbox)
         when (eq old (sb-ext:compare-and-swap (mbox-waiters mbox)
@@ -103,14 +109,22 @@
                                                old (remove waiter old :test #'eq :count 1)))
           do (return)))
 
-(defun wake-mbox-waiter (waiter)
+(defun try-wake-mbox-waiter (waiter)
+  "Atomically claim WAITER (0 -> 1) and wake it if this call won the transition.
+Return true when WAITER was claimed and woken, nil when already marked."
   (declare (type mbox-waiter waiter))
-  (sb-sys:with-pinned-objects (waiter)
-    (setf (aref waiter 0) 1)
-    ;; Publish the mark before entering the kernel. Always wake even when
-    ;; another sender might already have marked this waiter but not woken it.
-    (sb-thread:barrier (:memory))
-    (%mbox-futex-wake (sb-sys:vector-sap waiter) 1)))
+  (when (zerop (sb-ext:compare-and-swap (aref waiter 0) 0 1))
+    (sb-sys:with-pinned-objects (waiter)
+      ;; Publish the mark before entering the kernel.
+      (sb-thread:barrier (:memory))
+      (%mbox-futex-wake (sb-sys:vector-sap waiter) 1))
+    t))
+
+(defun wake-one-mbox-waiter (mbox)
+  "Wake at most one unmarked waiter currently registered on MBOX."
+  (dolist (waiter (mbox-waiters mbox))
+    (when (try-wake-mbox-waiter waiter)
+      (return t))))
 
 (defun mbox-send (mbox message)
   "Publish MESSAGE to MBOX without a mailbox mutex or waiting for a receiver."
@@ -120,8 +134,7 @@
     (sb-ext:atomic-incf (mbox-count mbox))
     (sb-concurrency:enqueue message (mbox-queue mbox))
     (sb-thread:barrier (:memory))
-    (dolist (waiter (mbox-waiters mbox))
-      (wake-mbox-waiter waiter)))
+    (wake-one-mbox-waiter mbox))
   message)
 
 (defun mbox-try-recv (mbox)
@@ -165,7 +178,14 @@
                            (sb-sys:with-interrupts
                              (%mbox-futex-wait (sb-sys:vector-sap waiter) 0
                                                (or seconds -1) (or microseconds 0))))))))
-              (remove-mbox-waiter mbox waiter))))
+              (setf (aref waiter 0) 1)
+              (remove-mbox-waiter mbox waiter)
+              ;; Relay a wakeup if messages remain (for example, when this
+              ;; waiter was claimed by a sender but exited on timeout,
+              ;; deadline, or interrupt, or a second message arrived).
+              (sb-thread:barrier (:memory))
+              (unless (mbox-empty-p mbox)
+                (wake-one-mbox-waiter mbox)))))
         ;; Old or differently configured SBCL builds may not expose the OS
         ;; wait ABI. Do not fall back to SBCL's mutex-backed mailbox.
         (loop for delay = 1/1000 then (min 1/100 (* 2 delay))
@@ -187,10 +207,6 @@
                  (push message messages)))
       (nreverse messages))))
 
-(defun mbox-empty-p (mbox)
-  "Return true when MBOX holds no published messages."
-  (sb-concurrency:queue-empty-p (mbox-queue mbox)))
-
 ;;;; Broadcast cancellation tokens
 
 ;;; Invariant: once `hooks' transitions to `:cancelled', `gate' is open and
@@ -204,7 +220,8 @@
 (declaim (inline cancelled-p)
          (ftype (function (cancel-token) boolean) cancelled-p cancel!)
          (ftype (function (cancel-token &key (:timeout (or null real))) boolean) await-cancel)
-         (ftype (function (cancel-token function) boolean) register-cancel-hook))
+         (ftype (function (cancel-token function) boolean)
+                register-cancel-hook unregister-cancel-hook))
 
 (defun cancelled-p (token)
   "Return true when TOKEN has been cancelled."
@@ -236,6 +253,7 @@ Return true when TOKEN was cancelled, nil on timeout."
   "Register zero-argument CALLBACK to run when TOKEN is cancelled.
 If TOKEN is already cancelled, invoke CALLBACK immediately and return nil;
 otherwise return true."
+  (check-type callback function)
   (loop
     (let ((old (cancel-token-hooks token)))
       (when (eq old :cancelled)
@@ -243,6 +261,20 @@ otherwise return true."
           (serious-condition () nil))
         (return nil))
       (let ((next (cons callback old)))
+        (when (eq old (sb-ext:compare-and-swap (cancel-token-hooks token) old next))
+          (return t))))))
+
+(defun unregister-cancel-hook (token callback)
+  "Remove one registration of CALLBACK from TOKEN if not yet cancelled.
+Return true when CALLBACK was found and removed, nil otherwise."
+  (check-type callback function)
+  (loop
+    (let ((old (cancel-token-hooks token)))
+      (when (eq old :cancelled)
+        (return nil))
+      (unless (member callback old :test #'eq)
+        (return nil))
+      (let ((next (remove callback old :test #'eq :count 1)))
         (when (eq old (sb-ext:compare-and-swap (cancel-token-hooks token) old next))
           (return t))))))
 
@@ -268,7 +300,8 @@ respect a byte credit budget and wake individually on cancellation."
   (closed nil :type boolean))
 
 (declaim (ftype (function (credit-sink) boolean) credit-sink-closed-p)
-         (ftype (function (credit-sink function) boolean) credit-sink-register-room-hook)
+         (ftype (function (credit-sink function) boolean)
+                credit-sink-register-room-hook credit-sink-unregister-room-hook)
          (ftype (function (credit-sink string) boolean) credit-sink-put-control)
          (ftype (function (credit-sink string &key (:token (or null cancel-token))
                                                    (:limit (or null (integer 0))))
@@ -302,6 +335,18 @@ Invoke HOOK immediately and return nil when SINK is already closed."
           (handler-case (funcall hook)
             (serious-condition () nil)))
         (return t)))))
+
+(defun credit-sink-unregister-room-hook (sink hook)
+  "Remove one registration of HOOK from SINK's room hooks.
+Return true when HOOK was found and removed, nil otherwise."
+  (check-type hook function)
+  (loop
+    (let ((old (credit-sink-room-hooks sink)))
+      (unless (member hook old :test #'eq)
+        (return nil))
+      (let ((next (remove hook old :test #'eq :count 1)))
+        (when (eq old (sb-ext:compare-and-swap (credit-sink-room-hooks sink) old next))
+          (return t))))))
 
 (defun update-peak-waiting (sink current)
   "Monotonically raise SINK's peak queued byte count to at least CURRENT."
@@ -394,45 +439,46 @@ exhausted, `:cancelled' when TOKEN fired, or `:closed' when SINK is closed."
 
 (defun credit-sink-put-chunk (sink string &key token limit)
   "Send chunk STRING to SINK, waiting when queued chunks exceed LIMIT.
-When TOKEN is cancelled while waiting, nothing is queued and nil is returned."
+Return true when STRING is queued, or nil when TOKEN is cancelled or SINK is closed."
   (let ((bytes (length string))
         (effective-limit (max 0 (or limit (credit-sink-limit sink))))
         (active-gate nil)
-        (hook-registered nil))
+        (cancel-hook nil))
     (unwind-protect
          (loop
            (when (and token (cancelled-p token))
              (return nil))
-           (when (or (credit-sink-closed sink)
-                     (try-acquire-credit sink bytes effective-limit))
-             (when (and token (cancelled-p token))
-               (unless (credit-sink-closed sink)
-                 (sb-ext:atomic-decf (credit-sink-waiting sink) bytes)
-                 (wake-room-waiters sink))
+           (when (credit-sink-closed sink)
+             (return nil))
+           (when (try-acquire-credit sink bytes effective-limit)
+             (when (or (and token (cancelled-p token))
+                       (credit-sink-closed sink))
+               (release-chunk-credit sink bytes nil)
                (return nil))
-             (unless (credit-sink-closed sink)
-               (mbox-send (credit-sink-wire sink) (cons string bytes)))
+             (mbox-send (credit-sink-wire sink) (cons string bytes))
              (return t))
            (let ((gate (sb-concurrency:make-gate :name "chunk-credit" :open nil)))
              (setf active-gate gate)
-             (when (and token (not hook-registered))
-               (setf hook-registered t)
-               (register-cancel-hook
-                token
-                (lambda ()
-                  (let ((current active-gate))
-                    (when current
-                      (sb-concurrency:open-gate current))))))
+             (when (and token (not cancel-hook))
+               (let ((hook (lambda ()
+                             (let ((current active-gate))
+                               (when current
+                                 (sb-concurrency:open-gate current))))))
+                 (setf cancel-hook hook)
+                 (unless (register-cancel-hook token hook)
+                   (setf cancel-hook nil))))
              (when (and token (cancelled-p token))
                (sb-concurrency:open-gate gate))
              (sb-concurrency:enqueue gate (credit-sink-room-waiters sink))
-             ;; Re-check after enqueue so a concurrent drain cannot miss this gate.
+             ;; Re-check after enqueue so a concurrent drain or close cannot miss this gate.
              (unless (or (and token (cancelled-p token))
                          (credit-sink-closed sink)
                          (let ((cur (credit-sink-waiting sink)))
                            (or (zerop cur) (<= (+ cur bytes) effective-limit))))
                (sb-concurrency:wait-on-gate gate :timeout 0.05))))
-      (setf active-gate nil))))
+      (setf active-gate nil)
+      (when (and token cancel-hook)
+        (unregister-cancel-hook token cancel-hook)))))
 
 (defun release-entry-credits (sink entries)
   "Credit back global and per-stream byte budgets for drained ENTRIES in SINK."

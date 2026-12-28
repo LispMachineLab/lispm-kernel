@@ -339,3 +339,128 @@
     (is (eq :closed (lispm-kernel/csp:credit-sink-try-put-chunk sink "after" :stream-credit sc1)))
     (is (null (lispm-kernel/csp:credit-sink-take sink)))))
 
+(deftest csp-cancel-token-unregister-hook ()
+  (let* ((token (lispm-kernel/csp:make-cancel-token :name "unregister-cancel"))
+         (fired '())
+         (h1 (lambda () (push :h1 fired)))
+         (h2 (lambda () (push :h2 fired))))
+    (is (lispm-kernel/csp:register-cancel-hook token h1))
+    (is (lispm-kernel/csp:register-cancel-hook token h2))
+    (is (lispm-kernel/csp:unregister-cancel-hook token h1))
+    ;; Idempotent second unregister returns nil.
+    (is (not (lispm-kernel/csp:unregister-cancel-hook token h1)))
+    (is (lispm-kernel/csp:cancel! token))
+    (is (equal '(:h2) fired))
+    ;; Unregistering after cancellation is a harmless no-op returning nil.
+    (is (not (lispm-kernel/csp:unregister-cancel-hook token h2)))))
+
+(deftest csp-credit-sink-repeated-backpressure-unregisters-cancel-hooks ()
+  (let ((sink (lispm-kernel/csp:make-credit-sink :limit 4))
+        (token (lispm-kernel/csp:make-cancel-token :name "repeated-bp")))
+    (dotimes (i 25)
+      ;; Fill the 4-byte budget so the next put-chunk must block and register a cancel hook.
+      (is (lispm-kernel/csp:credit-sink-put-chunk sink "0123" :token token :limit 4))
+      (let ((sender (sb-thread:make-thread
+                     (lambda ()
+                       (lispm-kernel/csp:credit-sink-put-chunk
+                        sink (format nil "m~3,'0D" i) :token token :limit 4)))))
+        ;; Wait until the blocked sender has installed its temporary cancel hook.
+        (is (sb-ext:wait-for (= 1 (length (lispm-kernel/csp::cancel-token-hooks token)))
+                             :timeout 2))
+        ;; Drain the first chunk to free credit and unblock the sender.
+        (is (equal '("0123") (lispm-kernel/csp:credit-sink-take sink)))
+        (is (eq t (sb-thread:join-thread sender :default :hung :timeout 2)))
+        ;; Drain the unblocked chunk so the next cycle starts empty.
+        (is (equal (list (format nil "m~3,'0D" i)) (lispm-kernel/csp:credit-sink-take sink)))
+        ;; Temporary cancel hook must be unregistered after every cycle.
+        (is (null (lispm-kernel/csp::cancel-token-hooks token)))))
+    ;; Non-local exit via deadline while blocked must also clean up the hook.
+    (is (lispm-kernel/csp:credit-sink-put-chunk sink "0123" :token token :limit 4))
+    (signals sb-sys:deadline-timeout
+      (sb-sys:with-deadline (:seconds 0.03)
+        (lispm-kernel/csp:credit-sink-put-chunk sink "deadline" :token token :limit 4)))
+    (is (null (lispm-kernel/csp::cancel-token-hooks token)))
+    (is (equal '("0123") (lispm-kernel/csp:credit-sink-take sink)))
+    (lispm-kernel/csp:credit-sink-close sink)
+    (is (null (lispm-kernel/csp:credit-sink-take sink)))))
+
+(deftest csp-credit-sink-concurrent-close-releases-credit ()
+  ;; Blocked sender wakes on close, returns nil, and leaves waiting credit at 0 after drain.
+  (let ((sink (lispm-kernel/csp:make-credit-sink :limit 4))
+        (token (lispm-kernel/csp:make-cancel-token :name "close-wait")))
+    (is (lispm-kernel/csp:credit-sink-put-chunk sink "0123" :token token :limit 4))
+    (let ((sender (sb-thread:make-thread
+                   (lambda ()
+                     (lispm-kernel/csp:credit-sink-put-chunk sink "wait" :token token :limit 4)))))
+      (is (sb-ext:wait-for (= 1 (length (lispm-kernel/csp::cancel-token-hooks token)))
+                           :timeout 2))
+      (lispm-kernel/csp:credit-sink-close sink)
+      (is (null (sb-thread:join-thread sender :default :hung :timeout 2)))
+      (is (null (lispm-kernel/csp::cancel-token-hooks token))))
+    (is (equal '("0123") (lispm-kernel/csp:credit-sink-take sink)))
+    (is (null (lispm-kernel/csp:credit-sink-take sink)))
+    (is (= 0 (lispm-kernel/csp:credit-sink-waiting sink))))
+  ;; Stress the try-acquire-credit / credit-sink-close race directly.
+  (dotimes (_ 200)
+    (let ((sink (lispm-kernel/csp:make-credit-sink :limit 16)))
+      (let ((producer (sb-thread:make-thread
+                       (lambda ()
+                         (lispm-kernel/csp:credit-sink-put-chunk sink "01234567" :limit 16))))
+            (closer (sb-thread:make-thread
+                     (lambda ()
+                       (lispm-kernel/csp:credit-sink-close sink)))))
+        (sb-thread:join-thread producer :default :hung :timeout 2)
+        (sb-thread:join-thread closer :default :hung :timeout 2))
+      (loop while (lispm-kernel/csp:credit-sink-take sink))
+      (is (= 0 (lispm-kernel/csp:credit-sink-waiting sink))))))
+
+(deftest csp-credit-sink-unregister-room-hook ()
+  (let* ((sink (lispm-kernel/csp:make-credit-sink :limit 10))
+         (fired '())
+         (h1 (lambda () (push :h1 fired)))
+         (h2 (lambda () (push :h2 fired))))
+    (is (lispm-kernel/csp:credit-sink-register-room-hook sink h1))
+    (is (lispm-kernel/csp:credit-sink-register-room-hook sink h2))
+    (is (lispm-kernel/csp:credit-sink-unregister-room-hook sink h1))
+    (is (not (lispm-kernel/csp:credit-sink-unregister-room-hook sink h1)))
+    (is (eq :sent (lispm-kernel/csp:credit-sink-try-put-chunk sink "12345")))
+    (is (equal '("12345") (lispm-kernel/csp:credit-sink-take sink)))
+    (is (equal '(:h2) fired))
+    (is (lispm-kernel/csp:credit-sink-unregister-room-hook sink h2))
+    (is (null (lispm-kernel/csp::credit-sink-room-hooks sink)))
+    (lispm-kernel/csp:credit-sink-close sink)
+    (is (null (lispm-kernel/csp:credit-sink-take sink)))))
+
+(deftest csp-mbox-single-send-wakes-single-waiter ()
+  (let ((mb (lispm-kernel/csp:make-mbox :name "single-wake")))
+    (when (lispm-kernel/csp::mbox-native-p mb)
+      ;; 1. Verify each mbox-send marks at most one unmarked waiter (no thundering herd).
+      (let ((waiters (loop repeat 4
+                           collect (make-array 1 :element-type '(unsigned-byte 32)
+                                                 :initial-element 0))))
+        (unwind-protect
+             (progn
+               (dolist (w waiters)
+                 (lispm-kernel/csp::add-mbox-waiter mb w))
+               (lispm-kernel/csp:mbox-send mb :m1)
+               (is (= 1 (count 1 waiters :key (lambda (w) (aref w 0)))))
+               (lispm-kernel/csp:mbox-send mb :m2)
+               (is (= 2 (count 1 waiters :key (lambda (w) (aref w 0)))))
+               (is (equal '(:m1 :m2) (lispm-kernel/csp:mbox-drain mb))))
+          (dolist (w waiters)
+            (lispm-kernel/csp::remove-mbox-waiter mb w))))
+      ;; 2. Verify parked receivers still drain cleanly when one exits on timeout/deadline.
+      (let* ((short (sb-thread:make-thread
+                     (lambda ()
+                       (multiple-value-list (lispm-kernel/csp:mbox-recv mb :timeout 0.02)))))
+             (long (sb-thread:make-thread
+                    (lambda ()
+                      (multiple-value-list (lispm-kernel/csp:mbox-recv mb :timeout 3))))))
+        (is (sb-ext:wait-for (= 2 (length (lispm-kernel/csp::mbox-waiters mb))) :timeout 2))
+        (is (equal '(nil nil) (sb-thread:join-thread short :timeout 2 :default :timeout)))
+        (lispm-kernel/csp:mbox-send mb :after-short-timeout)
+        (is (equal '(:after-short-timeout t)
+                   (sb-thread:join-thread long :timeout 3 :default :timeout)))
+        (is (null (lispm-kernel/csp::mbox-waiters mb)))
+        (is (lispm-kernel/csp:mbox-empty-p mb))))))
+
