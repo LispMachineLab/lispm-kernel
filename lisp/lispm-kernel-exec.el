@@ -61,7 +61,7 @@
 Nil lets it run for ever."
   :type '(choice (const :tag "Never" nil) integer) :group 'lispm-kernel)
 
-(defvar lispm-kernel-exec-runtime-function #'lispm-kernel-exec--sessions-runtime
+(defvar lispm-kernel-exec-runtime-function #'lispm-kernel-exec-sessions-runtime
   "Function returning the runtime whose kernel runs programs, or nil for none.")
 
 (defconst lispm-kernel-exec--owner 4
@@ -104,7 +104,7 @@ unchanged, named keys allocate a stable ID starting from
            unless (eq key :owner)
            append (list key val)))
 
-(defun lispm-kernel-exec--sessions-runtime (&optional directory)
+(defun lispm-kernel-exec-sessions-runtime (&optional directory)
   "Return the agents' kernel for DIRECTORY in `lispm-kernel-sessions-mode'."
   (and (bound-and-true-p lispm-kernel-sessions-mode)
        (fboundp 'lispm-kernel-desktop-runtime)
@@ -114,14 +114,13 @@ unchanged, named keys allocate a stable ID starting from
           (and (not (and directory (file-remote-p directory)))
                (lispm-kernel-desktop-runtime))))))
 
+(defalias 'lispm-kernel-exec--sessions-runtime #'lispm-kernel-exec-sessions-runtime)
+
 (defun lispm-kernel-exec-runtime (&optional job directory)
   "Return a live runtime for DIRECTORY whose kernel knows JOB, or nil.
-Public entry point for external callers (such as `lispm-agent') so they do
-not depend on internal `lispm-kernel-exec--' symbols."
-  (lispm-kernel-exec--runtime job directory))
-
-(defun lispm-kernel-exec--runtime (&optional job directory)
-  "Return a runtime for DIRECTORY whose kernel runs and knows JOB, or nil."
+Public entry point for external callers (such as `lispm-agent' and
+`lispm-desktop') so they do not depend on internal `lispm-kernel-exec--'
+symbols."
   (when-let* ((runtime (and lispm-kernel-exec-runtime-function
                             (condition-case nil
                                 (funcall lispm-kernel-exec-runtime-function directory)
@@ -132,10 +131,13 @@ not depend on internal `lispm-kernel-exec--' symbols."
          (memq (or job :exec) (plist-get (lispm-kernel-runtime-hello runtime) :jobs))
          runtime)))
 
-(defun lispm-kernel-exec--environment (directory)
-  "Return the environment Emacs gives a program it runs in DIRECTORY:
-`process-environment', an entry before another of its name hiding it, a
-name alone removing it, and PWD, DIRECTORY."
+(defalias 'lispm-kernel-exec--runtime #'lispm-kernel-exec-runtime)
+
+(defun lispm-kernel-exec-environment (directory)
+  "Return the environment Emacs gives a program it runs in DIRECTORY.
+Normalizes `process-environment' so an earlier entry hides later entries of
+the same name, a bare name without `=' removes it, and `PWD' is set to
+DIRECTORY."
   (let ((seen (make-hash-table :test #'equal))
         (entries (list (concat "PWD=" (directory-file-name directory)))))
     (puthash "PWD" t seen)
@@ -147,14 +149,18 @@ name alone removing it, and PWD, DIRECTORY."
           (when equals (push entry entries)))))
     (nreverse entries)))
 
+(defalias 'lispm-kernel-exec--environment #'lispm-kernel-exec-environment)
+
 (defconst lispm-kernel-exec--host-variables
   '("PATH" "HOME" "USER" "LOGNAME" "SHELL" "TMPDIR" "PWD" "OLDPWD" "SHLVL" "_"
     "COMSPEC" "SYSTEMROOT" "USERPROFILE" "APPDATA" "LOCALAPPDATA"
     "TEMP" "TMP" "PATHEXT" "WINDIR")
   "Environment variables owned by the host running the kernel.")
 
-(defun lispm-kernel-exec--remote-environment (local-directory)
-  "Return environment overrides for a remote kernel in LOCAL-DIRECTORY."
+(defun lispm-kernel-exec-remote-environment (local-directory)
+  "Return environment overrides for a remote kernel in LOCAL-DIRECTORY.
+Host-owned variables such as `PATH' and `HOME' are omitted so the remote
+host's environment is preserved, while `PWD' is set to LOCAL-DIRECTORY."
   (let ((seen (make-hash-table :test #'equal))
         (entries (list (concat "PWD=" (directory-file-name local-directory)))))
     (dolist (name lispm-kernel-exec--host-variables)
@@ -167,10 +173,14 @@ name alone removing it, and PWD, DIRECTORY."
           (when equals (push entry entries)))))
     (nreverse entries)))
 
-(defun lispm-kernel-exec--call (callback &rest arguments)
-  "Call CALLBACK with ARGUMENTS, saying what error it signals."
+(defalias 'lispm-kernel-exec--remote-environment #'lispm-kernel-exec-remote-environment)
+
+(defun lispm-kernel-exec-call (callback &rest arguments)
+  "Call CALLBACK with ARGUMENTS, demoting any signaled error."
   (with-demoted-errors "lispm-kernel-exec: %S"
     (apply callback arguments)))
+
+(defalias 'lispm-kernel-exec--call #'lispm-kernel-exec-call)
 
 ;;;; In Emacs
 
@@ -195,7 +205,7 @@ CALLBACK, ARGS, INPUT, TIMEOUT, ON-OUTPUT and COMBINE-ERROR are as
                                  (with-current-buffer (process-buffer proc)
                                    (goto-char (point-max))
                                    (insert chunk)))
-                               (lispm-kernel-exec--call on-output chunk)))
+                               (lispm-kernel-exec-call on-output chunk)))
                 :sentinel
                 (lambda (process _event)
                   (when (and (not (process-live-p process)) (buffer-live-p output))
@@ -213,7 +223,7 @@ CALLBACK, ARGS, INPUT, TIMEOUT, ON-OUTPUT and COMBINE-ERROR are as
                           (said (if errors (with-current-buffer errors (buffer-string)) "")))
                       (kill-buffer output)
                       (when errors (kill-buffer errors))
-                      (lispm-kernel-exec--call callback exit printed said)))))))
+                      (lispm-kernel-exec-call callback exit printed said)))))))
           (when timeout
             (setq timer
                   (run-at-time timeout nil
@@ -233,25 +243,29 @@ CALLBACK, ARGS, INPUT, TIMEOUT, ON-OUTPUT and COMBINE-ERROR are as
              (kill-buffer output)
              (when errors (kill-buffer errors))
              ;; Never before the caller has its answer back.
-             (run-at-time 0 nil #'lispm-kernel-exec--call callback (error-message-string err) "" "")))
+             (run-at-time 0 nil #'lispm-kernel-exec-call callback (error-message-string err) "" "")))
     nil))
 
 ;;;; In the kernel
 
-(defun lispm-kernel-exec--finish (program callback status value output)
-  "Pass final outcome STATUS and VALUE of PROGRAM with OUTPUT to CALLBACK."
+(defun lispm-kernel-exec-finish (program callback status value output)
+  "Pass final outcome STATUS and VALUE of PROGRAM with OUTPUT to CALLBACK.
+Translates kernel job settlement forms (`success', `failed', or other
+statuses) into the `(EXIT-OR-ERROR STDOUT STDERR)' callback contract."
   (pcase (cons status value)
     (`(success . (:exit ,code :stderr ,said))
-     (lispm-kernel-exec--call callback code output said))
+     (lispm-kernel-exec-call callback code output said))
     (`(success . (:signal ,signal :stderr ,said))
-     (lispm-kernel-exec--call callback (format "%s ended by signal %s" program signal) output said))
+     (lispm-kernel-exec-call callback (format "%s ended by signal %s" program signal) output said))
     (`(failed . ,why)
-     (lispm-kernel-exec--call callback (format "%s" why) output ""))
-    (_ (lispm-kernel-exec--call callback (format "%s: %s" program (if value (list status value) status))
-                                output ""))))
+     (lispm-kernel-exec-call callback (format "%s" why) output ""))
+    (_ (lispm-kernel-exec-call callback (format "%s: %s" program (if value (list status value) status))
+                               output ""))))
 
-(cl-defun lispm-kernel-exec--submit (program args callback fallback
-                                     &key input timeout on-output combine-error owner)
+(defalias 'lispm-kernel-exec--finish #'lispm-kernel-exec-finish)
+
+(cl-defun lispm-kernel-exec-submit (program args callback fallback
+                                    &key input timeout on-output combine-error owner)
   "Submit PROGRAM with ARGS to the kernel and invoke CALLBACK when it ends.
 Return a zero-argument cancellation function when accepted, or nil when no
 eligible kernel runs or PROGRAM is missing.  INPUT, TIMEOUT, ON-OUTPUT and
@@ -260,7 +274,7 @@ OWNER identifies the submitting agent or session for admission quota
 isolation.  When rejected for capacity, delegate to FALLBACK."
   (let* ((directory (expand-file-name default-directory))
          (remote (file-remote-p directory))
-         (runtime (lispm-kernel-exec--runtime :exec directory))
+         (runtime (lispm-kernel-exec-runtime :exec directory))
          (local-cwd (and runtime (directory-file-name (lispm-kernel-local-path directory))))
          (local-program (and runtime (stringp program)
                              (or (not (file-remote-p program))
@@ -291,8 +305,8 @@ isolation.  When rejected for capacity, delegate to FALLBACK."
                      runtime 'exec
                      (list :program file :args args :cwd local-cwd
                            :env (if remote
-                                    (lispm-kernel-exec--remote-environment local-cwd)
-                                  (lispm-kernel-exec--environment directory))
+                                    (lispm-kernel-exec-remote-environment local-cwd)
+                                  (lispm-kernel-exec-environment directory))
                            :env-inherit (and remote t)
                            :search search
                            :stdin input
@@ -308,7 +322,7 @@ isolation.  When rejected for capacity, delegate to FALLBACK."
                            ('chunk
                             (push value chunks)
                             (when on-output
-                              (lispm-kernel-exec--call on-output value)))
+                              (lispm-kernel-exec-call on-output value)))
                            ('rejected
                             (let ((default-directory directory)
                                   (process-environment environment)
@@ -318,13 +332,15 @@ isolation.  When rejected for capacity, delegate to FALLBACK."
                               (when timeout (setq keys (plist-put keys :timeout timeout)))
                               (when input (setq keys (plist-put keys :input input)))
                               (apply fallback program args callback keys)))
-                           (_ (lispm-kernel-exec--finish program callback kind value
-                                                         (apply #'concat (nreverse chunks)))))))))
+                           (_ (lispm-kernel-exec-finish program callback kind value
+                                                        (apply #'concat (nreverse chunks)))))))))
               (lambda ()
                 (setq aborted t)
                 (lispm-kernel-cancel runtime id)))
           ;; The kernel went away meanwhile, or ARGS cannot go to it.
           (error nil))))))
+
+(defalias 'lispm-kernel-exec--submit #'lispm-kernel-exec-submit)
 
 ;;;###autoload
 (cl-defun lispm-kernel-exec (program args callback &key input timeout on-output combine-error owner)
@@ -342,10 +358,10 @@ Where no kernel knowing the `exec' job runs, see
 is not on this computer, Emacs runs it via `lispm-kernel-exec-locally'.
 The kernel stops a program running past TIMEOUT (by default
 `lispm-kernel-exec-timeout')."
-  (unless (lispm-kernel-exec--submit program args callback #'lispm-kernel-exec-locally
-                                     :input input :timeout timeout
-                                     :on-output on-output :combine-error combine-error
-                                     :owner owner)
+  (unless (lispm-kernel-exec-submit program args callback #'lispm-kernel-exec-locally
+                                    :input input :timeout timeout
+                                    :on-output on-output :combine-error combine-error
+                                    :owner owner)
     (lispm-kernel-exec-locally program args callback
                                :input input :timeout timeout
                                :on-output on-output :combine-error combine-error))
@@ -361,7 +377,7 @@ is empty).  OWNER scopes kernel admission quotas per agent or session.
 When the kernel rejects the request for capacity and FALLBACK is given,
 call FALLBACK with no arguments.  Return a zero-argument cancellation
 function when the kernel took the request, or nil when it cannot."
-  (when-let* ((runtime (lispm-kernel-exec--runtime :http-stream)))
+  (when-let* ((runtime (lispm-kernel-exec-runtime :http-stream)))
     (let ((chunks nil)
           (aborted nil)
           (fallback-proc nil)
@@ -374,7 +390,7 @@ function when the kernel took the request, or nil when it cannot."
                    (list :url url :headers headers :body body
                          :curl (or (and curl (executable-find curl)) curl "curl")
                          :speed-time 600
-                         :env (lispm-kernel-exec--environment
+                         :env (lispm-kernel-exec-environment
                                (if (file-remote-p default-directory)
                                    temporary-file-directory
                                  (expand-file-name default-directory))))
@@ -387,20 +403,20 @@ function when the kernel took the request, or nil when it cannot."
                          ('chunk
                           (push value chunks)
                           (when on-chunk
-                            (lispm-kernel-exec--call on-chunk value)))
+                            (lispm-kernel-exec-call on-chunk value)))
                          ((and 'rejected (guard fallback))
                           (setq fallback-proc (funcall fallback)))
                          ('success
                           (let ((output (apply #'concat (nreverse chunks)))
                                 (stderr (plist-get value :stderr)))
-                            (lispm-kernel-exec--call
+                            (lispm-kernel-exec-call
                              on-finish
                              (if (and (string-empty-p output) (stringp stderr))
                                  stderr
                                output))))
                          (_
                           (let ((output (apply #'concat (nreverse chunks))))
-                            (lispm-kernel-exec--call
+                            (lispm-kernel-exec-call
                              on-finish
                              (if (string-empty-p output)
                                  (format "http-stream %s: %s" kind (or value ""))
@@ -439,7 +455,7 @@ function when the kernel took the request, or nil when it cannot."
   (when (and (consp files) (stringp (car files)))
     (let ((host (file-remote-p (car files))))
       (when-let* (((cl-every (lambda (f) (and (stringp f) (equal (file-remote-p f) host))) files))
-                  (runtime (lispm-kernel-exec--runtime :search-files (car files))))
+                  (runtime (lispm-kernel-exec-runtime :search-files (car files))))
         (let ((aborted nil)
               (local-files (mapcar #'lispm-kernel-local-path files))
               (local-open (mapcar #'lispm-kernel-local-path
@@ -467,9 +483,9 @@ function when the kernel took the request, or nil when it cannot."
                          (unless aborted
                            (pcase kind
                              ('chunk nil)
-                             ('success (lispm-kernel-exec--call
+                             ('success (lispm-kernel-exec-call
                                         callback (lispm-kernel-exec--search-result runtime value)))
-                             (_ (lispm-kernel-exec--call callback (list :error (or value kind)))))))))
+                             (_ (lispm-kernel-exec-call callback (list :error (or value kind)))))))))
                 (lambda ()
                   (setq aborted t)
                   (lispm-kernel-cancel runtime id)))
@@ -491,7 +507,7 @@ ON-DELTA receives (KIND VALUE) with KIND one of `text', `thinking', `tool',
 or `tool-input'.  ON-DONE receives the canonical kernel result plist once.
 COALESCE defaults to t.  FALLBACK and OWNER behave as in
 `lispm-kernel-http-stream'.  Return a cancellation function or nil."
-  (when-let* ((runtime (lispm-kernel-exec--runtime :llm-stream)))
+  (when-let* ((runtime (lispm-kernel-exec-runtime :llm-stream)))
     (let ((aborted nil)
           (fallback-proc nil)
           id)
@@ -507,7 +523,7 @@ COALESCE defaults to t.  FALLBACK and OWNER behave as in
                          :curl (or (and curl (executable-find curl)) curl "curl")
                          :speed-time 600
                          :coalesce (if (null coalesce) nil t)
-                         :env (lispm-kernel-exec--environment
+                         :env (lispm-kernel-exec-environment
                                (if (file-remote-p default-directory)
                                    temporary-file-directory
                                  (expand-file-name default-directory))))
@@ -519,17 +535,17 @@ COALESCE defaults to t.  FALLBACK and OWNER behave as in
                        (pcase kind
                          ('chunk
                           (when (and on-delta (consp value) (eq (car value) :delta))
-                            (lispm-kernel-exec--call
+                            (lispm-kernel-exec-call
                              on-delta
                              (lispm-kernel-exec--delta-kind (nth 1 value))
                              (nth 2 value))))
                          ((and 'rejected (guard fallback))
                           (setq fallback-proc (funcall fallback)))
                          ('success
-                          (lispm-kernel-exec--call on-done value))
+                          (lispm-kernel-exec-call on-done value))
                          ('cancelled nil)
                          (_
-                          (lispm-kernel-exec--call
+                          (lispm-kernel-exec-call
                            on-done
                            (list :ok nil :status 0 :type "network_error"
                                  :message (format "llm-stream %s: %s" kind (or value ""))))))))))
@@ -546,7 +562,7 @@ COALESCE defaults to t.  FALLBACK and OWNER behave as in
 
 (defun lispm-kernel-agent-available-p (&optional runtime)
   "Return non-nil when RUNTIME (or active exec runtime) supports `:agent-actors'."
-  (let ((rt (or runtime (lispm-kernel-exec--runtime :exec))))
+  (let ((rt (or runtime (lispm-kernel-exec-runtime :exec))))
     (and (lispm-kernel-feature-p rt :agent-actors) rt)))
 
 (defun lispm-kernel-agent-start (runtime session config)
@@ -597,8 +613,19 @@ COALESCE defaults to t.  FALLBACK and OWNER behave as in
 
 (defun lispm-kernel-exec--around (original program args callback &rest keys)
   "Run PROGRAM with ARGS in the kernel, else call ORIGINAL with CALLBACK and KEYS."
-  (or (apply #'lispm-kernel-exec--submit program args callback original keys)
+  (or (apply #'lispm-kernel-exec-submit program args callback original keys)
       (apply original program args callback (lispm-kernel-exec--strip-owner keys))))
+
+(defun lispm-kernel-exec-enabled-p ()
+  "Return non-nil when `lispm-kernel-exec-mode' is active for `lispm-exec'.
+Checks that `lispm-kernel-exec-mode' is enabled and, when `lispm-exec-function'
+is bound to a function, that `lispm-kernel-exec--around' is still installed on
+it."
+  (and (bound-and-true-p lispm-kernel-exec-mode)
+       (or (not (boundp 'lispm-exec-function))
+           (not (functionp lispm-exec-function))
+           (advice-function-member-p 'lispm-kernel-exec--around lispm-exec-function))
+       t))
 
 (defun lispm-kernel-exec--hook ()
   "Advise `lispm-exec-function' while the mode is on and it is there."

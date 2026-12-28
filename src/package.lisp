@@ -411,6 +411,7 @@
            #:plan-cache-put-file
            #:plan-cache-invalidate-kernel-path
            #:plan-cache-bump-kernel-epoch
+           #:with-plan-fs-id-cache
            #:execute-plan
            #:resume-plan
            #:abort-plan-continuation
