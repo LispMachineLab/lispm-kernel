@@ -180,8 +180,10 @@
       (write-file (path main-dir "c.txt") "base-line")
       (let* ((c0 (lispm-kernel/merkle:snapshot-commit store main-dir :message "init" :ref "main")))
         (lispm-kernel/merkle:materialize-tree store (getf c0 :tree) fork-dir)
-        (write-file (path main-dir "c.txt") "main-line")
-        (write-file (path fork-dir "c.txt") "fork-line")
+        ;; Use distinct byte lengths so in-place overwrites within the same
+        ;; Linux coarse mtime tick (~4ms) never hit a racy-stat cache match.
+        (write-file (path main-dir "c.txt") "main-line-edited")
+        (write-file (path fork-dir "c.txt") "fork-line-branch")
         (let* ((cm (lispm-kernel/merkle:snapshot-commit
                     store main-dir :parents (list (getf c0 :commit)) :message "main" :ref "main"))
                (cf (lispm-kernel/merkle:snapshot-commit
