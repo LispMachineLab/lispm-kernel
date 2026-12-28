@@ -183,7 +183,14 @@
            #:searchable-directory-p
            #:make-glob-predicate
            #:expand-search-entries
-           #:scan-one-file))
+           #:scan-one-file
+           ;; ACP proxy pure coalescing core
+           #:make-acp-coalescer
+           #:acp-coalescer-empty-p
+           #:classify-acp-line
+           #:acp-coalescer-push
+           #:acp-coalescer-flush
+           #:acp-ensure-newline))
 
 (defpackage #:lispm-kernel/sessions
   (:use #:common-lisp #:lispm-kernel/csp #:lispm-kernel/json #:lispm-kernel/files)

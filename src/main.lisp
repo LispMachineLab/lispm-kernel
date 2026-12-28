@@ -110,7 +110,7 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
                       :reactor *max-reactor-slots*
                       :stream-credit *exec-stream-credit*)
         :nanoseconds (and (lispm-kernel/files:native-stat-p) t)
-        :features (append '(:agent-actors :sse-decode :effect-rpc :socket-reconnect :merkle-tree)
+        :features (append '(:agent-actors :sse-decode :effect-rpc :socket-reconnect :merkle-tree :acp-proxy)
                           (when *experimental-plan*
                             '(:experimental-plan :plan-continuations-v1)))
         :jobs (sort (loop for name being the hash-keys of *jobs*

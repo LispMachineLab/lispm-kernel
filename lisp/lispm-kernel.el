@@ -953,7 +953,9 @@ Callbacks waiting hear nothing more."
           (lispm-kernel-runtime-partial runtime) nil)
     (dolist (process (list (lispm-kernel-runtime-process runtime) (lispm-kernel-runtime-stderr runtime)))
       (when (process-live-p process)
-        (delete-process process)))))
+        (delete-process process)))
+    (dolist (fn lispm-kernel-event-functions)
+      (lispm-kernel--call runtime fn runtime '(runtime-lost)))))
 
 (defun lispm-kernel-unload-function ()
   "Stop every kernel before `unload-feature' removes this library."
@@ -1124,6 +1126,23 @@ When EXACT is given, remove only that failed send, preserving reply order."
   "Call CALLBACK with DATA once RUNTIME's kernel has echoed it back."
   (lispm-kernel--ask runtime 'pong `(ping ,@data) callback))
 
+(defun lispm-kernel-acp-start (runtime id spec)
+  "Start an ACP proxy child process ID with plist SPEC in RUNTIME."
+  (unless (lispm-kernel-live-p runtime)
+    (signal 'lispm-kernel-state-error '("The kernel is not running")))
+  (lispm-kernel--send runtime `(acp-start ,id ,(lispm-kernel--plain spec))))
+
+(defun lispm-kernel-acp-write (runtime id payload)
+  "Write UTF-8 JSON-RPC string PAYLOAD to ACP proxy session ID in RUNTIME."
+  (unless (lispm-kernel-live-p runtime)
+    (signal 'lispm-kernel-state-error '("The kernel is not running")))
+  (lispm-kernel--send runtime `(acp-write ,id ,(lispm-kernel--plain payload))))
+
+(defun lispm-kernel-acp-stop (runtime id)
+  "Stop ACP proxy session ID in RUNTIME."
+  (when (lispm-kernel-live-p runtime)
+    (lispm-kernel--send runtime `(acp-stop ,id))))
+
 (defun lispm-kernel-clear-caches (runtime)
   "Make RUNTIME's kernel forget what its jobs keep between requests."
   (when (lispm-kernel-live-p runtime)
@@ -1237,7 +1256,7 @@ afterwards and rescheduling any remainder.  Never re-enters itself."
     ((and message
           (guard (memq (car message)
                        '(turn-event editor-effect-request approval-request
-                                    agent-snapshot agent-list))))
+                                    agent-snapshot agent-list acp-event))))
      (when-let* ((handler (lispm-kernel-runtime-event-handler runtime)))
        (lispm-kernel--call runtime handler message))
      (dolist (fn lispm-kernel-event-functions)
@@ -1344,7 +1363,9 @@ A normal dispatch slice does no table walk until the cached lower bound."
     (when (process-live-p stderr)
       ;; What it said last, read before its pipe goes.
       (accept-process-output stderr 0 nil t)
-      (delete-process stderr))))
+      (delete-process stderr)))
+  (dolist (fn lispm-kernel-event-functions)
+    (lispm-kernel--call runtime fn runtime '(runtime-lost))))
 
 (provide 'lispm-kernel)
 ;;; lispm-kernel.el ends here

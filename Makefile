@@ -31,6 +31,12 @@ BENCH_TERMINALS ?= 0
 BENCH_OUTPUT ?= docs/session-benchmark.json
 BENCH_AGENTS ?= 8,24,32
 BENCH_AGENT_OUTPUT ?= docs/agent-benchmark.json
+AGENT_SHELL ?= ../agent-shell
+ACP_EL ?= ../acp.el
+SHELL_MAKER ?= ../shell-maker
+LISPM_ACP ?= ../lispm-acp
+BENCH_ACP_REPEATS ?= 3
+BENCH_ACP_OUTPUT ?= docs/acp-benchmark.json
 SBCL_RUN = $(SBCL) --non-interactive --no-sysinit --no-userinit
 PROGRAM = build/lispm-kernel
 SOURCES = lispm-kernel.asd scripts/build.lisp $(wildcard src/*.lisp) $(wildcard src/plan/*.lisp)
@@ -38,7 +44,7 @@ AGENTS = $(wildcard $(LISPM_AGENT)/lispm-agents.el)
 AUTH = $(wildcard $(LISPM_AUTH)/lispm-auth.el)
 EMACS_BATCH = $(EMACS) -Q --batch -L lisp $(if $(AGENTS),-L $(LISPM_UI) $(if $(AUTH),-L $(LISPM_AUTH)) -L $(LISPM_AGENT))
 
-.PHONY: all test test-lisp test-emacs compile bench bench-agents pin check-pins clean
+.PHONY: all test test-lisp test-emacs compile bench bench-agents bench-acp pin check-pins clean
 
 all: $(PROGRAM)
 
@@ -55,6 +61,7 @@ test-emacs: $(PROGRAM)
 	LISPM_KERNEL_PROGRAM=$(abspath $(PROGRAM)) $(EMACS_BATCH) \
 	  -l test/lispm-kernel-test.el -l test/lispm-kernel-program-test.el -l test/lispm-kernel-package-test.el \
 	  -l test/lispm-kernel-exec-test.el -l test/lispm-kernel-agent-test.el \
+	  -l test/lispm-kernel-acp-test.el \
 	  -l test/lispm-kernel-primitives-test.el -l test/lispm-kernel-plan-test.el \
 	  -l test/lispm-kernel-merkle-test.el \
 	  $(if $(AGENTS),-l test/lispm-kernel-desktop-test.el) \
@@ -78,6 +85,12 @@ bench-agents: $(PROGRAM)
 	  --ui $(LISPM_UI) --auth $(LISPM_AUTH) \
 	  --agents $(BENCH_AGENTS) --repeats $(BENCH_REPEATS) \
 	  --output $(BENCH_AGENT_OUTPUT)
+
+bench-acp: $(PROGRAM)
+	python3 scripts/bench-acp.py --emacs $(EMACS) --program $(PROGRAM) \
+	  --agent-shell $(AGENT_SHELL) --acp-el $(ACP_EL) \
+	  --shell-maker $(SHELL_MAKER) --lispm-acp $(LISPM_ACP) \
+	  --repeats $(BENCH_ACP_REPEATS) --output $(BENCH_ACP_OUTPUT)
 
 pin:
 	$(EMACS) -Q --batch -L lisp -l lispm-kernel-program -f lispm-kernel-program-batch-pin
