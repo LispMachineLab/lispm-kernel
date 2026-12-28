@@ -251,9 +251,14 @@ if no router is registered."
          (unless allowed-roots-p (setf eff-roots (list base-root)))
          (unless eff-effects-p (setf eff-effects '(:read-fs :write-fs :world) eff-effects-p t))
          (unless world-policy-p (setf eff-world :route)))
+        (:interactive
+         (unless allowed-roots-p (setf eff-roots (list base-root)))
+         (unless eff-effects-p (setf eff-effects '(:read-fs :llm :human) eff-effects-p t))
+         (unless stage-writes-p (setf eff-stage t))
+         (unless world-policy-p (setf eff-world :deny)))
         (otherwise
          (error 'plan-validation-error
-                :reason (format nil "Unknown sandbox :preset ~A (expected :read-only, :staged, or :workspace)"
+                :reason (format nil "Unknown sandbox :preset ~A (expected :read-only, :staged, :workspace, or :interactive)"
                                 (format-diagnostic-value preset))))))
     (when (and world-router (not (functionp world-router)))
       (error 'plan-validation-error
@@ -409,6 +414,95 @@ and fails closed under path-restricted policies when no resource can be determin
                    :reason (format nil "Filesystem operator ~S has no verifiable path or resource under path-restricted sandbox"
                                    op))))))))
 
+(defun derive-child-sandbox (parent-policy splice-allowed-effects &key root)
+  "Derive a monotonically attenuated child `algebraic-sandbox-policy' for `plan-splice'.
+Enforces Requested(child) <= Declared(splice) and AuthorizedBehavior(child) <= AuthorizedBehavior(parent)."
+  (declare (ignore root))
+  (let* ((declared (canonical-effect-row (validate-sandbox-effects splice-allowed-effects)))
+         (parent-eff-p (and parent-policy (algebraic-sandbox-policy-allow-effects-p parent-policy)))
+         (parent-effs (and parent-policy (algebraic-sandbox-policy-allow-effects parent-policy)))
+         (parent-stage (and parent-policy (algebraic-sandbox-policy-stage-writes parent-policy)))
+         (parent-world (if parent-policy (algebraic-sandbox-policy-world-policy parent-policy) :deny))
+         (parent-router (and parent-policy (algebraic-sandbox-policy-world-router parent-policy)))
+         ;; If parent mandates :stage-writes, :write-fs is discharged by staging, so keep :write-fs
+         ;; only as a staged request (child inherits :stage-writes t, never direct disk writes).
+         (effective-effs
+           (if parent-eff-p
+               (remove-if-not (lambda (e)
+                                (or (member e parent-effs :test #'eq)
+                                    (and parent-stage (eq e :write-fs))))
+                              declared)
+               declared))
+         (final-allow (if parent-stage
+                          (remove :write-fs effective-effs :test #'eq)
+                          effective-effs))
+         (world-allowed-p (and (member :world declared :test #'eq)
+                               (not (eq parent-world :deny))))
+         (child-world (if world-allowed-p parent-world :deny)))
+    (%make-algebraic-sandbox-policy
+     :allowed-roots (and parent-policy (copy-list (algebraic-sandbox-policy-allowed-roots parent-policy)))
+     :deny-paths (and parent-policy (copy-list (algebraic-sandbox-policy-deny-paths parent-policy)))
+     :allow-effects (canonical-effect-row final-allow)
+     :allow-effects-p t
+     :stage-writes (and parent-stage t)
+     :world-policy child-world
+     :world-router (when (eq child-world :route) parent-router))))
+
+(defun narrow-sandbox-policy (saved-policy requested-policy)
+  "Monotonically compose SAVED-POLICY and REQUESTED-POLICY; never widens authority."
+  (cond
+    ((null requested-policy) saved-policy)
+    ((null saved-policy) requested-policy)
+    (t
+     (let* ((s-roots (algebraic-sandbox-policy-allowed-roots saved-policy))
+            (r-roots (algebraic-sandbox-policy-allowed-roots requested-policy))
+            (eff-roots
+              (cond
+                ((null s-roots) (copy-list r-roots))
+                ((null r-roots) (copy-list s-roots))
+                (t
+                 (let ((narrowed (remove-if-not
+                                  (lambda (rr)
+                                    (some (lambda (sr) (path-within-prefix-p rr sr)) s-roots))
+                                  r-roots)))
+                   (unless narrowed
+                     (error 'algebraic-sandbox-error
+                            :reason "Requested resume sandbox :allowed-roots does not lie within saved sandbox roots"))
+                   narrowed))))
+            (eff-denies (union (copy-list (algebraic-sandbox-policy-deny-paths saved-policy))
+                               (copy-list (algebraic-sandbox-policy-deny-paths requested-policy))
+                               :test #'string=))
+            (s-eff-p (algebraic-sandbox-policy-allow-effects-p saved-policy))
+            (r-eff-p (algebraic-sandbox-policy-allow-effects-p requested-policy))
+            (s-effs (algebraic-sandbox-policy-allow-effects saved-policy))
+            (r-effs (algebraic-sandbox-policy-allow-effects requested-policy))
+            (eff-allow-p (or s-eff-p r-eff-p))
+            (eff-allow (cond
+                         ((and s-eff-p r-eff-p)
+                          (canonical-effect-row (intersection s-effs r-effs :test #'eq)))
+                         (s-eff-p (copy-list s-effs))
+                         (r-eff-p (copy-list r-effs))
+                         (t nil)))
+            (eff-stage (or (algebraic-sandbox-policy-stage-writes saved-policy)
+                           (algebraic-sandbox-policy-stage-writes requested-policy)))
+            (sw (algebraic-sandbox-policy-world-policy saved-policy))
+            (rw (algebraic-sandbox-policy-world-policy requested-policy))
+            (eff-world (cond
+                         ((or (eq sw :deny) (eq rw :deny)) :deny)
+                         ((or (eq sw :route) (eq rw :route)) :route)
+                         (t :allow)))
+            (eff-router (when (eq eff-world :route)
+                          (or (algebraic-sandbox-policy-world-router saved-policy)
+                              (algebraic-sandbox-policy-world-router requested-policy)))))
+       (%make-algebraic-sandbox-policy
+        :allowed-roots eff-roots
+        :deny-paths eff-denies
+        :allow-effects (if eff-stage (remove :write-fs eff-allow :test #'eq) eff-allow)
+        :allow-effects-p eff-allow-p
+        :stage-writes (and eff-stage t)
+        :world-policy eff-world
+        :world-router eff-router)))))
+
 (defun verify-algebraic-sandbox (compiled policy)
   "Statically verify COMPILED plan against POLICY's effect ceiling, staging, and filesystem bounds."
   (when policy
@@ -447,6 +541,28 @@ and fails closed under path-restricted policies when no resource can be determin
                           (check-compiled (plan-fallback-compiled-primary item)))
                         (when (plan-fallback-compiled-backup item)
                           (check-compiled (plan-fallback-compiled-backup item))))
+                       ((plan-branch-p item)
+                        (when (plan-branch-compiled-then item)
+                          (check-compiled (plan-branch-compiled-then item)))
+                        (when (plan-branch-compiled-else item)
+                          (check-compiled (plan-branch-compiled-else item))))
+                       ((plan-splice-p item)
+                        (let* ((eff-row (infer-effect-row item :registry reg))
+                               (allowed (algebraic-sandbox-policy-allow-effects policy)))
+                          (when (algebraic-sandbox-policy-allow-effects-p policy)
+                            (let ((excess (remove-if (lambda (e) (member e allowed :test #'eq)) eff-row)))
+                              (when excess
+                                (error 'algebraic-sandbox-error
+                                       :reason (format nil "SPLICE effects ~S exceed sandbox :allow-effects ~S"
+                                                       excess allowed)))))
+                          (when (and (algebraic-sandbox-policy-stage-writes policy)
+                                     (member :write-fs eff-row :test #'eq))
+                            (error 'algebraic-sandbox-error
+                                   :reason "SPLICE declares unhandled :write-fs under sandbox :stage-writes t"))
+                          (when (and (member :world eff-row :test #'eq)
+                                     (eq (algebraic-sandbox-policy-world-policy policy) :deny))
+                            (error 'algebraic-sandbox-error
+                                   :reason "SPLICE declares :world under sandbox :world-policy :deny"))))
                        (t
                         (dolist (leaf (item-leaf-calls item))
                           (checkpoint)

@@ -214,6 +214,8 @@
            #:plan-effect-error
            #:plan-budget-error
            #:algebraic-sandbox-error
+           #:plan-continuation-error
+           #:plan-snapshot-stale-error
            #:plan-validation-error
            ;; Algebraic sandbox policy
            #:algebraic-sandbox-policy
@@ -231,6 +233,7 @@
            #:algebraic-sandbox-path-allowed-p
            #:check-algebraic-sandbox-path
            #:verify-algebraic-sandbox
+           #:derive-child-sandbox
            #:volatile-pseudo-path-p
            #:effect-domain
            ;; Operator specification & registry
@@ -251,6 +254,7 @@
            #:op-spec-algebra
            #:op-spec-resource-fn
            #:op-spec-merge-key-fn
+           #:op-spec-suspendable
            #:default-op-registry
            #:find-op-spec
            ;; Algebraic predicates
@@ -259,6 +263,8 @@
            #:op-commutative-p
            #:op-cacheable-p
            #:op-batchable-p
+           #:op-suspendable-p
+           #:effect-host-p
            #:calls-commute-p
            #:calls-conflict-p
            #:effect-row-empty-p
@@ -313,6 +319,28 @@
            #:plan-fallback-p
            #:plan-fallback-primary
            #:plan-fallback-backup
+           #:plan-branch
+           #:make-plan-branch
+           #:plan-branch-p
+           #:plan-branch-id
+           #:plan-branch-predicate
+           #:plan-branch-then-branch
+           #:plan-branch-else-branch
+           #:plan-branch-then-return
+           #:plan-branch-else-return
+           #:plan-branch-compiled-then
+           #:plan-branch-compiled-else
+           #:plan-branch-out-type
+           #:plan-branch-may-suspend
+           #:plan-splice
+           #:make-plan-splice
+           #:plan-splice-p
+           #:plan-splice-id
+           #:plan-splice-source-ref
+           #:plan-splice-allowed-effects
+           #:plan-splice-imports
+           #:plan-splice-out-type
+           #:plan-splice-handlers
            #:plan-batch
            #:make-plan-batch
            #:plan-batch-p
@@ -335,6 +363,7 @@
            #:plan-wave-p
            #:plan-wave-index
            #:plan-wave-items
+           #:plan-wave-kind
            #:compiled-plan
            #:compiled-plan-p
            #:compiled-plan-waves
@@ -363,6 +392,12 @@
            #:plan-cache-invalidate-kernel-path
            #:plan-cache-bump-kernel-epoch
            #:execute-plan
+           #:resume-plan
+           #:abort-plan-continuation
+           #:export-durable-continuation
+           #:restore-durable-continuation
+           #:clear-plan-continuations
+           #:*plan-max-splice-depth*
            #:clear-plan-caches))
 
 (defpackage #:lispm-kernel/merkle

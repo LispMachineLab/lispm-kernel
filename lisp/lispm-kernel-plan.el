@@ -119,6 +119,72 @@ the kernel wire."
   "Wrap rollback-safe PRIMARY with a BACKUP plan on failure."
   (list 'fallback primary backup))
 
+(defun lispm-plan-returning (ref body)
+  "Wrap branch or splice BODY with an explicit exported return REF."
+  (unless (and (consp ref) (memq (car ref) '(ref :ref)))
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan returning requires a (ref ...) form: %S" ref))))
+  (list 'returning ref body))
+
+(defun lispm-plan-branch (id test then-arm else-arm)
+  "Construct a Selective conditional plan node.
+ID is an optional string, TEST is a predicate form, and THEN-ARM and
+ELSE-ARM are explicit `(returning ...)' or leaf plan arms."
+  (when id
+    (unless (and (stringp id) (> (length id) 0))
+      (signal 'lispm-kernel-plan-error
+              (list (format "Plan branch id must be a non-empty string or nil: %S" id)))))
+  (unless (and (consp test) (keywordp (car test)))
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan branch test must be a predicate form: %S" test))))
+  (list 'branch
+        (if id (list :id id :test test) (list :test test))
+        then-arm else-arm))
+
+(defun lispm-plan-splice (id plan-ref allow-effects &optional imports out-type)
+  "Construct a monotonically attenuated dynamic splice node.
+ID is an optional string, PLAN-REF is a `(ref ...)' form, ALLOW-EFFECTS
+is a list of effect keywords (may be nil for pure-only), IMPORTS is an
+optional list of `(:name STRING :ref (ref ...))' entries, and OUT-TYPE is
+an optional type tag."
+  (when id
+    (unless (and (stringp id) (> (length id) 0))
+      (signal 'lispm-kernel-plan-error
+              (list (format "Plan splice id must be a non-empty string or nil: %S" id)))))
+  (unless (and (consp plan-ref) (memq (car plan-ref) '(ref :ref)))
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan splice requires a (ref ...) :plan form: %S" plan-ref))))
+  (unless (and (listp allow-effects) (cl-every #'keywordp allow-effects))
+    (signal 'lispm-kernel-plan-error
+            (list (format "Plan splice :allow must be a list of effect keywords: %S" allow-effects))))
+  (append (list 'splice)
+          (when id (list :id id))
+          (list :plan plan-ref :allow (copy-sequence allow-effects))
+          (when imports (list :imports (copy-sequence imports)))
+          (when out-type (list :out-type out-type))))
+
+(defun lispm-plan-llm (id prompt &rest args)
+  "Construct a suspendable `:llm-complete' effect node.
+ID is the call identifier, PROMPT is the prompt string, and ARGS are
+additional keyword arguments."
+  (apply #'lispm-plan-perform :llm-complete :id id :prompt prompt args))
+
+(defun lispm-plan-human-approve (id prompt &optional title)
+  "Construct a suspendable `:human-approve' effect node.
+ID is the call identifier, PROMPT is the approval prompt, and optional
+TITLE is a short heading."
+  (if title
+      (lispm-plan-perform :human-approve :id id :prompt prompt :title title)
+    (lispm-plan-perform :human-approve :id id :prompt prompt)))
+
+(defun lispm-plan-human-input (id prompt &optional default)
+  "Construct a suspendable `:human-input' effect node.
+ID is the call identifier, PROMPT is the question, and optional DEFAULT
+supplies an initial value."
+  (if default
+      (lispm-plan-perform :human-input :id id :prompt prompt :default default)
+    (lispm-plan-perform :human-input :id id :prompt prompt)))
+
 (defun lispm-plan-par (&rest children)
   "Construct an Applicative parallel plan node from CHILDREN."
   (cons 'par (copy-sequence children)))
@@ -316,6 +382,19 @@ Preserves `..' segments and defers `~' expansion to the target kernel."
                   (lispm-kernel-plan--normalize-form runtime (cadr form) remote-prefix)
                   (lispm-kernel-plan--normalize-form runtime (caddr form) remote-prefix))
           form))
+       ((memq head '(branch :branch))
+        (if (= (length form) 4)
+            (list head (cadr form)
+                  (lispm-kernel-plan--normalize-form runtime (caddr form) remote-prefix)
+                  (lispm-kernel-plan--normalize-form runtime (cadddr form) remote-prefix))
+          form))
+       ((memq head '(returning :returning))
+        (if (= (length form) 3)
+            (list head (cadr form)
+                  (lispm-kernel-plan--normalize-form runtime (caddr form) remote-prefix))
+          form))
+       ((memq head '(splice :splice))
+        form)
        (t form)))))
 
 (defun lispm-kernel-plan--remote-prefix-for-root (runtime root)
@@ -340,9 +419,9 @@ wraps `:write-fs' operations in `:stage-patch' (zero disk writes).
 WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
   (let ((out '()))
     (when preset
-      (unless (memq preset '(:read-only :staged :workspace))
+      (unless (memq preset '(:read-only :staged :workspace :interactive))
         (signal 'lispm-kernel-plan-error
-                (list (format "Sandbox :preset must be :read-only, :staged, or :workspace: %S"
+                (list (format "Sandbox :preset must be :read-only, :staged, :workspace, or :interactive: %S"
                               preset))))
       (setq out (append out (list :preset preset))))
     (when world-policy
@@ -374,11 +453,13 @@ WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
     (or out (list :world-policy :route))))
 
 (defun lispm-kernel-plan--normalize-sandbox (runtime sandbox &optional remote-prefix)
-  "Normalize TRAMP and home-relative paths in SANDBOX plist for RUNTIME."
+  "Normalize TRAMP and home-relative paths in SANDBOX plist or preset keyword."
   (when sandbox
+    (when (keywordp sandbox)
+      (setq sandbox (list :preset sandbox)))
     (unless (proper-list-p sandbox)
       (signal 'lispm-kernel-wire-error
-              (list (format "Plan :sandbox must be a proper plist: %S" sandbox))))
+              (list (format "Plan :sandbox must be a proper plist or preset keyword: %S" sandbox))))
     (let ((out '())
           (tail sandbox))
       (while (consp tail)
@@ -401,7 +482,7 @@ WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
       (nreverse out))))
 
 (cl-defun lispm-kernel-plan-compile (runtime plan &key (root default-directory)
-                                             strict-par sandbox on-result
+                                             strict-par sandbox allow-suspend on-result
                                              (owner 0) (generation 0) (priority 0)
                                              (timeout lispm-kernel-request-timeout))
   "Submit PLAN to RUNTIME's `:plan-compile' job for static check and scheduling.
@@ -409,6 +490,8 @@ ROOT is the workspace root used to canonicalize relative file paths.
 When STRICT-PAR is non-nil, conflicting calls inside a `par' combinator
 fail compilation instead of being partitioned into sequential waves.
 Optional SANDBOX is a policy plist from `lispm-algebraic-sandbox'.
+When ALLOW-SUSPEND is non-nil, unhandled `:llm' and `:human' effects are
+permitted to compile into `:suspend' waves.
 ON-RESULT, OWNER, GENERATION, PRIORITY, and TIMEOUT behave as in
 `lispm-kernel-submit'."
   (let* ((local-root (lispm-kernel-plan--local-root runtime root))
@@ -417,6 +500,7 @@ ON-RESULT, OWNER, GENERATION, PRIORITY, and TIMEOUT behave as in
          (input (append (list :plan (lispm-kernel-plan--normalize-form runtime plan remote-prefix)
                               :root local-root
                               :strict-par (and strict-par t))
+                        (when allow-suspend (list :allow-suspend t))
                         (when norm-sb (list :sandbox norm-sb)))))
     (lispm-kernel-submit runtime 'plan-compile input
                          :owner owner
@@ -427,15 +511,21 @@ ON-RESULT, OWNER, GENERATION, PRIORITY, and TIMEOUT behave as in
 
 (cl-defun lispm-kernel-plan-run (runtime plan &key (root default-directory)
                                          (use-cache t) strict-par (threads 4)
-                                         sandbox on-result
+                                         sandbox allow-suspend consistency
+                                         workflow-id on-result
                                          (owner 0) (generation 0) (priority 0)
                                          (timeout lispm-kernel-request-timeout))
   "Submit PLAN to RUNTIME's `:plan-run' job for parallel wave execution.
 ROOT is the workspace root.  When USE-CACHE is non-nil, stamp-validated
 caching is enabled for pure and `:read-fs' operators.  THREADS bounds
 the kernel subworker parallelism per wave.  Optional SANDBOX is a policy
-plist from `lispm-algebraic-sandbox'.  ON-RESULT, OWNER, GENERATION,
-PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
+plist from `lispm-algebraic-sandbox'.  When ALLOW-SUSPEND is non-nil,
+unhandled `:llm' and `:human' effects suspend and return `:handle'.
+Optional CONSISTENCY (`:snapshot' or `:frozen-prefix') and WORKFLOW-ID
+are sent only when supplied so legacy kernels without
+`:plan-continuations-v1' stay compatible.
+ON-RESULT, OWNER, GENERATION, PRIORITY, and TIMEOUT behave as in
+`lispm-kernel-submit'."
   (cl-check-type threads (integer 1 32))
   (let* ((local-root (lispm-kernel-plan--local-root runtime root))
          (remote-prefix (lispm-kernel-plan--remote-prefix-for-root runtime root))
@@ -445,6 +535,9 @@ PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
                               :use-cache (and use-cache t)
                               :strict-par (and strict-par t)
                               :threads threads)
+                        (when allow-suspend (list :allow-suspend t))
+                        (when consistency (list :consistency consistency))
+                        (when workflow-id (list :workflow-id workflow-id))
                         (when norm-sb (list :sandbox norm-sb)))))
     (lispm-kernel-submit runtime 'plan-run input
                          :owner owner
@@ -452,6 +545,53 @@ PRIORITY, and TIMEOUT behave as in `lispm-kernel-submit'."
                          :priority priority
                          :on-result on-result
                          :timeout timeout)))
+
+(cl-defun lispm-kernel-plan-export (runtime handle &key on-result
+                                            (owner 0) (generation 0) (priority 0)
+                                            (timeout lispm-kernel-request-timeout))
+  "Submit a `:plan-export' job to RUNTIME for durable resident HANDLE."
+  (lispm-kernel-submit runtime 'plan-export (list :handle handle)
+                       :owner owner
+                       :generation generation
+                       :priority priority
+                       :on-result on-result
+                       :timeout timeout))
+
+(cl-defun lispm-kernel-plan-resume (runtime &key handle snapshot resolutions
+                                            (use-cache t) (threads 4)
+                                            sandbox (root default-directory)
+                                            consistency on-result
+                                            (owner 0) (generation 0) (priority 0)
+                                            (timeout lispm-kernel-request-timeout))
+  "Submit a `:plan-resume' job to RUNTIME with HANDLE or authenticated SNAPSHOT.
+RESOLUTIONS must be a proper list of `(:id ID :value VAL)' plists."
+  (cl-check-type threads (integer 1 32))
+  (let* ((remote-prefix (lispm-kernel-plan--remote-prefix-for-root runtime root))
+         (norm-sb (lispm-kernel-plan--normalize-sandbox runtime sandbox remote-prefix))
+         (input (append (when handle (list :handle handle))
+                        (when snapshot (list :snapshot snapshot))
+                        (list :resolutions resolutions
+                              :use-cache (and use-cache t)
+                              :threads threads)
+                        (when consistency (list :consistency consistency))
+                        (when norm-sb (list :sandbox norm-sb)))))
+    (lispm-kernel-submit runtime 'plan-resume input
+                         :owner owner
+                         :generation generation
+                         :priority priority
+                         :on-result on-result
+                         :timeout timeout)))
+
+(cl-defun lispm-kernel-plan-abort (runtime handle &key on-result
+                                           (owner 0) (generation 0) (priority 0)
+                                           (timeout lispm-kernel-request-timeout))
+  "Submit a `:plan-abort' job to RUNTIME to retire resident continuation HANDLE."
+  (lispm-kernel-submit runtime 'plan-abort (list :handle handle)
+                       :owner owner
+                       :generation generation
+                       :priority priority
+                       :on-result on-result
+                       :timeout timeout))
 
 (defun lispm-kernel-plan--integer-min-digits (n)
   "Return a zero-allocation lower bound on decimal digits of integer N."

@@ -114,6 +114,12 @@ unchanged, named keys allocate a stable ID starting from
           (and (not (and directory (file-remote-p directory)))
                (lispm-kernel-desktop-runtime))))))
 
+(defun lispm-kernel-exec-runtime (&optional job directory)
+  "Return a live runtime for DIRECTORY whose kernel knows JOB, or nil.
+Public entry point for external callers (such as `lispm-agent') so they do
+not depend on internal `lispm-kernel-exec--' symbols."
+  (lispm-kernel-exec--runtime job directory))
+
 (defun lispm-kernel-exec--runtime (&optional job directory)
   "Return a runtime for DIRECTORY whose kernel runs and knows JOB, or nil."
   (when-let* ((runtime (and lispm-kernel-exec-runtime-function

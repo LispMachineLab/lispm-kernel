@@ -108,6 +108,18 @@
              (format stream "Plan budget error: ~A" (plan-error-reason c))))
   (:documentation "Signaled when a plan exceeds its wire-byte budget (not caught by recovery)."))
 
+(define-condition plan-continuation-error (plan-effect-error)
+  ()
+  (:report (lambda (c stream)
+             (format stream "Plan continuation error: ~A" (plan-error-reason c))))
+  (:documentation "Signaled when continuation provenance, linearity, or resolution validation fails."))
+
+(define-condition plan-snapshot-stale-error (plan-effect-error)
+  ()
+  (:report (lambda (c stream)
+             (format stream "Plan snapshot stale error: ~A" (plan-error-reason c))))
+  (:documentation "Signaled when filesystem observations drift across a suspended continuation."))
+
 (define-condition plan-validation-error (plan-error)
   ()
   (:report (lambda (c stream)
@@ -126,7 +138,11 @@
 
 (deftype effect-kind ()
   "Effect classification controlling isolation, caching, barriers, and commutativity."
-  '(member :pure :read-fs :write-fs :read-editor :write-editor :world))
+  '(member :pure :read-fs :write-fs :read-editor :write-editor :world :llm :human))
+
+(deftype wave-kind ()
+  "Execution category of a scheduled wave."
+  '(member :compute :suspend :control))
 
 (deftype handler-strategy ()
   "Built-in algebraic effect handler strategies."
@@ -152,10 +168,11 @@
   (effect :pure :type effect-kind :read-only t)
   (algebra '() :type list :read-only t)
   (resource-fn nil :type (or null function) :read-only t)
-  (merge-key-fn nil :type (or null function) :read-only t))
+  (merge-key-fn nil :type (or null function) :read-only t)
+  (suspendable nil :type boolean :read-only t))
 
 (defun make-op-spec (&key name in-schema (out-type :any) (host :kernel)
-                          (effect :pure) algebra resource-fn merge-key-fn)
+                          (effect :pure) algebra resource-fn merge-key-fn suspendable)
   "Construct a validated immutable `op-spec' proving its algebraic invariants."
   (check-type name keyword)
   (check-type out-type value-type-tag)
@@ -179,6 +196,14 @@
     (error 'plan-validation-error
            :reason (format nil "Operator ~S declares :pure algebra with non-pure effect ~S"
                            name effect)))
+  (when suspendable
+    (when (eq effect :pure)
+      (error 'plan-validation-error
+             :reason (format nil "Suspendable operator ~S cannot have :pure effect" name)))
+    (dolist (bad '(:pure :idempotent :cacheable :batchable))
+      (when (member bad algebra :test #'eq)
+        (error 'plan-validation-error
+               :reason (format nil "Suspendable operator ~S cannot declare ~S algebra" name bad)))))
   (%make-op-spec :name name
                  :in-schema (copy-list in-schema)
                  :out-type out-type
@@ -186,7 +211,8 @@
                  :effect effect
                  :algebra (copy-list algebra)
                  :resource-fn resource-fn
-                 :merge-key-fn merge-key-fn))
+                 :merge-key-fn merge-key-fn
+                 :suspendable (and suspendable t)))
 
 (defun schemas-compatible-p (schema-a schema-b)
   "Return true when input schemas SCHEMA-A and SCHEMA-B declare the same unique keys, types, and required flags."
@@ -201,9 +227,10 @@
 ;;;; Semantic algebraic predicates & Effect Row set algebra
 
 (declaim (ftype (function (op-spec) boolean)
-                op-pure-p op-idempotent-p op-commutative-p op-cacheable-p op-batchable-p)
+                op-pure-p op-idempotent-p op-commutative-p op-cacheable-p
+                op-batchable-p op-suspendable-p)
          (ftype (function (effect-kind) keyword) effect-domain)
-         (ftype (function (effect-kind) boolean) effect-write-p effect-barrier-p)
+         (ftype (function (effect-kind) boolean) effect-write-p effect-barrier-p effect-host-p)
          (ftype (function (list) boolean) effect-row-empty-p)
          (ftype (function (list list) boolean) effect-row-subset-p)
          (ftype (function (list list) list) effect-row-union)
@@ -238,13 +265,19 @@
   (and (member :batchable (op-spec-algebra spec) :test #'eq)
        (not (null (op-spec-merge-key-fn spec)))))
 
+(defun op-suspendable-p (spec)
+  "Return true when operator SPEC yields to an outer host effect handler."
+  (and (op-spec-suspendable spec) t))
+
 (defun effect-domain (effect)
   "Return the state domain keyword impacted by EFFECT."
   (ecase effect
     (:pure :none)
     ((:read-fs :write-fs) :fs)
     ((:read-editor :write-editor) :editor)
-    (:world :world)))
+    (:world :world)
+    (:llm :host-llm)
+    (:human :host-human)))
 
 (defun effect-write-p (effect)
   "Return true when EFFECT mutates state."
@@ -253,6 +286,10 @@
 (defun effect-barrier-p (effect)
   "Return true when EFFECT is an opaque global barrier."
   (eq effect :world))
+
+(defun effect-host-p (effect)
+  "Return true when EFFECT delegates to an interactive host handler (`:llm' or `:human')."
+  (and (member effect '(:llm :human) :test #'eq) t))
 
 (defun path-prefix-p (dir path)
   "Return true when PATH equals DIR or is a strict descendant of DIR."
@@ -876,6 +913,36 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
   (compiled-primary nil :type t :read-only t)
   (compiled-backup nil :type t :read-only t))
 
+(defstruct (plan-branch (:include plan-node)
+                        (:constructor make-plan-branch
+                            (id predicate then-branch else-branch then-return else-return
+                             &optional compiled-then compiled-else (out-type :any) may-suspend))
+                        (:copier nil))
+  "Selective Applicative conditional with explicit arm return bindings and static over-approximation."
+  (id "" :type string :read-only t)
+  (predicate nil :type list :read-only t)
+  (then-branch nil :type plan-node :read-only t)
+  (else-branch nil :type plan-node :read-only t)
+  (then-return nil :type plan-arg-ref :read-only t)
+  (else-return nil :type plan-arg-ref :read-only t)
+  (compiled-then nil :type t :read-only t)
+  (compiled-else nil :type t :read-only t)
+  (out-type :any :type value-type-tag)
+  (may-suspend nil :type boolean :read-only t))
+
+(defstruct (plan-splice (:include plan-node)
+                        (:constructor make-plan-splice
+                            (id source-ref allowed-effects imports
+                             &key (out-type :any) handlers))
+                        (:copier nil))
+  "Monotonically attenuated dynamic sub-plan spliced from a resumed value."
+  (id "" :type string :read-only t)
+  (source-ref nil :type plan-arg-ref :read-only t)
+  (allowed-effects '() :type list :read-only t)
+  (imports '() :type list :read-only t)
+  (out-type :any :type value-type-tag :read-only t)
+  (handlers '() :type list :read-only t))
+
 (defstruct (plan-batch (:include plan-node)
                        (:constructor make-plan-batch (op merge-group members))
                        (:copier nil))
@@ -898,16 +965,18 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
   (target-id "" :type string :read-only t)
   (field nil :type (or null keyword) :read-only t))
 
-(defstruct (plan-wave (:constructor make-plan-wave (index items)) (:copier nil))
+(defstruct (plan-wave (:constructor make-plan-wave (index items &optional (kind :compute))) (:copier nil))
   "One conflict-free parallel execution wave."
   (index 0 :type (integer 0) :read-only t)
-  (items '() :type list :read-only t))
+  (items '() :type list :read-only t)
+  (kind :compute :type wave-kind :read-only t))
 
 (defstruct (compiled-plan (:constructor make-compiled-plan
                               (waves refs stats root &optional effect-row registry strict-par fs-assumptions))
                           (:copier nil))
   "Result of compiling a surface plan into scheduled parallel waves."
   (waves '() :type list :read-only t)
+  (waves-vec (coerce waves 'simple-vector) :type simple-vector :read-only t)
   (refs '() :type list :read-only t)
   (stats '() :type list :read-only t)
   (root "." :type string :read-only t)
@@ -1399,11 +1468,16 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
   (let ((buf (getf args :buffer)))
     (if (stringp buf) buf :all)))
 
+(defvar *known-merge-key-ids* (make-hash-table :test #'eq)
+  "Registry mapping known built-in merge-key closures to stable semantic identifiers.")
+
 (defun constant-merge-key (key)
-  "Return a merge-key closure always returning KEY."
-  (lambda (op args)
-    (declare (ignore op args))
-    key))
+  "Return a merge-key closure always returning KEY, registered with a stable semantic ID."
+  (let ((fn (lambda (op args)
+              (declare (ignore op args))
+              key)))
+    (setf (gethash fn *known-merge-key-ids*) (list :constant-merge-key key))
+    fn))
 
 (defun build-default-op-registry ()
   "Construct the immutable default operator registry table keyed by keyword."
@@ -1509,7 +1583,33 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
                :in-schema (list (make-arg-spec :code :string t))
                :out-type :any
                :host :editor
-               :effect :world)))
+               :effect :world)
+              (make-op-spec
+               :name :llm-complete
+               :in-schema (list (make-arg-spec :prompt :string t)
+                                (make-arg-spec :system :string nil)
+                                (make-arg-spec :model :string nil)
+                                (make-arg-spec :format :string nil))
+               :out-type :any
+               :host :editor
+               :effect :llm
+               :suspendable t)
+              (make-op-spec
+               :name :human-approve
+               :in-schema (list (make-arg-spec :prompt :string t)
+                                (make-arg-spec :title :string nil))
+               :out-type :boolean
+               :host :editor
+               :effect :human
+               :suspendable t)
+              (make-op-spec
+               :name :human-input
+               :in-schema (list (make-arg-spec :prompt :string t)
+                                (make-arg-spec :default :string nil))
+               :out-type :string
+               :host :editor
+               :effect :human
+               :suspendable t)))
       (setf (gethash (op-spec-name spec) table) spec))
     table))
 
@@ -1715,12 +1815,156 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
   "Dynamic countdown of remaining AST nodes during `parse-plan'.")
 
 (defun check-parse-node-budget ()
-  "Decrement `*parse-remaining-nodes*' and signal `plan-effect-error' when exhausted."
+  "Decrement `*parse-remaining-nodes*' and signal `plan-budget-error' when exhausted."
   (when *parse-remaining-nodes*
     (when (<= *parse-remaining-nodes* 0)
-      (error 'plan-effect-error
+      (error 'plan-budget-error
              :reason (format nil "Plan exceeds maximum of ~D AST nodes" *plan-max-nodes*)))
     (decf *parse-remaining-nodes*)))
+
+(defun parse-branch-predicate (pred form)
+  "Parse a closed pure predicate form for `branch'."
+  (unless (and (consp pred) (proper-list-p pred))
+    (error 'plan-syntax-error :form form :reason "BRANCH :test must be a proper predicate form"))
+  (let ((op (normalize-keyword (first pred)))
+        (args (rest pred)))
+    (case op
+      ((:truthy :not :non-empty)
+       (unless (= (length args) 1)
+         (error 'plan-syntax-error
+                :form pred
+                :reason (format nil "Predicate ~S expects exactly one (ref ...) argument" op)))
+       (let ((ref (parse-arg-value (first args))))
+         (unless (plan-arg-ref-p ref)
+           (error 'plan-syntax-error
+                  :form pred
+                  :reason (format nil "Predicate ~S argument must be a (ref ...) form" op)))
+         (list op ref)))
+      (:eq
+       (unless (= (length args) 2)
+         (error 'plan-syntax-error :form pred :reason "Predicate :eq expects ((ref ...) LITERAL)"))
+       (let ((ref (parse-arg-value (first args)))
+             (lit (parse-arg-value (second args))))
+         (unless (plan-arg-ref-p ref)
+           (error 'plan-syntax-error :form pred :reason "Predicate :eq first argument must be a (ref ...) form"))
+         (when (plan-arg-ref-p lit)
+           (error 'plan-syntax-error :form pred :reason "Predicate :eq second argument must be a scalar literal"))
+         (unless (or (stringp lit) (integerp lit) (eq lit t) (null lit) (keywordp lit))
+           (error 'plan-syntax-error :form pred :reason "Predicate :eq literal must be string, integer, boolean, or keyword"))
+         (list :eq ref lit)))
+      (otherwise
+       (error 'plan-syntax-error
+              :form pred
+              :reason (format nil "Unknown BRANCH predicate ~S (expected :truthy, :not, :eq, or :non-empty)" op))))))
+
+(defun parse-branch-arm (arm-sexp next-id-fn)
+  "Parse a branch arm into (VALUES BODY-NODE RETURN-REF).
+Accepts `(returning (ref ID [:field KEY]) BODY)' or a single `call'/`perform' leaf."
+  (check-parse-node-budget)
+  (unless (and (consp arm-sexp) (proper-list-p arm-sexp))
+    (error 'plan-syntax-error :form arm-sexp :reason "BRANCH arm must be a proper list"))
+  (if (form-tag-p (first arm-sexp) "RETURNING")
+      (let ((tail (rest arm-sexp)))
+        (unless (= (length tail) 2)
+          (error 'plan-syntax-error :form arm-sexp :reason "RETURNING expects ((ref ID [:field KEY]) BODY)"))
+        (let ((ret (parse-arg-value (first tail)))
+              (body (parse-plan-node (second tail) next-id-fn)))
+          (unless (plan-arg-ref-p ret)
+            (error 'plan-syntax-error :form arm-sexp :reason "RETURNING first argument must be a (ref ...) form"))
+          (values body ret)))
+      (let ((node (parse-plan-node arm-sexp next-id-fn)))
+        (unless (plan-call-p node)
+          (error 'plan-syntax-error
+                 :form arm-sexp
+                 :reason "Compound BRANCH arm must be wrapped in (returning (ref ...) BODY)"))
+        (values node (make-plan-arg-ref (plan-call-id node))))))
+
+(defun parse-branch-node (sexp tail next-id-fn)
+  "Parse `(branch (:test PRED [:id ID]) THEN-ARM ELSE-ARM)'."
+  (unless (= (length tail) 3)
+    (error 'plan-syntax-error :form sexp :reason "BRANCH expects ((:test PRED [:id ID]) THEN ELSE)"))
+  (let ((opts (normalize-arg-plist (first tail)))
+        (id-missing (load-time-value (cons nil nil)))
+        (explicit-id nil)
+        (has-id nil)
+        (pred-raw nil)
+        (has-test nil))
+    (setf explicit-id id-missing)
+    (loop for (k v) on opts by #'cddr
+          do (cond ((eq k :id) (setf explicit-id v has-id t))
+                   ((eq k :test) (setf pred-raw v has-test t))
+                   (t (error 'plan-syntax-error
+                             :form sexp
+                             :reason (format nil "Unknown BRANCH option ~S" k)))))
+    (unless has-test
+      (error 'plan-syntax-error :form sexp :reason "BRANCH requires :test predicate"))
+    (let ((id (cond ((not has-id) (funcall next-id-fn))
+                    ((and (stringp explicit-id) (plusp (length explicit-id))) explicit-id)
+                    (t (error 'plan-syntax-error :form sexp :reason "BRANCH :id must be a non-empty string"))))
+          (pred (parse-branch-predicate pred-raw sexp)))
+      (multiple-value-bind (then-body then-ret) (parse-branch-arm (second tail) next-id-fn)
+        (multiple-value-bind (else-body else-ret) (parse-branch-arm (third tail) next-id-fn)
+          (make-plan-branch id pred then-body else-body then-ret else-ret))))))
+
+(defun parse-splice-imports (raw-imports form)
+  "Parse `:imports ((:name STRING :ref (ref ...)) ...)' into validated import plists."
+  (unless (proper-list-p raw-imports)
+    (error 'plan-syntax-error :form form :reason "SPLICE :imports must be a proper list"))
+  (let ((seen (make-hash-table :test #'equal))
+        (out '()))
+    (dolist (entry raw-imports (nreverse out))
+      (unless (and (consp entry) (proper-list-p entry))
+        (error 'plan-syntax-error :form entry :reason "SPLICE import entry must be a proper plist"))
+      (let ((opts (normalize-arg-plist entry))
+            (name nil)
+            (ref nil))
+        (loop for (k v) on opts by #'cddr
+              do (cond ((eq k :name) (setf name v))
+                       ((eq k :ref) (setf ref v))
+                       (t (error 'plan-syntax-error
+                                 :form entry
+                                 :reason (format nil "Unknown SPLICE import key ~S" k)))))
+        (unless (and (stringp name) (plusp (length name)))
+          (error 'plan-syntax-error :form entry :reason "SPLICE import :name must be a non-empty string"))
+        (unless (plan-arg-ref-p ref)
+          (error 'plan-syntax-error :form entry :reason "SPLICE import :ref must be a (ref ...) form"))
+        (when (gethash name seen)
+          (error 'plan-syntax-error :form entry :reason (format nil "Duplicate SPLICE import :name ~S" name)))
+        (setf (gethash name seen) t)
+        (push (list :name (copy-seq name) :ref ref) out)))))
+
+(defun parse-splice-node (sexp tail next-id-fn)
+  "Parse `(splice :plan (ref ID) :allow (EFFS...) [:id ID] [:imports (...)] [:out-type TYPE])'."
+  (let ((opts (normalize-arg-plist tail))
+        (has-id nil)
+        (explicit-id nil)
+        (has-plan nil)
+        (source-ref nil)
+        (has-allow nil)
+        (raw-allow nil)
+        (raw-imports '())
+        (out-type :any))
+    (loop for (k v) on opts by #'cddr
+          do (cond ((eq k :id) (setf explicit-id v has-id t))
+                   ((eq k :plan) (setf source-ref v has-plan t))
+                   ((eq k :allow) (setf raw-allow v has-allow t))
+                   ((eq k :imports) (setf raw-imports v))
+                   ((eq k :out-type)
+                    (let ((tag (normalize-keyword v)))
+                      (unless (typep tag 'value-type-tag)
+                        (error 'plan-syntax-error :form sexp :reason (format nil "Unknown SPLICE :out-type ~S" tag)))
+                      (setf out-type tag)))
+                   (t (error 'plan-syntax-error :form sexp :reason (format nil "Unknown SPLICE option ~S" k)))))
+    (unless (and has-plan (plan-arg-ref-p source-ref))
+      (error 'plan-syntax-error :form sexp :reason "SPLICE requires :plan (ref ...)"))
+    (unless (and has-allow (proper-list-p raw-allow))
+      (error 'plan-syntax-error :form sexp :reason "SPLICE requires explicit :allow (EFFECTS...) list"))
+    (let ((id (cond ((not has-id) (funcall next-id-fn))
+                    ((and (stringp explicit-id) (plusp (length explicit-id))) explicit-id)
+                    (t (error 'plan-syntax-error :form sexp :reason "SPLICE :id must be a non-empty string"))))
+          (allowed (canonical-effect-row (mapcar (lambda (e) (parse-effect-keyword e sexp)) raw-allow)))
+          (imports (parse-splice-imports raw-imports sexp)))
+      (make-plan-splice id source-ref allowed imports :out-type out-type))))
 
 (defun parse-plan-node (sexp next-id-fn)
   "Parse surface SEXP into a typed `plan-node' using NEXT-ID-FN for call IDs."
@@ -1757,6 +2001,10 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
          (error 'plan-syntax-error :form sexp :reason "FALLBACK expects (PRIMARY BACKUP)"))
        (make-plan-fallback (parse-plan-node (first tail) next-id-fn)
                            (parse-plan-node (second tail) next-id-fn)))
+      ((form-tag-p head "BRANCH")
+       (parse-branch-node sexp tail next-id-fn))
+      ((form-tag-p head "SPLICE")
+       (parse-splice-node sexp tail next-id-fn))
       (t
        (error 'plan-syntax-error
               :form sexp
@@ -1779,6 +2027,23 @@ When EXPAND-HOME is non-nil, expand leading `~' or `~user' on the local host onc
            (loop for (k v) on (rest tail) by #'cddr
                  when (and (form-tag-p k "ID") (stringp v))
                    do (setf (gethash v table) t))))
+        ((form-tag-p head "SPLICE")
+         (when (valid-plist-p tail)
+           (loop for (k v) on tail by #'cddr
+                 when (and (form-tag-p k "ID") (stringp v))
+                   do (setf (gethash v table) t))))
+        ((form-tag-p head "BRANCH")
+         (when (and (consp tail) (valid-plist-p (first tail)))
+           (loop for (k v) on (first tail) by #'cddr
+                 when (and (form-tag-p k "ID") (stringp v))
+                   do (setf (gethash v table) t)))
+         (when (consp (rest tail))
+           (collect-explicit-ids (second tail) table))
+         (when (consp (cddr tail))
+           (collect-explicit-ids (third tail) table)))
+        ((form-tag-p head "RETURNING")
+         (when (consp (rest tail))
+           (collect-explicit-ids (second tail) table)))
         ((or (form-tag-p head "PAR") (form-tag-p head "SEQ"))
          (dolist (sub tail) (collect-explicit-ids sub table)))
         ((form-tag-p head "PURE")

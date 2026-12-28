@@ -111,10 +111,12 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
                       :stream-credit *exec-stream-credit*)
         :nanoseconds (and (lispm-kernel/files:native-stat-p) t)
         :features (append '(:agent-actors :sse-decode :effect-rpc :socket-reconnect :merkle-tree)
-                          (when *experimental-plan* '(:experimental-plan)))
+                          (when *experimental-plan*
+                            '(:experimental-plan :plan-continuations-v1)))
         :jobs (sort (loop for name being the hash-keys of *jobs*
                           when (or *experimental-plan*
-                                   (not (member name '(:plan-compile :plan-run) :test #'eq)))
+                                   (not (member name '(:plan-compile :plan-run :plan-resume :plan-abort :plan-export)
+                                                :test #'eq)))
                             collect name)
                     #'string<)))
 
