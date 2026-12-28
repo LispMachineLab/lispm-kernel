@@ -409,8 +409,8 @@
             (closer (sb-thread:make-thread
                      (lambda ()
                        (lispm-kernel/csp:credit-sink-close sink)))))
-        (sb-thread:join-thread producer :default :hung :timeout 2)
-        (sb-thread:join-thread closer :default :hung :timeout 2))
+        (is (not (eq :hung (sb-thread:join-thread producer :default :hung :timeout 2))))
+        (is (not (eq :hung (sb-thread:join-thread closer :default :hung :timeout 2)))))
       (loop while (lispm-kernel/csp:credit-sink-take sink))
       (is (= 0 (lispm-kernel/csp:credit-sink-waiting sink))))))
 
@@ -449,10 +449,10 @@
                (is (equal '(:m1 :m2) (lispm-kernel/csp:mbox-drain mb))))
           (dolist (w waiters)
             (lispm-kernel/csp::remove-mbox-waiter mb w))))
-      ;; 2. Verify parked receivers still drain cleanly when one exits on timeout/deadline.
+      ;; 2. Verify parked receivers still drain cleanly when one exits on timeout.
       (let* ((short (sb-thread:make-thread
                      (lambda ()
-                       (multiple-value-list (lispm-kernel/csp:mbox-recv mb :timeout 0.02)))))
+                       (multiple-value-list (lispm-kernel/csp:mbox-recv mb :timeout 0.15)))))
              (long (sb-thread:make-thread
                     (lambda ()
                       (multiple-value-list (lispm-kernel/csp:mbox-recv mb :timeout 3))))))
@@ -462,5 +462,33 @@
         (is (equal '(:after-short-timeout t)
                    (sb-thread:join-thread long :timeout 3 :default :timeout)))
         (is (null (lispm-kernel/csp::mbox-waiters mb)))
-        (is (lispm-kernel/csp:mbox-empty-p mb))))))
+        (is (lispm-kernel/csp:mbox-empty-p mb)))
+      ;; 3. Verify wakeup relay when the claimed head waiter exits without consuming.
+      (let* ((long (sb-thread:make-thread
+                    (lambda ()
+                      (multiple-value-list (lispm-kernel/csp:mbox-recv mb :timeout 3)))))
+             (long-waiter nil)
+             (long-still-unmarked nil))
+        (is (sb-ext:wait-for (= 1 (length (lispm-kernel/csp::mbox-waiters mb))) :timeout 2))
+        (setf long-waiter (first (lispm-kernel/csp::mbox-waiters mb)))
+        (let ((aborted (sb-thread:make-thread
+                        (lambda ()
+                          (catch 'abort-recv
+                            (lispm-kernel/csp:mbox-recv mb :timeout 3))))))
+          (is (sb-ext:wait-for (= 2 (length (lispm-kernel/csp::mbox-waiters mb))) :timeout 2))
+          ;; Interrupt the head waiter: send claims only the head waiter, leaving
+          ;; long-waiter unmarked, then throwing aborts without consuming so
+          ;; unwind-protect must relay the wakeup to long-waiter.
+          (sb-thread:interrupt-thread
+           aborted
+           (lambda ()
+             (lispm-kernel/csp:mbox-send mb :relayed)
+             (setf long-still-unmarked (zerop (aref long-waiter 0)))
+             (throw 'abort-recv :aborted)))
+          (is (eq :aborted (sb-thread:join-thread aborted :timeout 2 :default :timeout)))
+          (is long-still-unmarked)
+          (is (equal '(:relayed t)
+                     (sb-thread:join-thread long :timeout 3 :default :timeout)))
+          (is (null (lispm-kernel/csp::mbox-waiters mb)))
+          (is (lispm-kernel/csp:mbox-empty-p mb)))))))
 
