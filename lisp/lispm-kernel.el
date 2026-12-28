@@ -1190,6 +1190,11 @@ When EXACT is given, remove only that failed send, preserving reply order."
   "Return non-nil when RUNTIME has queued incoming or ready lines."
   (or (lispm-kernel-runtime-ready runtime) (lispm-kernel-runtime-incoming runtime)))
 
+(defun lispm-kernel-dispatching-p (runtime)
+  "Return non-nil when RUNTIME is actively dispatching a callback."
+  (and (lispm-kernel-runtime-p runtime)
+       (not (null (lispm-kernel-runtime-dispatching runtime)))))
+
 (defun lispm-kernel-dispatch (runtime)
   "Take in RUNTIME's messages for up to `lispm-kernel-slice-seconds'.
 At least one message is processed per slice, yielding to pending input

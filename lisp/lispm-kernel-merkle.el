@@ -68,11 +68,14 @@ Pass the result plist to ON-RESULT."
 
 (cl-defun lispm-kernel-merkle-commit (runtime store root
                                               &key parents message ref ignore max-file-size
+                                              require-zero-skips
                                               (owner 0) (generation 0)
                                               (timeout lispm-kernel-request-timeout)
                                               on-result)
   "Snapshot ROOT and record a Merkle commit in STORE on RUNTIME.
-Optionally link PARENTS, attach MESSAGE, and pin REF."
+Optionally link PARENTS, attach MESSAGE, and pin REF.
+When REQUIRE-ZERO-SKIPS is non-nil, fail before publishing REF if any file
+is skipped during snapshot."
   (lispm-kernel-merkle--submit
    runtime 'merkle-commit
    `(:store ,(lispm-kernel-merkle--path store)
@@ -81,7 +84,8 @@ Optionally link PARENTS, attach MESSAGE, and pin REF."
      ,@(when message (list :message message))
      ,@(when ref (list :ref ref))
      ,@(when ignore (list :ignore ignore))
-     ,@(when max-file-size (list :max-file-size max-file-size)))
+     ,@(when max-file-size (list :max-file-size max-file-size))
+     ,@(when require-zero-skips (list :require-zero-skips t)))
    on-result owner generation timeout))
 
 (cl-defun lispm-kernel-merkle-materialize (runtime store target-dir
