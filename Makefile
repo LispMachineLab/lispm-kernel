@@ -39,7 +39,7 @@ BENCH_ACP_REPEATS ?= 3
 BENCH_ACP_OUTPUT ?= docs/acp-benchmark.json
 SBCL_RUN = $(SBCL) --non-interactive --no-sysinit --no-userinit
 PROGRAM = build/lispm-kernel
-SOURCES = lispm-kernel.asd scripts/build.lisp $(wildcard src/*.lisp) $(wildcard src/plan/*.lisp)
+SOURCES = lispm-kernel.asd scripts/build.lisp $(wildcard src/*.lisp) $(wildcard src/plan/*.lisp) $(wildcard src/prolog/*.lisp)
 AGENTS = $(wildcard $(LISPM_AGENT)/lispm-agents.el)
 AUTH = $(wildcard $(LISPM_AUTH)/lispm-auth.el)
 EMACS_BATCH = $(EMACS) -Q --batch -L lisp $(if $(AGENTS),-L $(LISPM_UI) $(if $(AUTH),-L $(LISPM_AUTH)) -L $(LISPM_AGENT))
@@ -63,7 +63,7 @@ test-emacs: $(PROGRAM)
 	  -l test/lispm-kernel-exec-test.el -l test/lispm-kernel-agent-test.el \
 	  -l test/lispm-kernel-acp-test.el \
 	  -l test/lispm-kernel-primitives-test.el -l test/lispm-kernel-plan-test.el \
-	  -l test/lispm-kernel-merkle-test.el \
+	  -l test/lispm-kernel-merkle-test.el -l test/lispm-kernel-prolog-test.el \
 	  $(if $(AGENTS),-l test/lispm-kernel-desktop-test.el) \
 	  -f ert-run-tests-batch-and-exit
 	$(if $(AGENTS),,@echo "No lispm-agent at $(LISPM_AGENT): the tests of the agents' sessions were skipped")

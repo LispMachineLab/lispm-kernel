@@ -484,3 +484,68 @@
            #:finalize-merge
            #:dag-graph
            #:gc-store))
+
+(defpackage #:lispm-kernel/prolog
+  (:use #:common-lisp #:lispm-kernel/files)
+  (:documentation "Zero-dependency embedded Prolog engine and incremental Org-mode fact projector.")
+  (:import-from #:lispm-kernel
+                #:job-error
+                #:define-job
+                #:emit
+                #:checkpoint
+                #:*cache-clearers*)
+  (:import-from #:lispm-kernel/merkle
+                #:merkle-error
+                #:open-merkle-store
+                #:get-commit
+                #:merkle-commit-tree-oid
+                #:snapshot-directory
+                #:diff-trees
+                #:sha256-hex)
+  (:export ;; Conditions
+           #:prolog-error
+           #:prolog-error-message
+           #:prolog-syntax-error
+           #:prolog-syntax-error-line
+           #:prolog-syntax-error-column
+           #:prolog-budget-error
+           #:prolog-budget-error-reason
+           ;; Terms & unification
+           #:pvar
+           #:pvar-p
+           #:pvar-id
+           #:pvar-name
+           #:pcompound
+           #:pcompound-p
+           #:pcompound-functor
+           #:pcompound-arity
+           #:pcompound-args
+           #:pnil
+           #:pnil-p
+           #:*nil-term*
+           #:pclause
+           #:pclause-p
+           #:pclause-head
+           #:pclause-body
+           #:make-pcompound
+           #:make-pclause
+           #:plist-from-lisp
+           #:deref
+           #:term-to-string
+           #:term-to-wire
+           #:sexp-to-clauses
+           #:sexp-to-query
+           ;; Parsing & static checking
+           #:parse-prolog-program
+           #:parse-prolog-query
+           #:check-prolog
+           ;; Execution & explanation
+           #:compile-program
+           #:run-query
+           #:explain-query
+           ;; Org projection & Merkle bridge
+           #:project-org-text
+           #:project-org-workspace
+           #:project-merkle-changes
+           #:default-lispm-prelude
+           #:clear-prolog-caches))

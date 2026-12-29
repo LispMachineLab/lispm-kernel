@@ -1,0 +1,512 @@
+;;; lispm-kernel-prolog.el --- Embedded Prolog query client for lispm-kernel -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Ryan.K
+
+;; Author: Ryan.K
+;; URL: https://github.com/LispMachineLab/lispm-kernel
+;; Package-Requires: ((emacs "30.1"))
+;; SPDX-License-Identifier: AGPL-3.0-or-later
+
+;; This file is not part of GNU Emacs.
+
+;; This program is free software; you can redistribute it and/or modify
+;; it under the terms of the GNU Affero General Public License as published
+;; by the Free Software Foundation, either version 3 of the License, or
+;; (at your option) any later version.
+
+;; This program is distributed in the hope that it will be useful,
+;; but WITHOUT ANY WARRANTY; without even the implied warranty of
+;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+;; GNU Affero General Public License for more details.
+
+;; You should have received a copy of the GNU Affero General Public License
+;; along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+;;; Commentary:
+
+;; Emacs Lisp client for `lispm-kernel''s embedded Prolog engine over
+;; projected Org-mode facts and Merkle diff state.
+;;
+;; Extracts `#+begin_src prolog' rule blocks from Org files, synchronizes
+;; Org workspace files incrementally by SHA-256 content hash, and exposes
+;; asynchronous RPC wrappers (`lispm-kernel-prolog-check',
+;; `lispm-kernel-prolog-query', `lispm-kernel-prolog-explain') plus read-only
+;; relational query helpers for `lispm-agent'.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'lispm-kernel)
+
+(define-error 'lispm-kernel-prolog-error "LispM kernel Prolog error" 'lispm-kernel-error)
+
+(defvar lispm-kernel-prolog--synced-hashes (make-hash-table :test #'eq :weakness 'key)
+  "Weak map from RUNTIME -> hash table of `(WORKSPACE . REL-PATH)' -> SHA-256 hex.")
+
+(defvar lispm-kernel-prolog--retry-handles (make-hash-table :test #'eq :weakness 'key)
+  "Weak map from RUNTIME -> hash table of ORIG-ID -> retry handle plist.")
+
+(defun lispm-kernel-prolog--retry-table (runtime &optional create)
+  "Return the per-RUNTIME retry handle table."
+  (or (gethash runtime lispm-kernel-prolog--retry-handles)
+      (when create
+        (let ((tbl (make-hash-table :test #'eql)))
+          (puthash runtime tbl lispm-kernel-prolog--retry-handles)
+          tbl))))
+
+(defun lispm-kernel-prolog--cancel-retry (runtime id)
+  "Propagate `lispm-kernel-cancel' from ORIG-ID to an active cache-miss retry."
+  (when-let* ((tbl (lispm-kernel-prolog--retry-table runtime))
+              (handle (gethash id tbl)))
+    (plist-put handle :cancelled t)
+    (when-let* ((retry-id (plist-get handle :retry-id)))
+      (plist-put handle :retry-id nil)
+      (lispm-kernel-cancel runtime retry-id))))
+
+(advice-add 'lispm-kernel-cancel :after #'lispm-kernel-prolog--cancel-retry)
+
+;;;; Pure Org block extraction & incremental hash sync
+
+(defun lispm-kernel-prolog-extract-blocks-from-string (text &optional file)
+  "Extract `#+begin_src prolog' blocks from Org TEXT for optional FILE.
+Return a list of plists `(:file FILE :line LINE :code STRING)'."
+  (let ((lines (split-string text "\r?\n"))
+        (line-no 0)
+        (in-block nil)
+        (in-other-block nil)
+        (in-comment nil)
+        (comment-subtree-level nil)
+        (start-line 0)
+        (acc nil)
+        (blocks nil))
+    (dolist (line lines)
+      (setq line-no (1+ line-no))
+      (let ((down (downcase line)))
+        (cond
+         (in-comment
+          (when (string-match-p "\\`[ \t]*#\\+end_comment[ \t]*\\'" down)
+            (setq in-comment nil)))
+         (in-block
+          (if (string-match-p "\\`[ \t]*#\\+end_src[ \t]*\\'" down)
+              (progn
+                (push (list :file (or file "")
+                            :line start-line
+                            :code (mapconcat #'identity (nreverse acc) "\n"))
+                      blocks)
+                (setq in-block nil acc nil))
+            (push line acc)))
+         (in-other-block
+          (when (string-match-p "\\`[ \t]*#\\+end_src[ \t]*\\'" down)
+            (setq in-other-block nil)))
+         (comment-subtree-level
+          (let ((case-fold-search nil))
+            (when (string-match "\\`\\(\\*+\\)[ \t]+\\(.*\\)\\'" line)
+              (let ((lvl (length (match-string 1 line)))
+                    (rest (match-string 2 line)))
+                (when (<= lvl comment-subtree-level)
+                  (setq comment-subtree-level
+                        (when (string-match-p
+                               "\\`\\(?:[^ \t]+[ \t]+\\)?\\(?:\\[#.\\][ \t]+\\)?COMMENT\\(?:[ \t]\\|\\'\\)"
+                               rest)
+                          lvl)))))))
+         ((let ((case-fold-search nil))
+            (string-match
+             "\\`\\(\\*+\\)[ \t]+\\(?:[^ \t]+[ \t]+\\)?\\(?:\\[#.\\][ \t]+\\)?COMMENT\\(?:[ \t]\\|\\'\\)"
+             line))
+          (setq comment-subtree-level (length (match-string 1 line))))
+         ((string-match-p "\\`[ \t]*#\\+begin_comment\\(?:[ \t].*\\)?\\'" down)
+          (setq in-comment t))
+         ((string-match-p "\\`[ \t]*#\\+begin_src[ \t]+prolog\\(?:[ \t].*\\)?\\'" down)
+          (setq in-block t start-line (1+ line-no) acc nil))
+         ((string-match-p "\\`[ \t]*#\\+begin_src\\(?:[ \t].*\\)?\\'" down)
+          (setq in-other-block t)))))
+    (nreverse blocks)))
+
+(defun lispm-kernel-prolog-extract-blocks (file)
+  "Read Org FILE and return extracted `#+begin_src prolog' block plists."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (lispm-kernel-prolog-extract-blocks-from-string
+     (buffer-substring-no-properties (point-min) (point-max))
+     file)))
+
+(defun lispm-kernel-prolog--runtime-cache (runtime &optional create)
+  "Return the per-RUNTIME hash table of synced file hashes."
+  (or (gethash runtime lispm-kernel-prolog--synced-hashes)
+      (when create
+        (let ((tbl (make-hash-table :test #'equal)))
+          (puthash runtime tbl lispm-kernel-prolog--synced-hashes)
+          tbl))))
+
+(defun lispm-kernel-prolog-reset-sync-cache (&optional runtime)
+  "Clear cached synced file hashes for RUNTIME, or all runtimes if NIL."
+  (if (null runtime)
+      (clrhash lispm-kernel-prolog--synced-hashes)
+    (remhash runtime lispm-kernel-prolog--synced-hashes)))
+
+(defun lispm-kernel-prolog--read-file-text (abs-path)
+  "Return UTF-8 text of ABS-PATH without modifying buffers."
+  (with-temp-buffer
+    (let ((coding-system-for-read 'utf-8-unix))
+      (insert-file-contents abs-path))
+    (buffer-substring-no-properties (point-min) (point-max))))
+
+(defun lispm-kernel-prolog--commit-synced-hashes (sent-hashes)
+  "Record SENT-HASHES `(((RUNTIME WORKSPACE REL) . HASH) ...)' as acknowledged."
+  (dolist (entry sent-hashes)
+    (let* ((key (car entry))
+           (rt (car key))
+           (subkey (cons (cadr key) (caddr key)))
+           (tbl (lispm-kernel-prolog--runtime-cache rt t)))
+      (puthash subkey (cdr entry) tbl))))
+
+(defun lispm-kernel-prolog--invalidate-workspace-hashes (runtime workspace)
+  "Forget synced file hashes for WORKSPACE on RUNTIME so next call resends text."
+  (when-let* ((tbl (lispm-kernel-prolog--runtime-cache runtime)))
+    (let ((keys nil))
+      (maphash (lambda (k _v)
+                 (when (equal (car k) workspace)
+                   (push k keys)))
+               tbl)
+      (dolist (k keys)
+        (remhash k tbl)))))
+
+(defun lispm-kernel-prolog--normalize-sexp (form)
+  "Encode S-expression Prolog variables (`:?x' or `?x') as wire-safe `(:var \"X\")'."
+  (cond
+   ((symbolp form)
+    (let ((name (symbol-name form)))
+      (cond
+       ((string-prefix-p ":?" name)
+        (list :var (upcase (substring name 2))))
+       ((string-prefix-p "?" name)
+        (list :var (upcase (substring name 1))))
+       (t form))))
+   ((consp form)
+    (mapcar #'lispm-kernel-prolog--normalize-sexp form))
+   ((vectorp form)
+    (vconcat (mapcar #'lispm-kernel-prolog--normalize-sexp form)))
+   (t form)))
+
+(defun lispm-kernel-prolog-prepare-files (runtime workspace files &optional root)
+  "Prepare incremental file specs for FILES in WORKSPACE on RUNTIME.
+Each element of FILES may be a file path string or a plist
+`(:path REL :text TEXT)'.  Unchanged files (matching SHA-256 already
+acknowledged by RUNTIME) omit `:text' so the kernel reuses its cached
+projection.  Returns `:files', `:extracted-rules', and `:sent-hashes'
+without mutating the sync cache until the kernel acknowledges the request."
+  (let ((specs nil)
+        (full-specs nil)
+        (rules-parts nil)
+        (sent-hashes nil)
+        (all-hashes nil)
+        (norm-root (when root (expand-file-name root))))
+    (dolist (entry files)
+      (let* ((abs (cond
+                   ((stringp entry)
+                    (expand-file-name entry norm-root))
+                   ((and (listp entry) (plist-get entry :abs-path))
+                    (expand-file-name (plist-get entry :abs-path) norm-root))
+                   ((and (listp entry) (null (plist-get entry :text))
+                         (plist-get entry :path))
+                    (expand-file-name (plist-get entry :path) norm-root))
+                   ((listp entry) nil)
+                   (t (signal 'lispm-kernel-prolog-error
+                              (list (format "Invalid file spec: %S" entry))))))
+             (rel (cond
+                   ((stringp entry)
+                    (if norm-root (file-relative-name abs norm-root) entry))
+                   ((listp entry)
+                    (let ((p (plist-get entry :path)))
+                      (cond
+                       ((and p norm-root (file-name-absolute-p p))
+                        (file-relative-name (expand-file-name p) norm-root))
+                       (p p)
+                       (abs (if norm-root (file-relative-name abs norm-root) abs)))))
+                   (t (signal 'lispm-kernel-prolog-error
+                              (list (format "Invalid file spec: %S" entry))))))
+             (text (if (and (listp entry) (stringp (plist-get entry :text)))
+                       (plist-get entry :text)
+                     (lispm-kernel-prolog--read-file-text abs)))
+             (hash (secure-hash 'sha256 (encode-coding-string text 'utf-8)))
+             (cache-key (list runtime workspace rel))
+             (rt-tbl (lispm-kernel-prolog--runtime-cache runtime))
+             (prev-hash (and rt-tbl (gethash (cons workspace rel) rt-tbl))))
+        (dolist (blk (lispm-kernel-prolog-extract-blocks-from-string text rel))
+          (push (plist-get blk :code) rules-parts))
+        (push (cons cache-key hash) all-hashes)
+        (push (list :path rel :hash hash :text text) full-specs)
+        (if (and prev-hash (string= prev-hash hash))
+            (push (list :path rel :hash hash) specs)
+          (push (cons cache-key hash) sent-hashes)
+          (push (list :path rel :hash hash :text text) specs))))
+    (list :files (nreverse specs)
+          :full-files (nreverse full-specs)
+          :extracted-rules (when rules-parts
+                             (mapconcat #'identity (nreverse rules-parts) "\n"))
+          :sent-hashes (nreverse sent-hashes)
+          :all-hashes (nreverse all-hashes))))
+
+;;;; Core RPC wrappers
+
+(defun lispm-kernel-prolog--submit (runtime job payload on-result owner generation timeout)
+  "Submit Prolog JOB with PAYLOAD to RUNTIME, notifying ON-RESULT."
+  (unless (lispm-kernel-live-p runtime)
+    (signal 'lispm-kernel-prolog-error '("Kernel runtime is not running")))
+  (lispm-kernel-submit runtime job payload
+                       :owner owner
+                       :generation generation
+                       :timeout timeout
+                       :on-result on-result))
+
+(cl-defun lispm-kernel-prolog-check (runtime
+                                     &key rules rules-sexp query query-sexp
+                                     known-predicates prelude
+                                     (owner 0) (generation 0)
+                                     (timeout lispm-kernel-request-timeout)
+                                     on-result)
+  "Run syntax and static checks (`prolog-check') on RUNTIME.
+Pass the diagnostics plist to ON-RESULT."
+  (lispm-kernel-prolog--submit
+   runtime 'prolog-check
+   `(,@(when rules (list :rules rules))
+     ,@(when rules-sexp (list :rules-sexp (lispm-kernel-prolog--normalize-sexp rules-sexp)))
+     ,@(when query (list :query query))
+     ,@(when query-sexp (list :query-sexp (lispm-kernel-prolog--normalize-sexp query-sexp)))
+     ,@(when known-predicates (list :known-predicates known-predicates))
+     ,@(when prelude (list :prelude t)))
+   on-result owner generation timeout))
+
+(defun lispm-kernel-prolog--build-query-payload
+    (runtime workspace files root merkle changed-files rules rules-sexp
+             query query-sexp table auto-table prelude include-org-blocks
+             max-steps max-depth max-solutions trace)
+  "Construct plist `(:payload P :full-payload FP :sent-hashes SH :all-hashes AH)'."
+  (let* ((effective-root (or root (and (listp merkle) (plist-get merkle :root))))
+         (prepared (when files
+                     (lispm-kernel-prolog-prepare-files runtime workspace files effective-root)))
+         (file-specs (plist-get prepared :files))
+         (full-specs (plist-get prepared :full-files))
+         (sent-hashes (plist-get prepared :sent-hashes))
+         (all-hashes (plist-get prepared :all-hashes))
+         (make-payload
+          (lambda (fspecs)
+            `(,@(when workspace (list :workspace workspace))
+              ,@(when fspecs (list :files fspecs))
+              ,@(when merkle (list :merkle merkle))
+              ,@(when changed-files (list :changed-files changed-files))
+              ,@(when rules (list :rules rules))
+              ,@(when rules-sexp (list :rules-sexp (lispm-kernel-prolog--normalize-sexp rules-sexp)))
+              ,@(when query (list :query query))
+              ,@(when query-sexp (list :query-sexp (lispm-kernel-prolog--normalize-sexp query-sexp)))
+              ,@(when table (list :table table))
+              ,@(when auto-table (list :auto-table t))
+              ,@(when prelude (list :prelude t))
+              ,@(when include-org-blocks (list :include-org-blocks t))
+              ,@(when max-steps (list :max-steps max-steps))
+              ,@(when max-depth (list :max-depth max-depth))
+              ,@(when max-solutions (list :max-solutions max-solutions))
+              ,@(when trace (list :trace t))))))
+    (list :payload (funcall make-payload file-specs)
+          :full-payload (when full-specs (funcall make-payload full-specs))
+          :sent-hashes sent-hashes
+          :all-hashes all-hashes)))
+
+(defun lispm-kernel-prolog--cache-miss-error-p (value)
+  "Return non-nil when kernel error VALUE indicates an evicted hash-only Org file."
+  (and (stringp value)
+       (string-match-p "Cache miss for hash-only Org file" value)))
+
+(defun lispm-kernel-prolog--prune-retries (runtime rt-retries)
+  "Remove settled or superseded retry handles from RT-RETRIES for RUNTIME."
+  (when (and rt-retries (lispm-kernel-runtime-p runtime))
+    (let ((reqs (lispm-kernel-runtime-requests runtime))
+          (gens (lispm-kernel-runtime-generations runtime))
+          (stale nil))
+      (maphash
+       (lambda (orig-id handle)
+         (let ((retry-id (plist-get handle :retry-id))
+               (h-owner (plist-get handle :owner))
+               (h-gen (plist-get handle :generation)))
+           (when (or (and (not (gethash orig-id reqs))
+                          (not (and retry-id (gethash retry-id reqs))))
+                     (and (numberp h-gen)
+                          (/= h-gen (gethash h-owner gens 0))))
+             (push orig-id stale))))
+       rt-retries)
+      (dolist (id stale)
+        (remhash id rt-retries)))))
+
+(defun lispm-kernel-prolog--submit-with-retry
+    (runtime job workspace built owner generation timeout on-solution on-result)
+  "Submit JOB with BUILT payload, retrying once with snapshot text on cache miss.
+Maintains cancellation through the returned request ID across retries."
+  (let* ((deadline (when (numberp timeout) (+ (float-time) timeout)))
+         (payload (plist-get built :payload))
+         (full-payload (plist-get built :full-payload))
+         (sent-hashes (plist-get built :sent-hashes))
+         (all-hashes (plist-get built :all-hashes))
+         (had-omitted (and full-payload (< (length sent-hashes) (length all-hashes))))
+         (handle (list :cancelled nil :retry-id nil :owner owner :generation generation))
+         (rt-retries (lispm-kernel-prolog--retry-table runtime t))
+         (orig-id nil))
+    (lispm-kernel-prolog--prune-retries runtime rt-retries)
+    (setq orig-id
+          (lispm-kernel-prolog--submit
+           runtime job payload
+           (lambda (kind value)
+             (cond
+              ((eq kind 'chunk)
+               (when on-solution (funcall on-solution value)))
+              ((and (memq kind '(failed error)) had-omitted
+                    (lispm-kernel-prolog--cache-miss-error-p value))
+               (lispm-kernel-prolog--invalidate-workspace-hashes runtime workspace)
+               (cond
+                ((plist-get handle :cancelled)
+                 (remhash orig-id rt-retries)
+                 (when on-result (funcall on-result 'cancelled nil)))
+                ((and deadline (<= (- deadline (float-time)) 0))
+                 (remhash orig-id rt-retries)
+                 (when on-result (funcall on-result 'timeout nil)))
+                (t
+                 (condition-case err
+                     (let* ((remaining (when deadline (- deadline (float-time))))
+                            (retry-id
+                             (lispm-kernel-prolog--submit
+                              runtime job full-payload
+                              (lambda (rk rv)
+                                (if (eq rk 'chunk)
+                                    (when on-solution (funcall on-solution rv))
+                                  (remhash orig-id rt-retries)
+                                  (when (eq rk 'success)
+                                    (lispm-kernel-prolog--commit-synced-hashes all-hashes))
+                                  (when on-result (funcall on-result rk rv))))
+                              owner generation remaining)))
+                       (plist-put handle :retry-id retry-id))
+                   (error
+                    (remhash orig-id rt-retries)
+                    (when on-result
+                      (funcall on-result 'failed (error-message-string err))))))))
+              (t
+               (remhash orig-id rt-retries)
+               (cond
+                ((eq kind 'success)
+                 (lispm-kernel-prolog--commit-synced-hashes sent-hashes))
+                ((memq kind '(failed error))
+                 (lispm-kernel-prolog--invalidate-workspace-hashes runtime workspace)))
+               (when on-result (funcall on-result kind value)))))
+           owner generation timeout))
+    (puthash orig-id handle rt-retries)
+    orig-id))
+
+(cl-defun lispm-kernel-prolog-query (runtime
+                                     &key (workspace "default") files root
+                                     merkle changed-files rules rules-sexp
+                                     query query-sexp table auto-table
+                                     prelude (include-org-blocks t)
+                                     max-steps max-depth max-solutions trace
+                                     (owner 0) (generation 0)
+                                     (timeout lispm-kernel-request-timeout)
+                                     on-solution on-result)
+  "Execute a bounded Prolog query on RUNTIME over projected Org/Merkle facts.
+When ON-SOLUTION is non-nil, call it with each streamed solution plist as
+chunks arrive.  Call ON-RESULT with `(KIND VALUE)' for the final status.
+Transparently resends the original Org snapshot once on cache eviction."
+  (let ((built (lispm-kernel-prolog--build-query-payload
+                runtime workspace files root merkle changed-files
+                rules rules-sexp query query-sexp table auto-table
+                prelude include-org-blocks max-steps max-depth max-solutions trace)))
+    (lispm-kernel-prolog--submit-with-retry
+     runtime 'prolog-query workspace built owner generation timeout
+     on-solution on-result)))
+
+(cl-defun lispm-kernel-prolog-explain (runtime
+                                       &key (workspace "default") files root
+                                       merkle changed-files rules rules-sexp
+                                       query query-sexp table auto-table
+                                       prelude (include-org-blocks t)
+                                       max-steps max-depth
+                                       (owner 0) (generation 0)
+                                       (timeout lispm-kernel-request-timeout)
+                                       on-result)
+  "Return derivation tree or failing goals for a Prolog query on RUNTIME."
+  (let ((built (lispm-kernel-prolog--build-query-payload
+                runtime workspace files root merkle changed-files
+                rules rules-sexp query query-sexp table auto-table
+                prelude include-org-blocks max-steps max-depth nil nil)))
+    (lispm-kernel-prolog--submit-with-retry
+     runtime 'prolog-explain workspace built owner generation timeout
+     nil on-result)))
+
+;;;; Read-only query helpers for lispm-agent
+
+(cl-defun lispm-kernel-prolog-actionable-tasks (runtime files
+                                                        &key (workspace "default") root
+                                                        rules max-solutions
+                                                        (owner 0) (generation 0)
+                                                        (timeout lispm-kernel-request-timeout)
+                                                        on-solution on-result)
+  "Query transitively unblocked, cycle-free actionable tasks across Org FILES."
+  (lispm-kernel-prolog-query
+   runtime
+   :workspace workspace
+   :files files
+   :root root
+   :rules rules
+   :prelude t
+   :query "actionable_task(File, Id, Title)."
+   :max-solutions max-solutions
+   :owner owner
+   :generation generation
+   :timeout timeout
+   :on-solution on-solution
+   :on-result on-result))
+
+(cl-defun lispm-kernel-prolog-stale-notes (runtime files
+                                                   &key (workspace "default") root
+                                                   merkle changed-files rules max-solutions
+                                                   (owner 0) (generation 0)
+                                                   (timeout lispm-kernel-request-timeout)
+                                                   on-solution on-result)
+  "Query Org headings linked to files changed in MERKLE or CHANGED-FILES."
+  (lispm-kernel-prolog-query
+   runtime
+   :workspace workspace
+   :files files
+   :root root
+   :merkle merkle
+   :changed-files changed-files
+   :rules rules
+   :prelude t
+   :query "stale_node(File, Id, Title, Path)."
+   :max-solutions max-solutions
+   :owner owner
+   :generation generation
+   :timeout timeout
+   :on-solution on-solution
+   :on-result on-result))
+
+(cl-defun lispm-kernel-prolog-agent-conflicts (runtime files
+                                                       &key (workspace "default") root
+                                                       rules max-solutions
+                                                       (owner 0) (generation 0)
+                                                       (timeout lispm-kernel-request-timeout)
+                                                       on-solution on-result)
+  "Query multi-agent workspace conflicts across Org FILES."
+  (lispm-kernel-prolog-query
+   runtime
+   :workspace workspace
+   :files files
+   :root root
+   :rules rules
+   :prelude t
+   :query "workspace_conflict(Workspace, Agent1, Id1, Agent2, Id2)."
+   :max-solutions max-solutions
+   :owner owner
+   :generation generation
+   :timeout timeout
+   :on-solution on-solution
+   :on-result on-result))
+
+(provide 'lispm-kernel-prolog)
+;;; lispm-kernel-prolog.el ends here
