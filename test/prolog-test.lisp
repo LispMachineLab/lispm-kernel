@@ -923,4 +923,21 @@ append(X11, X11, X12), append(X12, X12, X13), append(X13, X13, X14).
   ;; 68. Named underscore-prefixed query variables are preserved in bindings
   (let ((res (prolog-run-iso "p(a)." "p(_Result).")))
     (is (= 1 (getf res :count)))
-    (is (equal "a" (binding-value (first (getf res :solutions)) "_Result")))))
+    (is (equal "a" (binding-value (first (getf res :solutions)) "_Result"))))
+  ;; 69. Org #+begin_example blocks are excluded from links and Prolog rules
+  (let* ((org (format nil "* TODO Doc~%:PROPERTIES:~%:ID: t-doc~%:END:~%~
+#+begin_example~%[[file:example.el]]~%#+begin_src prolog~%doc_rule(1).~%#+end_src~%#+end_example~%")))
+    (multiple-value-bind (facts blocks) (lispm-kernel/prolog:project-org-text "ex.org" org)
+      (let ((prog (lispm-kernel/prolog:compile-program facts)))
+        (multiple-value-bind (goals qvars)
+            (lispm-kernel/prolog:parse-prolog-query "link('t-doc', file, _).")
+          (is (= 0 (getf (lispm-kernel/prolog:run-query prog goals qvars) :count)))))
+      (is (= 0 (length blocks)))))
+  ;; 70. Unterminated :PROPERTIES: drawer recovers cleanly at the next heading
+  (let* ((org (format nil "* TODO First~%:PROPERTIES:~%:ID: t-1~%* TODO Second~%:PROPERTIES:~%:ID: t-2~%:END:~%"))
+         (facts (lispm-kernel/prolog:project-org-text "unterm.org" org))
+         (prog (lispm-kernel/prolog:compile-program facts)))
+    (multiple-value-bind (goals qvars)
+        (lispm-kernel/prolog:parse-prolog-query "heading('unterm.org', Id, _, _, 'TODO').")
+      (let ((res (lispm-kernel/prolog:run-query prog goals qvars)))
+        (is (= 2 (getf res :count)))))))

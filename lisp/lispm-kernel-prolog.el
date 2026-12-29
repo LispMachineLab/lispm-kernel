@@ -47,7 +47,7 @@
   "Weak map from RUNTIME -> hash table of ORIG-ID -> retry handle plist.")
 
 (defun lispm-kernel-prolog--retry-table (runtime &optional create)
-  "Return the per-RUNTIME retry handle table."
+  "Return retry handle table for RUNTIME; allocate when CREATE is non-nil."
   (or (gethash runtime lispm-kernel-prolog--retry-handles)
       (when create
         (let ((tbl (make-hash-table :test #'eql)))
@@ -55,7 +55,7 @@
           tbl))))
 
 (defun lispm-kernel-prolog--cancel-retry (runtime id)
-  "Propagate `lispm-kernel-cancel' from ORIG-ID to an active cache-miss retry."
+  "Propagate `lispm-kernel-cancel' on RUNTIME from ID to any active retry."
   (when-let* ((tbl (lispm-kernel-prolog--retry-table runtime))
               (handle (gethash id tbl)))
     (plist-put handle :cancelled t)
@@ -67,18 +67,73 @@
 
 ;;;; Pure Org block extraction & incremental hash sync
 
+(defconst lispm-kernel-prolog--default-todo-keywords
+  '("TODO" "NEXT" "IN-PROGRESS" "WAITING" "BLOCKED" "DONE" "CANCELLED" "CANCELED")
+  "Default Org TODO keywords matching kernel `*default-todo-keywords*'.")
+
+(defun lispm-kernel-prolog--comment-heading-level (line keywords)
+  "Return heading level if LINE is a `* [TODO] [#X] COMMENT' heading, else nil.
+KEYWORDS is the active list of Org TODO keywords for the file."
+  (let ((case-fold-search nil))
+    (when (string-match "\\`\\(\\*+\\)[ \t]+\\(.*\\)\\'" line)
+      (let* ((lvl (length (match-string 1 line)))
+             (rest (string-trim-left (match-string 2 line))))
+        ;; Strip optional recognized TODO keyword
+        (when (string-match "\\`\\([^ \t]+\\)[ \t]+\\(.*\\)\\'" rest)
+          (when (member (match-string 1 rest) keywords)
+            (setq rest (string-trim-left (match-string 2 rest)))))
+        ;; Strip optional priority cookie [#A]
+        (when (string-match "\\`\\[#.\\][ \t]+\\(.*\\)\\'" rest)
+          (setq rest (string-trim-left (match-string 1 rest))))
+        (when (string-match-p "\\`COMMENT\\(?:[ \t]\\|\\'\\)" rest)
+          lvl)))))
+
+(defun lispm-kernel-prolog--extract-todo-keywords (lines)
+  "Return file-local TODO keywords from `#+TODO:' in LINES, or defaults."
+  (let ((in-src nil)
+        (in-comment nil)
+        (in-example nil)
+        (declared nil))
+    (dolist (line lines)
+      (let ((down (downcase line)))
+        (cond
+         (in-comment
+          (when (string-match-p "\\`[ \t]*#\\+end_comment[ \t]*\\'" down)
+            (setq in-comment nil)))
+         (in-example
+          (when (string-match-p "\\`[ \t]*#\\+end_example[ \t]*\\'" down)
+            (setq in-example nil)))
+         (in-src
+          (when (string-match-p "\\`[ \t]*#\\+end_src[ \t]*\\'" down)
+            (setq in-src nil)))
+         ((string-match-p "\\`[ \t]*#\\+begin_comment\\(?:[ \t].*\\)?\\'" down)
+          (setq in-comment t))
+         ((string-match-p "\\`[ \t]*#\\+begin_example\\(?:[ \t].*\\)?\\'" down)
+          (setq in-example t))
+         ((string-match-p "\\`[ \t]*#\\+begin_src\\(?:[ \t].*\\)?\\'" down)
+          (setq in-src t))
+         ((string-match "\\`[ \t]*#\\+\\(?:seq_\\)?todo:[ \t]*\\(.*\\)\\'" down)
+          (let* ((raw (substring line (- (length line) (length (match-string 1 down))))))
+            (dolist (w (split-string raw "[ \t,]+" t))
+              (unless (string= w "|")
+                (let ((kw (if (string-match "\\`\\([^(]+\\)(" w) (match-string 1 w) w)))
+                  (cl-pushnew kw declared :test #'string=)))))))))
+    (or declared lispm-kernel-prolog--default-todo-keywords)))
+
 (defun lispm-kernel-prolog-extract-blocks-from-string (text &optional file)
   "Extract `#+begin_src prolog' blocks from Org TEXT for optional FILE.
 Return a list of plists `(:file FILE :line LINE :code STRING)'."
-  (let ((lines (split-string text "\r?\n"))
-        (line-no 0)
-        (in-block nil)
-        (in-other-block nil)
-        (in-comment nil)
-        (comment-subtree-level nil)
-        (start-line 0)
-        (acc nil)
-        (blocks nil))
+  (let* ((lines (split-string text "\r?\n"))
+         (keywords (lispm-kernel-prolog--extract-todo-keywords lines))
+         (line-no 0)
+         (in-block nil)
+         (in-other-block nil)
+         (in-comment nil)
+         (in-example nil)
+         (comment-subtree-level nil)
+         (start-line 0)
+         (acc nil)
+         (blocks nil))
     (dolist (line lines)
       (setq line-no (1+ line-no))
       (let ((down (downcase line)))
@@ -86,6 +141,9 @@ Return a list of plists `(:file FILE :line LINE :code STRING)'."
          (in-comment
           (when (string-match-p "\\`[ \t]*#\\+end_comment[ \t]*\\'" down)
             (setq in-comment nil)))
+         (in-example
+          (when (string-match-p "\\`[ \t]*#\\+end_example[ \t]*\\'" down)
+            (setq in-example nil)))
          (in-block
           (if (string-match-p "\\`[ \t]*#\\+end_src[ \t]*\\'" down)
               (progn
@@ -99,23 +157,18 @@ Return a list of plists `(:file FILE :line LINE :code STRING)'."
           (when (string-match-p "\\`[ \t]*#\\+end_src[ \t]*\\'" down)
             (setq in-other-block nil)))
          (comment-subtree-level
-          (let ((case-fold-search nil))
-            (when (string-match "\\`\\(\\*+\\)[ \t]+\\(.*\\)\\'" line)
-              (let ((lvl (length (match-string 1 line)))
-                    (rest (match-string 2 line)))
-                (when (<= lvl comment-subtree-level)
-                  (setq comment-subtree-level
-                        (when (string-match-p
-                               "\\`\\(?:[^ \t]+[ \t]+\\)?\\(?:\\[#.\\][ \t]+\\)?COMMENT\\(?:[ \t]\\|\\'\\)"
-                               rest)
-                          lvl)))))))
-         ((let ((case-fold-search nil))
-            (string-match
-             "\\`\\(\\*+\\)[ \t]+\\(?:[^ \t]+[ \t]+\\)?\\(?:\\[#.\\][ \t]+\\)?COMMENT\\(?:[ \t]\\|\\'\\)"
-             line))
-          (setq comment-subtree-level (length (match-string 1 line))))
+          (when (string-match "\\`\\(\\*+\\)[ \t]+" line)
+            (let ((lvl (length (match-string 1 line))))
+              (when (<= lvl comment-subtree-level)
+                (setq comment-subtree-level
+                      (lispm-kernel-prolog--comment-heading-level line keywords))))))
+         ((lispm-kernel-prolog--comment-heading-level line keywords)
+          (setq comment-subtree-level
+                (lispm-kernel-prolog--comment-heading-level line keywords)))
          ((string-match-p "\\`[ \t]*#\\+begin_comment\\(?:[ \t].*\\)?\\'" down)
           (setq in-comment t))
+         ((string-match-p "\\`[ \t]*#\\+begin_example\\(?:[ \t].*\\)?\\'" down)
+          (setq in-example t))
          ((string-match-p "\\`[ \t]*#\\+begin_src[ \t]+prolog\\(?:[ \t].*\\)?\\'" down)
           (setq in-block t start-line (1+ line-no) acc nil))
          ((string-match-p "\\`[ \t]*#\\+begin_src\\(?:[ \t].*\\)?\\'" down)
@@ -131,7 +184,7 @@ Return a list of plists `(:file FILE :line LINE :code STRING)'."
      file)))
 
 (defun lispm-kernel-prolog--runtime-cache (runtime &optional create)
-  "Return the per-RUNTIME hash table of synced file hashes."
+  "Return synced file-hash table for RUNTIME; allocate when CREATE is non-nil."
   (or (gethash runtime lispm-kernel-prolog--synced-hashes)
       (when create
         (let ((tbl (make-hash-table :test #'equal)))
@@ -172,7 +225,7 @@ Return a list of plists `(:file FILE :line LINE :code STRING)'."
         (remhash k tbl)))))
 
 (defun lispm-kernel-prolog--normalize-sexp (form)
-  "Encode S-expression Prolog variables (`:?x' or `?x') as wire-safe `(:var \"X\")'."
+  "Encode S-expr Prolog variables in FORM as wire-safe `(:var \"X\")' lists."
   (cond
    ((symbolp form)
     (let ((name (symbol-name form)))
@@ -266,7 +319,9 @@ without mutating the sync cache until the kernel acknowledges the request."
                                      (timeout lispm-kernel-request-timeout)
                                      on-result)
   "Run syntax and static checks (`prolog-check') on RUNTIME.
-Pass the diagnostics plist to ON-RESULT."
+Checks RULES, RULES-SEXP, QUERY, and QUERY-SEXP against KNOWN-PREDICATES
+and optional PRELUDE.  Submits with OWNER, GENERATION, and TIMEOUT,
+passing the diagnostics plist to ON-RESULT."
   (lispm-kernel-prolog--submit
    runtime 'prolog-check
    `(,@(when rules (list :rules rules))
@@ -281,7 +336,10 @@ Pass the diagnostics plist to ON-RESULT."
     (runtime workspace files root merkle changed-files rules rules-sexp
              query query-sexp table auto-table prelude include-org-blocks
              max-steps max-depth max-solutions trace)
-  "Construct plist `(:payload P :full-payload FP :sent-hashes SH :all-hashes AH)'."
+  "Construct query payload plist for RUNTIME and WORKSPACE.
+Bundles FILES, ROOT, MERKLE, CHANGED-FILES, RULES, RULES-SEXP, QUERY,
+QUERY-SEXP, TABLE, AUTO-TABLE, PRELUDE, INCLUDE-ORG-BLOCKS, MAX-STEPS,
+MAX-DEPTH, MAX-SOLUTIONS, and TRACE."
   (let* ((effective-root (or root (and (listp merkle) (plist-get merkle :root))))
          (prepared (when files
                      (lispm-kernel-prolog-prepare-files runtime workspace files effective-root)))
@@ -339,8 +397,9 @@ Pass the diagnostics plist to ON-RESULT."
 
 (defun lispm-kernel-prolog--submit-with-retry
     (runtime job workspace built owner generation timeout on-solution on-result)
-  "Submit JOB with BUILT payload, retrying once with snapshot text on cache miss.
-Maintains cancellation through the returned request ID across retries."
+  "Submit JOB on RUNTIME for WORKSPACE with BUILT payload, retrying once.
+Forwards OWNER, GENERATION, TIMEOUT, ON-SOLUTION, and ON-RESULT while
+maintaining cancellation through the returned request ID across retries."
   (let* ((deadline (when (numberp timeout) (+ (float-time) timeout)))
          (payload (plist-get built :payload))
          (full-payload (plist-get built :full-payload))
@@ -408,10 +467,12 @@ Maintains cancellation through the returned request ID across retries."
                                      (owner 0) (generation 0)
                                      (timeout lispm-kernel-request-timeout)
                                      on-solution on-result)
-  "Execute a bounded Prolog query on RUNTIME over projected Org/Merkle facts.
-When ON-SOLUTION is non-nil, call it with each streamed solution plist as
-chunks arrive.  Call ON-RESULT with `(KIND VALUE)' for the final status.
-Transparently resends the original Org snapshot once on cache eviction."
+  "Execute a bounded Prolog query on RUNTIME over WORKSPACE facts.
+Projects FILES under ROOT plus MERKLE and CHANGED-FILES, combining RULES,
+RULES-SEXP, QUERY, QUERY-SEXP, TABLE, AUTO-TABLE, PRELUDE, and
+INCLUDE-ORG-BLOCKS under MAX-STEPS, MAX-DEPTH, MAX-SOLUTIONS, and TRACE.
+Submits with OWNER, GENERATION, and TIMEOUT, invoking ON-SOLUTION for
+chunks and ON-RESULT for completion."
   (let ((built (lispm-kernel-prolog--build-query-payload
                 runtime workspace files root merkle changed-files
                 rules rules-sexp query query-sexp table auto-table
@@ -429,7 +490,11 @@ Transparently resends the original Org snapshot once on cache eviction."
                                        (owner 0) (generation 0)
                                        (timeout lispm-kernel-request-timeout)
                                        on-result)
-  "Return derivation tree or failing goals for a Prolog query on RUNTIME."
+  "Return derivation tree or failing goals for a Prolog query on RUNTIME.
+Projects WORKSPACE FILES under ROOT plus MERKLE and CHANGED-FILES with
+RULES, RULES-SEXP, QUERY, QUERY-SEXP, TABLE, AUTO-TABLE, PRELUDE, and
+INCLUDE-ORG-BLOCKS under MAX-STEPS and MAX-DEPTH.  Submits with OWNER,
+GENERATION, TIMEOUT, and ON-RESULT."
   (let ((built (lispm-kernel-prolog--build-query-payload
                 runtime workspace files root merkle changed-files
                 rules rules-sexp query query-sexp table auto-table
@@ -446,7 +511,9 @@ Transparently resends the original Org snapshot once on cache eviction."
                                                         (owner 0) (generation 0)
                                                         (timeout lispm-kernel-request-timeout)
                                                         on-solution on-result)
-  "Query transitively unblocked, cycle-free actionable tasks across Org FILES."
+  "Query actionable tasks on RUNTIME across Org FILES in WORKSPACE.
+Normalizes paths under ROOT with optional RULES and MAX-SOLUTIONS,
+submitting with OWNER, GENERATION, TIMEOUT, ON-SOLUTION, and ON-RESULT."
   (lispm-kernel-prolog-query
    runtime
    :workspace workspace
@@ -468,7 +535,10 @@ Transparently resends the original Org snapshot once on cache eviction."
                                                    (owner 0) (generation 0)
                                                    (timeout lispm-kernel-request-timeout)
                                                    on-solution on-result)
-  "Query Org headings linked to files changed in MERKLE or CHANGED-FILES."
+  "Query Org headings on RUNTIME in WORKSPACE FILES linked to changed paths.
+Joins ROOT-relative links against MERKLE or CHANGED-FILES with optional
+RULES and MAX-SOLUTIONS, forwarding OWNER, GENERATION, TIMEOUT,
+ON-SOLUTION, and ON-RESULT."
   (lispm-kernel-prolog-query
    runtime
    :workspace workspace
@@ -492,7 +562,9 @@ Transparently resends the original Org snapshot once on cache eviction."
                                                        (owner 0) (generation 0)
                                                        (timeout lispm-kernel-request-timeout)
                                                        on-solution on-result)
-  "Query multi-agent workspace conflicts across Org FILES."
+  "Query multi-agent workspace conflicts on RUNTIME across Org FILES.
+Runs in WORKSPACE under ROOT with optional RULES and MAX-SOLUTIONS,
+forwarding OWNER, GENERATION, TIMEOUT, ON-SOLUTION, and ON-RESULT."
   (lispm-kernel-prolog-query
    runtime
    :workspace workspace

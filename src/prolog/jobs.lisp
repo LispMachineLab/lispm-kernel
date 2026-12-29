@@ -47,6 +47,43 @@
           (and prelude t)
           (and include-org-blocks t))))
 
+(defun collect-program-clauses-and-tabled
+    (workspace files merkle changed-files rules rules-sexp table prelude include-org-blocks counter)
+  "Collect clauses and tabled specs from workspace files, Merkle diff, prelude, and user rules.
+Return `(VALUES CLAUSES TABLED)'."
+  (let ((clauses '())
+        (tabled '()))
+    (flet ((collect-table-dirs (dirs)
+             (dolist (d dirs)
+               (when (eq (first d) :table)
+                 (push (list (second d) (third d)) tabled)))))
+      (when files
+        (multiple-value-bind (org-facts org-blocks)
+            (project-org-workspace files :workspace workspace)
+          (setf clauses (nconc clauses org-facts))
+          (when include-org-blocks
+            (dolist (blk org-blocks)
+              (multiple-value-bind (bcls bdirs) (parse-prolog-program (getf blk :code) counter)
+                (setf clauses (nconc clauses bcls))
+                (collect-table-dirs bdirs))))))
+      (when (or changed-files merkle)
+        (setf clauses (nconc clauses (project-merkle-changes :changed-files changed-files
+                                                             :merkle merkle))))
+      (when prelude
+        (let ((pair (parsed-default-prelude)))
+          (setf clauses (nconc clauses (copy-list (car pair))))
+          (dolist (ts (cdr pair)) (push ts tabled))))
+      (when (and (stringp rules) (plusp (length (trim-ws rules))))
+        (multiple-value-bind (rcls rdirs) (parse-prolog-program rules counter)
+          (setf clauses (nconc clauses rcls))
+          (collect-table-dirs rdirs)))
+      (when rules-sexp
+        (multiple-value-bind (scls sdirs) (sexp-to-clauses rules-sexp counter)
+          (setf clauses (nconc clauses scls))
+          (collect-table-dirs sdirs)))
+      (dolist (spec table) (push spec tabled)))
+    (values clauses tabled)))
+
 (defun assemble-program-and-query (input)
   "Parse workspace files, Merkle changes, rules, and query from RPC INPUT plist.
 Return (VALUES PROGRAM GOALS NAMED-VARS)."
@@ -65,68 +102,26 @@ Return (VALUES PROGRAM GOALS NAMED-VARS)."
                             (gethash cache-key *program-cache*))))
            (program
              (progn
-               ;; Always validate inline text hashes and keep projection cache populated
-               ;; even when reusing a compiled program.
                (when (and cached-prog files)
                  (project-org-workspace files :workspace workspace))
                (or cached-prog
-                 (let ((clauses '())
-                       (tabled '()))
-                   ;; 1. Project Org files incrementally
-                   (when files
-                     (multiple-value-bind (org-facts org-blocks)
-                         (project-org-workspace files :workspace workspace)
-                       (setf clauses (nconc clauses org-facts))
-                       (when include-org-blocks
-                         (dolist (blk org-blocks)
-                           (multiple-value-bind (bcls bdirs)
-                               (parse-prolog-program (getf blk :code) counter)
-                             (setf clauses (nconc clauses bcls))
-                             (dolist (d bdirs)
-                               (when (eq (first d) :table)
-                                 (push (list (second d) (third d)) tabled))))))))
-                   ;; 2. Project Merkle file_changed/1 facts
-                   (when (or changed-files merkle)
-                     (setf clauses (nconc clauses
-                                          (project-merkle-changes :changed-files changed-files
-                                                                  :merkle merkle))))
-                   ;; 3. Optional standard LispM prelude (pre-parsed cache)
-                   (when prelude
-                     (let ((pair (parsed-default-prelude)))
-                       (setf clauses (nconc clauses (copy-list (car pair))))
-                       (dolist (ts (cdr pair))
-                         (push ts tabled))))
-                   ;; 4. User ISO Prolog rules
-                   (when (and (stringp rules) (plusp (length (trim-ws rules))))
-                     (multiple-value-bind (rcls rdirs) (parse-prolog-program rules counter)
-                       (setf clauses (nconc clauses rcls))
-                       (dolist (d rdirs)
-                         (when (eq (first d) :table)
-                           (push (list (second d) (third d)) tabled)))))
-                   ;; 5. User S-expression rules
-                   (when rules-sexp
-                     (multiple-value-bind (scls sdirs) (sexp-to-clauses rules-sexp counter)
-                       (setf clauses (nconc clauses scls))
-                       (dolist (d sdirs)
-                         (when (eq (first d) :table)
-                           (push (list (second d) (third d)) tabled)))))
-                   ;; 6. Explicit tabled specs
-                   (dolist (spec table)
-                     (push spec tabled))
-                   (let ((compiled (compile-program clauses :tabled tabled :auto-table (and auto-table t))))
-                     (when cache-key
-                       (sb-thread:with-mutex (*org-cache-lock*)
-                         (when (>= (hash-table-count *program-cache*) 16)
-                           (clrhash *program-cache*))
-                         (setf (gethash cache-key *program-cache*) compiled)))
+                   (multiple-value-bind (clauses tabled)
+                       (collect-program-clauses-and-tabled
+                        workspace files merkle changed-files rules rules-sexp
+                        table prelude include-org-blocks counter)
+                     (let ((compiled (compile-program clauses :tabled tabled
+                                                              :auto-table (and auto-table t))))
+                       (when cache-key
+                         (sb-thread:with-mutex (*org-cache-lock*)
+                           (when (>= (hash-table-count *program-cache*) 16)
+                             (clrhash *program-cache*))
+                           (setf (gethash cache-key *program-cache*) compiled)))
                        compiled))))))
-      ;; 7. Parse query (ISO text or S-expr)
       (multiple-value-bind (goals named-vars)
           (cond
             ((and (stringp query) (plusp (length (trim-ws query))))
              (parse-prolog-query query counter))
-            (query-sexp
-             (sexp-to-query query-sexp counter))
+            (query-sexp (sexp-to-query query-sexp counter))
             (t (signal-prolog-error "Prolog query requires :query or :query-sexp")))
         (values program goals named-vars)))))
 

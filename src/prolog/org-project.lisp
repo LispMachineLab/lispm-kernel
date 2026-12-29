@@ -308,6 +308,18 @@ Preserves leading `/' when BASE-FILE is absolute."
   "Return true when LINE ends an Org comment block (`#+end_comment')."
   (string-equal (trim-ws line) "#+end_comment"))
 
+(defun begin-example-block-p (line)
+  "Return true when LINE begins an Org literal example block (`#+begin_example')."
+  (let ((trimmed (trim-ws line)))
+    (and (>= (length trimmed) 15)
+         (string-equal trimmed "#+begin_example" :end1 15)
+         (or (= (length trimmed) 15)
+             (whitespace-char-p (char trimmed 15))))))
+
+(defun end-example-block-p (line)
+  "Return true when LINE ends an Org literal example block (`#+end_example')."
+  (string-equal (trim-ws line) "#+end_example"))
+
 (defun org-comment-line-p (line)
   "Return true when LINE is an ordinary Org comment (`#' alone or followed by whitespace)."
   (let ((trimmed (trim-ws line)))
@@ -374,168 +386,134 @@ Preserves leading `/' when BASE-FILE is absolute."
             facts))
     (nreverse facts)))
 
+(defun prescan-org-todo-directives (lines default-keywords)
+  "Scan file-wide `#+TODO:'/`#+SEQ_TODO:' directives outside source/comment/example blocks
+and COMMENT subtrees. Return `(VALUES KEYWORDS OPEN-STATES DONE-STATES)'."
+  (let ((in-src nil) (in-comment nil) (in-example nil) (comment-level nil)
+        (declared-kws '()) (open-states '()) (done-states '()))
+    (dolist (line lines)
+      (cond
+        (in-comment (when (end-comment-block-p line) (setf in-comment nil)))
+        (in-example (when (end-example-block-p line) (setf in-example nil)))
+        (in-src (when (end-src-block-p line) (setf in-src nil)))
+        (comment-level
+         (let ((lvl (heading-stars line)))
+           (when (and lvl (<= lvl comment-level))
+             (setf comment-level nil)
+             (multiple-value-bind (title _todo _tags)
+                 (parse-heading-line line lvl (or declared-kws default-keywords))
+               (declare (ignore _todo _tags))
+               (when (commented-heading-title-p title) (setf comment-level lvl))))))
+        ((begin-comment-block-p line) (setf in-comment t))
+        ((begin-example-block-p line) (setf in-example t))
+        ((begin-any-src-block-p line) (setf in-src t))
+        (t
+         (let ((lvl (heading-stars line)))
+           (if lvl
+               (multiple-value-bind (title _todo _tags)
+                   (parse-heading-line line lvl (or declared-kws default-keywords))
+                 (declare (ignore _todo _tags))
+                 (when (commented-heading-title-p title) (setf comment-level lvl)))
+               (multiple-value-bind (extra-kw open-kw done-kw) (parse-todo-directive line)
+                 (when extra-kw
+                   (dolist (kw extra-kw) (pushnew kw declared-kws :test #'string=))
+                   (dolist (kw open-kw) (pushnew kw open-states :test #'string=))
+                   (dolist (kw done-kw) (pushnew kw done-states :test #'string=)))))))))
+    (values (or declared-kws (copy-list default-keywords)) open-states done-states)))
+
+(defun collect-org-projection-facts (file headings custom-open-states custom-done-states)
+  "Convert finalized HEADINGS and custom TODO state lists into base Prolog fact clauses."
+  (let ((all-facts '())
+        (idx 0))
+    (dolist (st (nreverse custom-open-states))
+      (push (make-pclause (make-pcompound "org_todo_state" file st "open") nil) all-facts))
+    (dolist (st (nreverse custom-done-states))
+      (push (make-pclause (make-pcompound "org_todo_state" file st "done") nil) all-facts))
+    (dolist (rec (nreverse headings))
+      (incf idx)
+      (when (zerop (logand idx 127)) (checkpoint))
+      (dolist (f (heading-record-facts rec)) (push f all-facts)))
+    (nreverse all-facts)))
+
 (defun project-org-text (file text &key (todo-keywords *default-todo-keywords*))
   "Project Org-mode TEXT from FILE into (VALUES FACT-CLAUSES PROLOG-BLOCKS).
 PROLOG-BLOCKS is a list of `(:file FILE :line LINE :code STRING)' extracted from
 `#+begin_src prolog' blocks."
   (check-type file string)
   (check-type text string)
-  (let ((lines (split-lines text))
-        (keywords (copy-list todo-keywords))
-        (headings '())
-        (stack '())
-        (current nil)
-        (in-props nil)
-        (in-prolog nil)
-        (in-other-src nil)
-        (in-comment nil)
-        (comment-subtree-level nil)
-        (prolog-start-line 0)
-        (prolog-lines '())
-        (blocks '())
-        (custom-open-states '())
-        (custom-done-states '()))
-    ;; Pre-scan file-wide #+TODO: / #+SEQ_TODO: directives outside source/comment blocks
-    ;; and COMMENT subtrees. When directives are present, their union replaces defaults.
-    (let ((scan-in-src nil)
-          (scan-in-comment nil)
-          (scan-comment-level nil)
-          (declared-kws '()))
-      (dolist (line lines)
-        (cond
-          (scan-in-comment
-           (when (end-comment-block-p line)
-             (setf scan-in-comment nil)))
-          (scan-in-src
-           (when (end-src-block-p line)
-             (setf scan-in-src nil)))
-          (scan-comment-level
-           (let ((lvl (heading-stars line)))
-             (when (and lvl (<= lvl scan-comment-level))
-               (setf scan-comment-level nil)
-               (multiple-value-bind (title _todo _tags)
-                   (parse-heading-line line lvl (or declared-kws keywords))
-                 (declare (ignore _todo _tags))
-                 (when (commented-heading-title-p title)
-                   (setf scan-comment-level lvl))))))
-          ((begin-comment-block-p line)
-           (setf scan-in-comment t))
-          ((begin-any-src-block-p line)
-           (setf scan-in-src t))
-          (t
-           (let ((lvl (heading-stars line)))
-             (if lvl
-                 (multiple-value-bind (title _todo _tags)
-                     (parse-heading-line line lvl (or declared-kws keywords))
-                   (declare (ignore _todo _tags))
-                   (when (commented-heading-title-p title)
-                     (setf scan-comment-level lvl)))
-                 (multiple-value-bind (extra-kw open-kw done-kw) (parse-todo-directive line)
-                   (when extra-kw
-                     (dolist (kw extra-kw) (pushnew kw declared-kws :test #'string=))
-                     (dolist (kw open-kw) (pushnew kw custom-open-states :test #'string=))
-                     (dolist (kw done-kw) (pushnew kw custom-done-states :test #'string=)))))))))
-      (when declared-kws
-        (setf keywords declared-kws)))
-    (flet ((flush-heading-parent (rec)
-             (loop while (and stack (>= (org-heading-rec-level (first stack))
-                                        (org-heading-rec-level rec)))
-                   do (pop stack))
-             (when stack
-               (setf (org-heading-rec-parent-id rec) (finalize-heading-id (first stack))))
-             (push rec stack)))
-      (loop for line in lines
-            for line-no from 1 do
-              (cond
-                (in-comment
-                 (when (end-comment-block-p line)
-                   (setf in-comment nil)))
-                (comment-subtree-level
-                 (let ((lvl (heading-stars line)))
-                   (when (and lvl (<= lvl comment-subtree-level))
-                     (setf comment-subtree-level nil)
-                     (multiple-value-bind (title todo tags)
-                         (parse-heading-line line lvl keywords)
-                       (if (commented-heading-title-p title)
-                           (setf comment-subtree-level lvl current nil)
-                           (let ((rec (make-org-heading-rec file line-no lvl title todo tags)))
-                             (dolist (lnk (extract-org-links title file))
-                               (push lnk (org-heading-rec-links rec)))
-                             (flush-heading-parent rec)
-                             (push rec headings)
-                             (setf current rec)))))))
-                (in-prolog
-                 (if (end-src-block-p line)
-                     (progn
-                       (push (list :file file
-                                   :line prolog-start-line
-                                   :code (format nil "~{~A~^~%~}" (nreverse prolog-lines)))
-                             blocks)
-                       (setf in-prolog nil prolog-lines nil))
-                     (push line prolog-lines)))
-                (in-other-src
-                 (when (end-src-block-p line)
-                   (setf in-other-src nil)))
-                ((begin-comment-block-p line)
-                 (setf in-comment t))
-                ((begin-prolog-block-p line)
-                 (setf in-prolog t prolog-start-line (1+ line-no) prolog-lines nil))
-                ((begin-any-src-block-p line)
-                 (setf in-other-src t))
-                (in-props
-                 (if (string-equal (trim-ws line) ":END:")
-                     (progn
-                       (setf in-props nil)
-                       (when current
-                         (finalize-heading-id current)
-                         ;; Keep parent stack updated with finalized ID.
-                         (when (and stack (eq (first stack) current))
-                           (setf (org-heading-rec-id (first stack))
-                                 (org-heading-rec-id current)))))
-                     (when current
-                       (multiple-value-bind (k v) (parse-property-line line)
-                         (when k
-                           (when (and (string= k "ID") (plusp (length v)))
-                             (setf (org-heading-rec-id current) v))
-                           (push (cons k v) (org-heading-rec-props current)))))))
-                (t
-                 (let ((lvl (heading-stars line)))
-                   (cond
-                     (lvl
-                      (multiple-value-bind (title todo tags)
-                          (parse-heading-line line lvl keywords)
-                        (if (commented-heading-title-p title)
-                            (setf comment-subtree-level lvl current nil)
-                            (let ((rec (make-org-heading-rec file line-no lvl title todo tags)))
-                              (dolist (lnk (extract-org-links title file))
-                                (push lnk (org-heading-rec-links rec)))
-                              (flush-heading-parent rec)
-                              (push rec headings)
-                              (setf current rec)))))
-                     (current
-                      (cond
-                        ((string-equal (trim-ws line) ":PROPERTIES:")
-                         (setf in-props t))
-                        ((org-comment-line-p line)
-                         nil)
-                        (t
-                         (dolist (ts (extract-planning-timestamps line))
-                           (push ts (org-heading-rec-timestamps current)))
-                         (dolist (lnk (extract-org-links line file))
-                           (push lnk (org-heading-rec-links current))))))))))))
-    (let ((all-facts '())
-          (idx 0))
-      (dolist (st (nreverse custom-open-states))
-        (push (make-pclause (make-pcompound "org_todo_state" file st "open") nil) all-facts))
-      (dolist (st (nreverse custom-done-states))
-        (push (make-pclause (make-pcompound "org_todo_state" file st "done") nil) all-facts))
-      (dolist (rec (nreverse headings))
-        (incf idx)
-        (when (zerop (logand idx 127))
-          (checkpoint))
-        (dolist (f (heading-record-facts rec))
-          (push f all-facts)))
-      (values (nreverse all-facts) (nreverse blocks)))))
+  (let ((lines (split-lines text)))
+    (multiple-value-bind (keywords custom-open-states custom-done-states)
+        (prescan-org-todo-directives lines todo-keywords)
+      (let ((headings '()) (stack '()) (current nil) (in-props nil)
+            (in-prolog nil) (in-other-src nil) (in-comment nil) (in-example nil)
+            (comment-subtree-level nil) (prolog-start-line 0) (prolog-lines '()) (blocks '()))
+        (labels ((close-props ()
+                   (setf in-props nil)
+                   (when current
+                     (finalize-heading-id current)
+                     (when (and stack (eq (first stack) current))
+                       (setf (org-heading-rec-id (first stack)) (org-heading-rec-id current)))))
+                 (open-heading (line line-no lvl)
+                   (multiple-value-bind (title todo tags) (parse-heading-line line lvl keywords)
+                     (if (commented-heading-title-p title)
+                         (setf comment-subtree-level lvl current nil)
+                         (let ((rec (make-org-heading-rec file line-no lvl title todo tags)))
+                           (dolist (lnk (extract-org-links title file))
+                             (push lnk (org-heading-rec-links rec)))
+                           (loop while (and stack (>= (org-heading-rec-level (first stack)) lvl))
+                                 do (pop stack))
+                           (when stack
+                             (setf (org-heading-rec-parent-id rec) (finalize-heading-id (first stack))))
+                           (push rec stack)
+                           (push rec headings)
+                           (setf current rec))))))
+          (loop for line in lines for line-no from 1 do
+            (cond
+              (in-comment (when (end-comment-block-p line) (setf in-comment nil)))
+              (in-example (when (end-example-block-p line) (setf in-example nil)))
+              (comment-subtree-level
+               (let ((lvl (heading-stars line)))
+                 (when (and lvl (<= lvl comment-subtree-level))
+                   (setf comment-subtree-level nil)
+                   (open-heading line line-no lvl))))
+              (in-prolog
+               (if (end-src-block-p line)
+                   (progn
+                     (push (list :file file :line prolog-start-line
+                                 :code (format nil "~{~A~^~%~}" (nreverse prolog-lines)))
+                           blocks)
+                     (setf in-prolog nil prolog-lines nil))
+                   (push line prolog-lines)))
+              (in-other-src (when (end-src-block-p line) (setf in-other-src nil)))
+              ((begin-comment-block-p line) (setf in-comment t))
+              ((begin-example-block-p line) (setf in-example t))
+              ((begin-prolog-block-p line) (setf in-prolog t prolog-start-line (1+ line-no) prolog-lines nil))
+              ((begin-any-src-block-p line) (setf in-other-src t))
+              (in-props
+               (cond
+                 ((string-equal (trim-ws line) ":END:") (close-props))
+                 ((heading-stars line) (close-props) (open-heading line line-no (heading-stars line)))
+                 (current
+                  (multiple-value-bind (k v) (parse-property-line line)
+                    (when k
+                      (when (and (string= k "ID") (plusp (length v)))
+                        (setf (org-heading-rec-id current) v))
+                      (push (cons k v) (org-heading-rec-props current)))))))
+              (t
+               (let ((lvl (heading-stars line)))
+                 (cond
+                   (lvl (open-heading line line-no lvl))
+                   (current
+                    (cond
+                      ((string-equal (trim-ws line) ":PROPERTIES:") (setf in-props t))
+                      ((org-comment-line-p line) nil)
+                      (t
+                       (dolist (ts (extract-planning-timestamps line))
+                         (push ts (org-heading-rec-timestamps current)))
+                       (dolist (lnk (extract-org-links line file))
+                         (push lnk (org-heading-rec-links current))))))))))))
+        (values (collect-org-projection-facts file headings custom-open-states custom-done-states)
+                (nreverse blocks))))))
 
 ;;;; Incremental content-hash workspace cache
 
