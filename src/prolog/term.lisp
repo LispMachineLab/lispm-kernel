@@ -297,10 +297,9 @@ Iterative, DAG-aware, and stack-safe."
   (cond
     ((pvar-p d) 0)
     ((integerp d) 1)
-    ((pnil-p d) 2)
-    ((stringp d) 3)
-    ((pcompound-p d) 4)
-    (t 5)))
+    ((or (pnil-p d) (stringp d)) 2)
+    ((pcompound-p d) 3)
+    (t 4)))
 
 (defun term-compare (a b)
   "Compare dereferenced terms A and B in standard Prolog order: -1, 0, or 1.
@@ -329,11 +328,12 @@ Iterative, DAG-aware, and stack-safe."
               ((= ra 1)
                (cond ((< da db) (return-from term-compare -1))
                      ((> da db) (return-from term-compare 1))))
-              ((= ra 2))
+              ((= ra 2)
+               (let ((sa (if (pnil-p da) "[]" da))
+                     (sb (if (pnil-p db) "[]" db)))
+                 (cond ((string< sa sb) (return-from term-compare -1))
+                       ((string> sa sb) (return-from term-compare 1)))))
               ((= ra 3)
-               (cond ((string< da db) (return-from term-compare -1))
-                     ((string> da db) (return-from term-compare 1))))
-              ((= ra 4)
                (cond
                  ((< (pcompound-arity da) (pcompound-arity db)) (return-from term-compare -1))
                  ((> (pcompound-arity da) (pcompound-arity db)) (return-from term-compare 1))
