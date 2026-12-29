@@ -93,9 +93,11 @@ KEYWORDS is the active list of Org TODO keywords for the file."
   (let ((in-src nil)
         (in-comment nil)
         (in-example nil)
+        (comment-subtree-level nil)
         (declared nil))
     (dolist (line lines)
-      (let ((down (downcase line)))
+      (let ((down (downcase line))
+            (active-kws (or declared lispm-kernel-prolog--default-todo-keywords)))
         (cond
          (in-comment
           (when (string-match-p "\\`[ \t]*#\\+end_comment[ \t]*\\'" down)
@@ -106,6 +108,15 @@ KEYWORDS is the active list of Org TODO keywords for the file."
          (in-src
           (when (string-match-p "\\`[ \t]*#\\+end_src[ \t]*\\'" down)
             (setq in-src nil)))
+         (comment-subtree-level
+          (when (string-match "\\`\\(\\*+\\)[ \t]+" line)
+            (let ((lvl (length (match-string 1 line))))
+              (when (<= lvl comment-subtree-level)
+                (setq comment-subtree-level
+                      (lispm-kernel-prolog--comment-heading-level line active-kws))))))
+         ((lispm-kernel-prolog--comment-heading-level line active-kws)
+          (setq comment-subtree-level
+                (lispm-kernel-prolog--comment-heading-level line active-kws)))
          ((string-match-p "\\`[ \t]*#\\+begin_comment\\(?:[ \t].*\\)?\\'" down)
           (setq in-comment t))
          ((string-match-p "\\`[ \t]*#\\+begin_example\\(?:[ \t].*\\)?\\'" down)

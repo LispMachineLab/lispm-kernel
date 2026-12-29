@@ -940,4 +940,26 @@ append(X11, X11, X12), append(X12, X12, X13), append(X13, X13, X14).
     (multiple-value-bind (goals qvars)
         (lispm-kernel/prolog:parse-prolog-query "heading('unterm.org', Id, _, _, 'TODO').")
       (let ((res (lispm-kernel/prolog:run-query prog goals qvars)))
-        (is (= 2 (getf res :count)))))))
+        (is (= 2 (getf res :count))))))
+  ;; 71. Depth-limited reevaluation preserves recursive tabling instead of looping
+  (let ((res (prolog-run-iso "
+:- table p/0.
+p :- p.
+p.
+p :- d1.
+d1 :- d2.
+d2 :- d3.
+d3 :- fail.
+w :- p.
+" "(p, fail ; w)." :max-depth 4 :max-steps 5000)))
+    (is (= 1 (getf res :count)))
+    (is (not (eq :budget-exceeded (getf res :status)))))
+  ;; 72. Parenthesized multi-predicate :- table (p/1, q/1). directives are parsed
+  (let ((res (prolog-run-iso "
+:- table (p/1, q/1).
+p(X) :- q(X).
+p(a).
+q(X) :- p(X).
+" "p(X).")))
+    (is (= 1 (getf res :count)))
+    (is (equal "a" (binding-value (first (getf res :solutions)) "X")))))

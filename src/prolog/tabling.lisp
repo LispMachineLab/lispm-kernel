@@ -132,7 +132,7 @@ Updates `solver-depth-limit-hit' if any answer exceeds remaining depth."
         (when cut-hit (return))))
     added))
 
-(defun run-scc-fixpoint (st entry scc-id depth skip-cache-store)
+(defun run-scc-fixpoint (st entry scc-id depth skip-cache-store &optional prev-cached)
   "Run a stratified SCC fixpoint starting at ENTRY to convergence."
   (let ((ctable (solver-call-table st))
         (saved-scc-id (solver-active-scc-id st))
@@ -180,16 +180,21 @@ Updates `solver-depth-limit-hit' if any answer exceeds remaining depth."
               (solver-table-depth-lowered st) saved-depth-lowered
               (solver-scc-cut-clause-seen st) saved-cut-seen
               (solver-max-depth-seen st) (max saved-max-depth-seen (solver-max-depth-seen st)))
-        (if (or (solver-budget-exceeded st) skip-cache-store)
-            (unless skip-cache-store
-              (dolist (e entries)
-                (remhash (table-entry-vkey e) ctable)))
-            (dolist (e entries)
-              (setf (table-entry-in-progress-p e) nil
-                    (table-entry-max-rel-depth e) scc-rel-depth
-                    (table-entry-depth-limited-p e) scc-depth-hit
-                    (table-entry-complete-p e) (not scc-depth-hit)
-                    (table-entry-answer-list e) (nreverse (table-entry-answer-list e)))))))
+        (cond
+          (skip-cache-store
+           (if prev-cached
+               (setf (gethash (table-entry-vkey entry) ctable) prev-cached)
+               (remhash (table-entry-vkey entry) ctable)))
+          ((solver-budget-exceeded st)
+           (dolist (e entries)
+             (remhash (table-entry-vkey e) ctable)))
+          (t
+           (dolist (e entries)
+             (setf (table-entry-in-progress-p e) nil
+                   (table-entry-max-rel-depth e) scc-rel-depth
+                   (table-entry-depth-limited-p e) scc-depth-hit
+                   (table-entry-complete-p e) (not scc-depth-hit)
+                   (table-entry-answer-list e) (nreverse (table-entry-answer-list e))))))))
     (if skip-cache-store
         (nreverse (table-entry-answer-list entry))
         (table-entry-answer-list entry))))
@@ -229,17 +234,21 @@ Updates `solver-depth-limit-hit' if any answer exceeds remaining depth."
                                     (copy-term-preserving-var-order goal (solver-counter st))
                                     (lookup-clauses program goal)
                                     depth)))
-      (unless skip-cache-store
-        (setf (gethash vkey ctable) entry))
-      (when (and (not skip-cache-store)
-                 (solver-active-scc-id st)
-                 (equal scc-id (solver-active-scc-id st)))
-        (push entry (solver-active-scc-entries st))
-        (setf (solver-in-progress-table-used st) t)
-        (return-from table-goal-answers nil))
-      (when (>= (solver-native-depth st) *max-native-recursion-depth*)
-        (unless skip-cache-store (remhash vkey ctable))
-        (setf (solver-budget-exceeded st) :max-depth)
-        (return-from table-goal-answers nil))
-      (incf (solver-native-depth st))
-      (run-scc-fixpoint st entry scc-id depth skip-cache-store))))
+      ;; Always register entry in ctable while active so recursive calls hit
+      ;; the in-progress table; when skip-cache-store is set, prev-cached is restored on exit.
+      (let ((prev-cached (when skip-cache-store existing)))
+        (setf (gethash vkey ctable) entry)
+        (when (and (not skip-cache-store)
+                   (solver-active-scc-id st)
+                   (equal scc-id (solver-active-scc-id st)))
+          (push entry (solver-active-scc-entries st))
+          (setf (solver-in-progress-table-used st) t)
+          (return-from table-goal-answers nil))
+        (when (>= (solver-native-depth st) *max-native-recursion-depth*)
+          (if prev-cached
+              (setf (gethash vkey ctable) prev-cached)
+              (remhash vkey ctable))
+          (setf (solver-budget-exceeded st) :max-depth)
+          (return-from table-goal-answers nil))
+        (incf (solver-native-depth st))
+        (run-scc-fixpoint st entry scc-id depth skip-cache-store prev-cached)))))

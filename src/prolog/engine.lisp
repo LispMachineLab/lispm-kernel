@@ -110,6 +110,8 @@ Return `(VALUES OK-P GOALS PROOF-LOG BRANCH-DEPTH)'."
                   (return (values nil nil nil 0)))))))
           (:append
            (destructuring-bind (arg0 arg1 c-items c-tail idx len) (cp-payload c)
+             (unless (charge-steps! st len)
+               (return (values nil nil nil 0)))
              (when (< idx len)
                (vector-push-extend
                 (make-cp (cp-goals c) (cp-trail-mark c) proof-log
