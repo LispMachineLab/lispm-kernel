@@ -42,7 +42,8 @@ PROGRAM = build/lispm-kernel
 SOURCES = lispm-kernel.asd scripts/build.lisp $(wildcard src/*.lisp) $(wildcard src/plan/*.lisp) $(wildcard src/prolog/*.lisp)
 AGENTS = $(wildcard $(LISPM_AGENT)/lispm-agents.el)
 AUTH = $(wildcard $(LISPM_AUTH)/lispm-auth.el)
-EMACS_BATCH = $(EMACS) -Q --batch -L lisp $(if $(AGENTS),-L $(LISPM_UI) $(if $(AUTH),-L $(LISPM_AUTH)) -L $(LISPM_AGENT))
+UI_DIRS = $(LISPM_UI) $(wildcard $(LISPM_UI)/src $(LISPM_UI)/src/*)
+EMACS_BATCH = $(EMACS) -Q --batch -L lisp $(if $(AGENTS),$(addprefix -L ,$(UI_DIRS)) $(if $(AUTH),-L $(LISPM_AUTH)) -L $(LISPM_AGENT))
 
 .PHONY: all test test-lisp test-emacs compile bench bench-agents bench-acp pin check-pins clean
 
