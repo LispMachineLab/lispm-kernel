@@ -791,3 +791,27 @@
           (lispm-kernel/plan:execute-plan
            `(:perform :scan-tree :id "t2" :dir ,sub-dir)
            :root ws :registry reg :executors execs :sandbox policy :use-cache nil))))))
+
+(deftest plan-with-fs-id-cache-encapsulation ()
+  "Exported `with-plan-fs-id-cache' manages dynamic cache binding, nesting, and single evaluation."
+  (let ((fresh-evals 0))
+    (is (null lispm-kernel/plan::*plan-fs-id-cache*))
+    (lispm-kernel/plan:with-plan-fs-id-cache ()
+      (let ((outer lispm-kernel/plan::*plan-fs-id-cache*))
+        (is (hash-table-p outer))
+        (setf (gethash :outer-marker outer) :present)
+        ;; Default nesting reuses the outer cache table.
+        (lispm-kernel/plan:with-plan-fs-id-cache ()
+          (is (eq outer lispm-kernel/plan::*plan-fs-id-cache*))
+          (is (eq :present (gethash :outer-marker lispm-kernel/plan::*plan-fs-id-cache*))))
+        ;; :fresh t binds a distinct table and evaluates the :fresh form once.
+        (lispm-kernel/plan:with-plan-fs-id-cache (:fresh (progn (incf fresh-evals) t))
+          (is (hash-table-p lispm-kernel/plan::*plan-fs-id-cache*))
+          (is (not (eq outer lispm-kernel/plan::*plan-fs-id-cache*)))
+          (is (null (gethash :outer-marker lispm-kernel/plan::*plan-fs-id-cache*)))
+          (setf (gethash :inner-marker lispm-kernel/plan::*plan-fs-id-cache*) :inner))
+        ;; Outer cache is untouched after inner :fresh scope exits.
+        (is (eq outer lispm-kernel/plan::*plan-fs-id-cache*))
+        (is (null (gethash :inner-marker outer)))))
+    (is (= 1 fresh-evals))
+    (is (null lispm-kernel/plan::*plan-fs-id-cache*))))

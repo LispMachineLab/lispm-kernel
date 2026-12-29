@@ -888,3 +888,162 @@ SPECS is a list of `(ID NAME INPUT-JSON)' triples."
           (is (eq :success (third d3)))
           (is (null (getf (fourth d3) :cached)))
           (is (search "version-3-fresh" (getf (fourth d3) :content)))))))))
+
+(deftest agent-caller-supplied-tool-sets-decoupled ()
+  "Caller-supplied :editor-tools and :kernel-tools override hardcoded defaults in config and turns."
+  ;; 1) Pure classification unit checks: custom lists override defaults, including empty lists,
+  ;;    and unknown tool names without an executable kernel handler always route to :editor.
+  (multiple-value-bind (host approval)
+      (lispm-kernel::agent-classify-tool '(:auto ("read_file" "search_files"))
+                                         "read_file"
+                                         :editor-tools '("read_file")
+                                         :kernel-tools '("search_files"))
+    (is (eq :editor host))
+    (is (eq :auto approval)))
+  (multiple-value-bind (host approval)
+      (lispm-kernel::agent-classify-tool '(:auto ("search_files"))
+                                         "search_files"
+                                         :editor-tools '()
+                                         :kernel-tools '("search_files"))
+    (is (eq :kernel host))
+    (is (eq :auto approval)))
+  ;; Unhandled custom tool name cannot route to :kernel even if listed in :kernel-tools.
+  (multiple-value-bind (host approval)
+      (lispm-kernel::agent-classify-tool '(:auto ("custom_kernel_tool"))
+                                         "custom_kernel_tool"
+                                         :editor-tools '()
+                                         :kernel-tools '("custom_kernel_tool"))
+    (is (eq :editor host))
+    (is (eq :auto approval)))
+  ;; Explicit empty :kernel-tools prevents default kernel routing for read_file.
+  (multiple-value-bind (host approval)
+      (lispm-kernel::agent-classify-tool '() "read_file"
+                                         :editor-tools '()
+                                         :kernel-tools '())
+    (is (eq :editor host))
+    (is (eq :auto approval)))
+  ;; 2) End-to-end P_agents: agent-start supplies :editor-tools '("read_file") :kernel-tools '(),
+  ;;    so read_file routes to Emacs via editor-effect-request instead of running on :kernel.
+  ;;    Then agent-turn overrides :editor-tools '() :kernel-tools '("read_file"), so read_file
+  ;;    executes autonomously on :kernel.
+  (with-directory (dir)
+    (let ((target (lispm-kernel/files:join-path dir "sample.txt")))
+      (write-file target "caller-configured-content")
+      (let ((srv (start-mock-http-server
+                  (lambda (_body stream)
+                    (declare (ignore _body))
+                    (send-http-response
+                     stream 200 "text/event-stream"
+                     (anthropic-tools-sse
+                      '(("c1" "read_file" "{\"path\":\"sample.txt\"}"))))))))
+        (unwind-protect
+             (with-kernel (kernel collector)
+               (send kernel (message-string
+                             `(agent-start "s-custom-tools"
+                                           (:dialect :anthropic
+                                            :url ,(format nil "http://127.0.0.1:~D/v1/messages"
+                                                          (mock-http-server-port srv))
+                                            :root ,dir
+                                            :auto-continue nil
+                                            :editor-tools ("read_file")
+                                            :kernel-tools ()
+                                            :tool-policies (:auto ("read_file"))))))
+               ;; Turn 1: inherits agent-start's :editor-tools ("read_file"), so Emacs receives effect.
+               (send kernel (message-string '(agent-turn "s-custom-tools" (:turn-id "t1" :body "{}"))))
+               (let* ((msgs (await collector
+                                   (lambda (ms)
+                                     (some (lambda (m)
+                                             (and (eq (first m) :editor-effect-request)
+                                                  (equal (second m) "s-custom-tools")))
+                                           ms))))
+                      (eff (find-if (lambda (m)
+                                      (and (eq (first m) :editor-effect-request)
+                                           (equal (second m) "s-custom-tools")))
+                                    msgs)))
+                 (is (not (null eff)))
+                 (is (string= "read_file" (getf (fifth eff) :tool)))
+                 (send kernel (message-string
+                               `(agent-effect-reply "s-custom-tools" ,(third eff) :ok "from-editor"))))
+               (let* ((done1 (await collector
+                                    (lambda (ms)
+                                      (some (lambda (m)
+                                              (and (turn-event-p m "s-custom-tools" :turn-done)
+                                                   (equal (getf (third m) :turn-id) "t1")))
+                                            ms))))
+                      (ev1 (find-if (lambda (m)
+                                      (and (turn-event-p m "s-custom-tools" :turn-done)
+                                           (equal (getf (third m) :turn-id) "t1")))
+                                    done1))
+                      (tr1 (find-if (lambda (m)
+                                      (and (turn-event-p m "s-custom-tools" :tool-result)
+                                           (equal (getf (third m) :turn-id) "t1")))
+                                    done1))
+                      (res1 (first (getf (third ev1) :tool-results))))
+                 (is (eq :editor (getf (third tr1) :host)))
+                 (is (string= "from-editor" (getf res1 :result))))
+               ;; Turn 2 on the SAME session overrides :editor-tools and :kernel-tools per-turn,
+               ;; so read_file executes autonomously on :kernel instead of inheriting Turn 1's :editor routing.
+               (send kernel (message-string
+                             '(agent-turn "s-custom-tools"
+                                          (:turn-id "t2" :body "{}"
+                                           :editor-tools ()
+                                           :kernel-tools ("read_file")))))
+               (let* ((done2 (await collector
+                                    (lambda (ms)
+                                      (some (lambda (m)
+                                              (and (turn-event-p m "s-custom-tools" :turn-done)
+                                                   (equal (getf (third m) :turn-id) "t2")))
+                                            ms))))
+                      (ev2 (find-if (lambda (m)
+                                      (and (turn-event-p m "s-custom-tools" :turn-done)
+                                           (equal (getf (third m) :turn-id) "t2")))
+                                    done2))
+                      (tr2 (find-if (lambda (m)
+                                      (and (turn-event-p m "s-custom-tools" :tool-result)
+                                           (equal (getf (third m) :turn-id) "t2")))
+                                    done2))
+                      (res2 (first (getf (third ev2) :tool-results))))
+                 (is (eq :kernel (getf (third tr2) :host)))
+                 (is (search "caller-configured-content" (getf res2 :result))))
+               ;; Turn 3 on the SAME session: approval flow + wave reclassification + post-approval dispatch
+               ;; with explicit turn-level :kernel-tools ("read_file") and :ask policy.
+               (send kernel (message-string
+                             `(agent-start "s-custom-tools"
+                                           (:tool-policies (:ask ("read_file"))))))
+               (send kernel (message-string
+                             '(agent-turn "s-custom-tools"
+                                          (:turn-id "t3" :body "{}"
+                                           :editor-tools ()
+                                           :kernel-tools ("read_file")))))
+               (let* ((am (await collector
+                                 (lambda (ms)
+                                   (some (lambda (m)
+                                           (and (eq (first m) :approval-request)
+                                                (equal (second m) "s-custom-tools")))
+                                         ms))))
+                      (ap (find-if (lambda (m)
+                                     (and (eq (first m) :approval-request)
+                                          (equal (second m) "s-custom-tools")))
+                                   am)))
+                 (is (not (null ap)))
+                 (is (string= "read_file" (fourth ap)))
+                 (send kernel (message-string
+                               `(agent-approval-decision "s-custom-tools" ,(third ap) :approve))))
+               (let* ((done3 (await collector
+                                    (lambda (ms)
+                                      (some (lambda (m)
+                                              (and (turn-event-p m "s-custom-tools" :turn-done)
+                                                   (equal (getf (third m) :turn-id) "t3")))
+                                            ms))))
+                      (ev3 (find-if (lambda (m)
+                                      (and (turn-event-p m "s-custom-tools" :turn-done)
+                                           (equal (getf (third m) :turn-id) "t3")))
+                                    done3))
+                      (tr3 (find-if (lambda (m)
+                                      (and (turn-event-p m "s-custom-tools" :tool-result)
+                                           (equal (getf (third m) :turn-id) "t3")))
+                                    done3))
+                      (res3 (first (getf (third ev3) :tool-results))))
+                 (is (eq :kernel (getf (third tr3) :host)))
+                 (is (search "caller-configured-content" (getf res3 :result)))))
+          (stop-mock-http-server srv))))))

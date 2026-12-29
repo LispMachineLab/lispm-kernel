@@ -289,23 +289,39 @@ Validates and reuses the kernel's nanosecond file-stamp cache when unchanged."
 
 ;;;; Tool classification, routing guards, and job-plan builders
 
-(defun agent-classify-tool (policies name)
+(defun agent-kernel-tool-handler-p (name)
+  "Return true when tool NAME has an executable kernel-side handler."
+  (and (stringp name)
+       (member name *agent-default-kernel-tools* :test #'string=)
+       t))
+
+(defun agent-classify-tool (policies name
+                            &key (editor-tools *agent-default-editor-tools*)
+                                 (kernel-tools *agent-default-kernel-tools*))
   "Return (values HOST APPROVAL REASONS) for tool NAME under POLICIES.
-Safe defaults apply when POLICIES omits a tool: `read_file' and `search_files'
-auto-run inside `:kernel'; `run_shell' and `workspace_cmd' require `:ask';
-editor and unknown tools route to `:editor' with `:ask'."
+Caller-supplied EDITOR-TOOLS and KERNEL-TOOLS override the default host
+routing sets when provided; only tools satisfying `agent-kernel-tool-handler-p'
+may route to `:kernel' (all others route to `:editor').  Safe defaults apply
+when POLICIES omits a tool: `read_file' and `search_files' auto-run inside
+`:kernel'; `run_shell' and `workspace_cmd' require `:ask'; editor and unknown
+tools route to `:editor' with `:ask'."
   (let* ((plist-p (and (listp policies) (keywordp (first policies))))
          (override (and (listp policies) (not plist-p)
                         (assoc name policies :test #'equal)))
          (host (cond ((and override (member (getf (cdr override) :host) '(:kernel :editor)))
-                      (getf (cdr override) :host))
+                      (if (and (eq (getf (cdr override) :host) :kernel)
+                               (not (agent-kernel-tool-handler-p name)))
+                          :editor
+                          (getf (cdr override) :host)))
                      ((and plist-p (member name (getf policies :editor) :test #'string=))
                       :editor)
-                     ((and plist-p (member name (getf policies :kernel) :test #'string=))
+                     ((and plist-p (member name (getf policies :kernel) :test #'string=)
+                           (agent-kernel-tool-handler-p name))
                       :kernel)
-                     ((member name *agent-default-editor-tools* :test #'string=)
+                     ((member name editor-tools :test #'string=)
                       :editor)
-                     ((member name *agent-default-kernel-tools* :test #'string=)
+                     ((and (member name kernel-tools :test #'string=)
+                           (agent-kernel-tool-handler-p name))
                       :kernel)
                      (t :editor)))
          (approval (cond ((and override (member (getf (cdr override) :approval) '(:auto :ask :deny)))
@@ -687,7 +703,10 @@ editor and unknown tools route to `:editor' with `:ask'."
                         (id url headers max-steps auto-continue body-json unsaved-files
                          &optional (root ".") (env '()) (experimental-plan nil)
                                    (tool-policies '()) (dialect :anthropic) (curl "curl")
-                                   (batch-editor-reads nil)))
+                                   (batch-editor-reads nil)
+                                   (editor-tools '()) (editor-tools-supplied-p nil)
+                                   (kernel-tools '()) (kernel-tools-supplied-p nil)
+                                   (editor-tools-gen 0) (kernel-tools-gen 0)))
                        (:copier nil))
   "Transient active turn state, released cleanly upon returning to `:idle'."
   (id "" :type string :read-only t)
@@ -705,6 +724,12 @@ editor and unknown tools route to `:editor' with `:ask'."
   (dialect :anthropic :type (member :anthropic :openai) :read-only t)
   (curl "curl" :type string :read-only t)
   (batch-editor-reads nil :type boolean :read-only t)
+  (editor-tools '() :type list :read-only t)
+  (editor-tools-supplied-p nil :type boolean :read-only t)
+  (kernel-tools '() :type list :read-only t)
+  (kernel-tools-supplied-p nil :type boolean :read-only t)
+  (editor-tools-gen 0 :type integer :read-only t)
+  (kernel-tools-gen 0 :type integer :read-only t)
   (stream-job-id nil :type (or null integer))
   (decoder nil)
   (text-chunks '() :type list)
@@ -737,6 +762,12 @@ editor and unknown tools route to `:editor' with `:ask'."
   (auto-continue t :type boolean)
   (effect-timeout nil :type (or null real))
   (tool-policies '() :type list)
+  (editor-tools '() :type list)
+  (editor-tools-supplied-p nil :type boolean)
+  (editor-tools-gen 0 :type integer)
+  (kernel-tools '() :type list)
+  (kernel-tools-supplied-p nil :type boolean)
+  (kernel-tools-gen 0 :type integer)
   (experimental-plan nil :type boolean)
   (batch-editor-reads nil :type boolean)
   (viewport :visible :type (member :visible :hidden))
@@ -841,6 +872,53 @@ editor and unknown tools route to `:editor' with `:ask'."
           (when reactor
             (funcall (reactor-handle-wake-fn reactor))))))))
 
+(defun agent-normalize-tool-names (seq)
+  "Return a fresh list of tool name strings coerced from SEQ."
+  (loop for name in (agent-coerce-list seq)
+        when (stringp name) collect name))
+
+(defun agent-turn-effective-editor-tools (turn)
+  "Return TURN's caller-supplied editor tools or `*agent-default-editor-tools*'."
+  (if (and turn (agent-turn-editor-tools-supplied-p turn))
+      (agent-turn-editor-tools turn)
+      *agent-default-editor-tools*))
+
+(defun agent-turn-effective-kernel-tools (turn)
+  "Return TURN's caller-supplied kernel tools or `*agent-default-kernel-tools*'."
+  (if (and turn (agent-turn-kernel-tools-supplied-p turn))
+      (agent-turn-kernel-tools turn)
+      *agent-default-kernel-tools*))
+
+(defun agent-actor-effective-editor-tools (actor &optional turn)
+  "Return effective editor tools for ACTOR and optional TURN.
+Explicit TURN overrides take precedence over pre-existing session defaults,
+while mid-turn `agent-start' updates to ACTOR take precedence over TURN."
+  (cond ((and turn
+              (agent-actor-editor-tools-supplied-p actor)
+              (> (agent-actor-editor-tools-gen actor)
+                 (agent-turn-editor-tools-gen turn)))
+         (agent-actor-editor-tools actor))
+        ((and turn (agent-turn-editor-tools-supplied-p turn))
+         (agent-turn-editor-tools turn))
+        ((agent-actor-editor-tools-supplied-p actor)
+         (agent-actor-editor-tools actor))
+        (t *agent-default-editor-tools*)))
+
+(defun agent-actor-effective-kernel-tools (actor &optional turn)
+  "Return effective kernel tools for ACTOR and optional TURN.
+Explicit TURN overrides take precedence over pre-existing session defaults,
+while mid-turn `agent-start' updates to ACTOR take precedence over TURN."
+  (cond ((and turn
+              (agent-actor-kernel-tools-supplied-p actor)
+              (> (agent-actor-kernel-tools-gen actor)
+                 (agent-turn-kernel-tools-gen turn)))
+         (agent-actor-kernel-tools actor))
+        ((and turn (agent-turn-kernel-tools-supplied-p turn))
+         (agent-turn-kernel-tools turn))
+        ((agent-actor-kernel-tools-supplied-p actor)
+         (agent-actor-kernel-tools actor))
+        (t *agent-default-kernel-tools*)))
+
 (defun agent-apply-config (actor config)
   "Apply configuration plist CONFIG onto ACTOR."
   (when (getf config :dialect)
@@ -863,6 +941,16 @@ editor and unknown tools route to `:editor' with `:ask'."
     (setf (agent-actor-effect-timeout actor) (max 0.01 (getf config :effect-timeout))))
   (when (agent-plist-member-p config :tool-policies)
     (setf (agent-actor-tool-policies actor) (getf config :tool-policies)))
+  (when (agent-plist-member-p config :editor-tools)
+    (setf (agent-actor-editor-tools actor)
+          (agent-normalize-tool-names (getf config :editor-tools))
+          (agent-actor-editor-tools-supplied-p actor) t)
+    (incf (agent-actor-editor-tools-gen actor)))
+  (when (agent-plist-member-p config :kernel-tools)
+    (setf (agent-actor-kernel-tools actor)
+          (agent-normalize-tool-names (getf config :kernel-tools))
+          (agent-actor-kernel-tools-supplied-p actor) t)
+    (incf (agent-actor-kernel-tools-gen actor)))
   (when (agent-plist-member-p config :experimental-plan)
     (setf (agent-actor-experimental-plan actor) (and (getf config :experimental-plan) t)))
   (when (agent-plist-member-p config :batch-editor-reads)
@@ -1083,12 +1171,12 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
         (mapcar (lambda (c)
                   (list (cons c (and (gethash (agent-call-wire-id c) invalid-set) t))))
                 calls)))
-    (let ((*agent-canon-cache* (or *agent-canon-cache* (make-hash-table :test #'equal)))
-          (lispm-kernel/plan::*plan-fs-id-cache* (make-hash-table :test #'equal))
-          (waves (make-array 0 :adjustable t :fill-pointer 0))
-          (seen (make-hash-table :test #'equal))
-          (volatile-memo (make-hash-table :test #'equal))
-          (saw-barrier nil))
+    (lispm-kernel/plan:with-plan-fs-id-cache (:fresh t)
+      (let ((*agent-canon-cache* (or *agent-canon-cache* (make-hash-table :test #'equal)))
+            (waves (make-array 0 :adjustable t :fill-pointer 0))
+            (seen (make-hash-table :test #'equal))
+            (volatile-memo (make-hash-table :test #'equal))
+            (saw-barrier nil))
       (flet ((memo-volatile-p (p)
                (multiple-value-bind (cached found) (gethash p volatile-memo)
                  (if found
@@ -1162,4 +1250,4 @@ Returns a list of waves, where each wave is a list of `(CALL . INVALID-P)' entri
                             (push (list call proxy spec nil) (aref waves target-wave))
                             (vector-push-extend (list (list call proxy spec nil)) waves)))))))))))
       (loop for w across waves
-            collect (mapcar (lambda (e) (cons (first e) (fourth e))) (nreverse w))))))
+            collect (mapcar (lambda (e) (cons (first e) (fourth e))) (nreverse w)))))))

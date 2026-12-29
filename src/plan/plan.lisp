@@ -315,6 +315,16 @@
 (defvar *plan-fs-id-cache* nil
   "Optional per-compile hash table mapping path strings to `(DEV . INODE)' or `:missing'.")
 
+(defmacro with-plan-fs-id-cache ((&key fresh) &body body)
+  "Execute BODY with `*plan-fs-id-cache*' bound to a per-pass hash table.
+When FRESH evaluates to non-nil, always bind a new hash table instead of
+reusing any enclosing cache."
+  `(let ((*plan-fs-id-cache* (if ,fresh
+                                 (make-hash-table :test #'equal)
+                                 (or *plan-fs-id-cache*
+                                     (make-hash-table :test #'equal)))))
+     ,@body))
+
 (defparameter *plan-max-path-bytes* 4096
   "Maximum permitted byte length of a single normalized plan path argument.")
 
