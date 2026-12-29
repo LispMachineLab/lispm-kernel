@@ -332,7 +332,9 @@ Iterative, DAG-aware, and stack-safe."
                (let ((sa (if (pnil-p da) "[]" da))
                      (sb (if (pnil-p db) "[]" db)))
                  (cond ((string< sa sb) (return-from term-compare -1))
-                       ((string> sa sb) (return-from term-compare 1)))))
+                       ((string> sa sb) (return-from term-compare 1))
+                       ((and (pnil-p da) (not (pnil-p db))) (return-from term-compare -1))
+                       ((and (not (pnil-p da)) (pnil-p db)) (return-from term-compare 1)))))
               ((= ra 3)
                (cond
                  ((< (pcompound-arity da) (pcompound-arity db)) (return-from term-compare -1))

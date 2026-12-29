@@ -346,26 +346,38 @@ When AUTO-TABLE is non-nil, automatically table all recursive predicates."
   (cut-committed-p nil :type boolean)
   (complete-p nil :type boolean))
 
-(defun max-term-var-id (term)
-  "Return the largest `pvar-id' occurring in TERM, or -1 if none (iterative, stack-safe)."
+(defun max-term-var-id (term &optional seen)
+  "Return the largest `pvar-id' occurring in TERM, or -1 if none (DAG-aware, stack-safe)."
   (let ((stack (list term))
-        (m -1))
+        (m -1)
+        (steps 0))
     (loop while stack do
+      (incf steps)
+      (when (zerop (logand steps 255))
+        (checkpoint))
+      (when (> steps *max-structural-steps*)
+        (signal-prolog-error "Variable-ID scan exceeded structural step budget (~D)"
+                             *max-structural-steps*))
       (let ((d (deref (pop stack))))
         (cond
           ((pvar-p d)
            (when (> (pvar-id d) m) (setf m (pvar-id d))))
           ((pcompound-p d)
-           (let ((args (pcompound-args d)))
-             (loop for i from (1- (pcompound-arity d)) downto 0 do
-               (push (svref args i) stack)))))))
+           (when (and (> steps 32) (null seen))
+             (setf seen (make-hash-table :test #'eq)))
+           (unless (and seen (gethash d seen))
+             (when seen (setf (gethash d seen) t))
+             (let ((args (pcompound-args d)))
+               (loop for i from (1- (pcompound-arity d)) downto 0 do
+                 (push (svref args i) stack))))))))
     m))
 
 (defun max-goals-var-id (goals)
-  "Return the largest `pvar-id' occurring across GOALS, or -1."
-  (let ((m -1))
+  "Return the largest `pvar-id' occurring across GOALS, or -1 (DAG-aware)."
+  (let ((m -1)
+        (seen (when (cdr goals) (make-hash-table :test #'eq))))
     (dolist (g goals m)
-      (let ((v (max-term-var-id g)))
+      (let ((v (max-term-var-id g seen)))
         (when (> v m) (setf m v))))))
 
 (defstruct (solver (:constructor %make-solver (program max-steps max-depth max-solutions trace-p &optional (init-var-id 0))) (:copier nil))
