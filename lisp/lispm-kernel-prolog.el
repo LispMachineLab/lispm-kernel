@@ -242,9 +242,11 @@ Return a list of plists `(:file FILE :line LINE :code STRING)'."
     (let ((name (symbol-name form)))
       (cond
        ((string-prefix-p ":?" name)
-        (list :prolog-var (upcase (substring name 2))))
+        (let ((v (upcase (substring name 2))))
+          (list :prolog-var (if (string-empty-p v) "_" v))))
        ((string-prefix-p "?" name)
-        (list :prolog-var (upcase (substring name 1))))
+        (let ((v (upcase (substring name 1))))
+          (list :prolog-var (if (string-empty-p v) "_" v))))
        (t form))))
    ((consp form)
     (mapcar #'lispm-kernel-prolog--normalize-sexp form))
@@ -365,8 +367,8 @@ passing the diagnostics plist to ON-RESULT."
 Bundles FILES, ROOT, MERKLE, CHANGED-FILES, RULES, RULES-SEXP, QUERY,
 QUERY-SEXP, TABLE, AUTO-TABLE, PRELUDE, INCLUDE-ORG-BLOCKS, MAX-STEPS,
 MAX-DEPTH, MAX-SOLUTIONS, and TRACE."
-  (let* ((norm-merkle (lispm-kernel-prolog--normalize-merkle merkle))
-         (effective-root (or root (and (listp norm-merkle) (plist-get norm-merkle :root))))
+  (let* ((effective-root (or root (and (listp merkle) (plist-get merkle :root))))
+         (norm-merkle (lispm-kernel-prolog--normalize-merkle merkle))
          (prepared (when files
                      (lispm-kernel-prolog-prepare-files runtime workspace files effective-root)))
          (file-specs (plist-get prepared :files))
