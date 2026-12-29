@@ -7,12 +7,59 @@ native threads, without a global lock, and hands Emacs the results in
 pieces Emacs can take in between keystrokes.
 
 ```
-Emacs                                         kernel (SBCL — CSP channels, zero domain mutexes)
+Emacs                                         kernel (SBCL core: CSP channels, zero domain mutexes)
   lispm-kernel-submit ──(submit ...)──stdin──▶  reader ─▶ control-mbox ─▶ P_scheduler ─▶ workers (:cpu, :io)
                                                                               │               │ emit
   filter ─▶ lines ─▶ frame clock ◀──stdout── P_writer ◀── credit-sink ◀───────┴───────────────┘
               lispm-kernel-dispatch: a slice at a time, giving way to typing
 ```
+
+## Layering: Core Substrate vs. Optional Domain Subsystems
+
+The kernel binary is split into two architectural layers:
+
+1. **Core kernel substrate** (`src/csp.lisp`, `src/runtime.lisp`,
+   `src/reactor.lisp`, `src/wire.lisp`, `src/json.lisp`, `src/files.lisp`,
+   plus core worker jobs in `src/jobs.lisp`, `src/exec.lisp`, `src/fetch.lisp`,
+   `src/search.lisp`, `src/sse.lisp`, and `src/sessions.lisp`):
+   - Single-owner CSP scheduling (`P_scheduler`), credit-bounded output
+     (`P_writer`), and non-blocking I/O multiplexing (`reactor`) with zero
+     domain mutexes on Unix builds (Windows builds use one internal
+     `win32-wakeup` mutex in `src/exec.lisp` for handle wakeup).
+   - Pure S-expression wire protocol, RFC 8259 JSON parser, and nanosecond
+     filesystem stat/range primitives.
+
+2. **Optional domain subsystems** hosted in the same binary for zero-IPC
+   overhead, each behind its own package or actor boundary:
+   - **Agent control plane** (`src/agent.lisp`, `src/agent-tools.lisp`):
+     single-owner CSP actor coordinator (`P_agents`, zero domain mutexes)
+     managing per-session turn state, viewport-aware delta coalescing, editor
+     effect RPCs, approvals, and resync logs. Callers may supply `:editor-tools`
+     and `:kernel-tools` in `agent-start` or `agent-turn` payloads, falling back
+     to `*agent-default-editor-tools*` and `*agent-default-kernel-tools*` only
+     when omitted.
+   - **ACP multiplexed proxy** (`src/acp-proxy.lisp`, `lisp/lispm-kernel-acp.el`):
+     single-owner `P_acp` actor (zero domain mutexes) running local ACP NDJSON
+     subprocesses off Emacs's main thread with ordered text/thought coalescing.
+   - **Algebraic Plan IR & executor** (`src/plan/`, package `lispm-kernel/plan`):
+     typed Plan IR, pure rewrite/compilation passes, stamp/epoch cache,
+     algebraic sandbox, and durable continuations. Unlike the core CSP
+     substrate, `lispm-kernel/plan` uses explicit mutex boundaries for shared
+     worker-pool state:
+     - `plan-cache` (`src/plan/plan-exec.lisp`): guards stamp/epoch file cache
+       entries and the cache epoch counter.
+     - `plan-exec-ctx` (`src/plan/plan-exec.lisp`): guards parallel wave
+       execution context and settled result tables.
+     - `overlay-cell` (`src/plan/plan-exec.lisp`): per-cell lock guarding
+       concurrent writes to staged `:overlay` handlers.
+     - `plan-cont-secret` and `plan-resident-continuations`
+       (`src/plan/plan-continuation-store.lisp`): guard HMAC secret
+       initialization and the resident continuation table.
+   - **Content-addressed Merkle store** (`src/merkle*.lisp`, package
+     `lispm-kernel/merkle`): pure SBCL SHA-256 CAS, short-chain DAG, 3-way
+     merge, and reachability GC. Uses two explicit mutexes in `src/merkle.lisp`:
+     - `merkle-store`: serializes per-store CAS object, ref, and GC mutations.
+     - `merkle-store-registry`: guards the process-wide open-store registry.
 
 ## The wire
 
@@ -28,6 +75,8 @@ a keyword, `codex` as `:codex`. The kernel prints a keyword as `:name` and
 any other symbol as its bare name, so its own words reach Emacs as plain
 symbols.
 
+### Core job RPC & lifecycle commands
+
 | Emacs sends | The kernel answers |
 |---|---|
 | `(submit ID JOB INPUT :owner O :generation G :priority P)` | `(chunk ID DATA)`…, then one `(done ID STATUS VALUE)` |
@@ -38,7 +87,33 @@ symbols.
 | `(clear-caches)`, `(quit)` | nothing |
 | a malformed line | `(protocol-error TEXT)`, and `(done ID rejected malformed)` when it was a `submit` |
 
-The kernel says `(hello :protocol 1 :pid … :lisp … :jobs …)` first. Emacs
+### Agent control-plane commands (`:agent-actors` feature)
+
+Routed directly to `P_agents` (`src/agent.lisp`) without request-ID job routing:
+
+| Emacs sends | The kernel answers |
+|---|---|
+| `(agent-start SESSION CONFIG)` | `(turn-event SESSION (:type :session-ready ...))` |
+| `(agent-turn SESSION INPUT)` | `(turn-event ...)`, `(editor-effect-request ...)`, `(approval-request ...)` |
+| `(agent-cancel SESSION)` | `(turn-event SESSION (:type :turn-cancelled ...))` |
+| `(agent-effect-reply SESSION EFFECT-ID STATUS RESULT)` | settles pending editor effect and advances turn |
+| `(agent-approval-decision SESSION CALL-ID DECISION &key :reason)` | executes or denies pending tool call |
+| `(agent-viewport-subscribe SESSION MODE)` | adjusts coalescing cadence (`:visible` or `:hidden`) |
+| `(agent-resync SESSION &key :since-seq)` | `(agent-snapshot SESSION PLIST)` |
+| `(agent-list)` | `(agent-list LIST)` |
+| `(agent-stop SESSION)` | cancels active turn and removes session actor |
+
+### ACP proxy commands (`:acp-proxy` feature)
+
+Routed directly to `P_acp` (`src/acp-proxy.lisp`):
+
+| Emacs sends | The kernel answers |
+|---|---|
+| `(acp-start ID SPEC)` | `(acp-event ID (:kind :started ...))`, `:text-chunk`, `:json`, `:stderr`, `:error`, `:exit` |
+| `(acp-write ID PAYLOAD)` | writes NDJSON payload to subprocess stdin |
+| `(acp-stop ID)` | terminates subprocess (SIGTERM, then SIGKILL fallback) and suppresses `:exit` (unlike spontaneous subprocess exit) |
+
+The kernel says `(hello :protocol 1 :pid … :lisp … :jobs … :features …)` first. Emacs
 refuses a kernel of another protocol.
 
 ## Mailboxes
@@ -216,10 +291,15 @@ timeout, stops the program's process group, SIGTERM and then SIGKILL.
 `lisp/lispm-kernel-exec.el` gives Emacs `lispm-kernel-exec`, which calls back
 with the exit code and what was printed, and runs the program in Emacs, in
 the background, where no kernel knowing the job runs, or the program or
-directory is not on this computer. lispm-agent runs its programs through
-`lispm-exec`, whose `lispm-exec-function` `lispm-kernel-exec-mode` advises;
-LispM Desktop runs its own, as ps for the Buffer Manager and git for
-Software Update, through it too.
+directory is not on this computer. It also exports public low-level entry
+points (`lispm-kernel-exec-submit`, `lispm-kernel-exec-runtime`,
+`lispm-kernel-exec-sessions-runtime`, `lispm-kernel-exec-environment`,
+`lispm-kernel-exec-remote-environment`, `lispm-kernel-exec-finish`,
+`lispm-kernel-exec-call`, and `lispm-kernel-exec-enabled-p`) so upper layers
+(`lispm-agent`, `lispm-desktop`) do not reach into internal `--` helpers.
+lispm-agent runs its programs through `lispm-exec`, whose `lispm-exec-function`
+`lispm-kernel-exec-mode` advises; LispM Desktop runs its own, as ps for the
+Buffer Manager and git for Software Update, through it too.
 
 ## The program
 

@@ -47,6 +47,7 @@
            #:cancelled-p
            #:await-cancel
            #:register-cancel-hook
+           #:unregister-cancel-hook
            #:credit-sink
            #:make-credit-sink
            #:stream-credit
@@ -58,6 +59,7 @@
            #:credit-sink-put-chunk
            #:credit-sink-try-put-chunk
            #:credit-sink-register-room-hook
+           #:credit-sink-unregister-room-hook
            #:credit-sink-take
            #:credit-sink-close
            #:credit-sink-waiting
@@ -409,6 +411,7 @@
            #:plan-cache-put-file
            #:plan-cache-invalidate-kernel-path
            #:plan-cache-bump-kernel-epoch
+           #:with-plan-fs-id-cache
            #:execute-plan
            #:resume-plan
            #:abort-plan-continuation

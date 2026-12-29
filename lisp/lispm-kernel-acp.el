@@ -257,7 +257,7 @@ Set to 0 to disable coalescing while keeping off-thread NDJSON parsing."
           (error "Client already started"))
         (let* ((id lispm-kernel-acp--next-id)
                (env (append (map-elt client :environment-variables)
-                            (lispm-kernel-exec--environment default-directory)))
+                            (lispm-kernel-exec-environment default-directory)))
                (spec (list :program (executable-find command nil)
                            :args (or (map-elt client :command-params) '())
                            :cwd (expand-file-name default-directory)

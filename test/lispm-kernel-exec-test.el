@@ -399,5 +399,66 @@ holding FOO and BAR; return a function that does, given a callback."
     (let ((lispm-kernel-exec-runtime-function (lambda (&optional _dir) nil)))
       (should-not (lispm-kernel-exec-runtime :exec)))))
 
+(ert-deftest lispm-kernel-exec-public-api-and-aliases ()
+  "Public `lispm-kernel-exec-*' entry points work and preserve legacy `--' aliases."
+  ;; Backwards-compatible aliases resolve to the public functions.
+  (should (eq (symbol-function 'lispm-kernel-exec--submit) #'lispm-kernel-exec-submit))
+  (should (eq (symbol-function 'lispm-kernel-exec--runtime) #'lispm-kernel-exec-runtime))
+  (should (eq (symbol-function 'lispm-kernel-exec--environment) #'lispm-kernel-exec-environment))
+  (should (eq (symbol-function 'lispm-kernel-exec--remote-environment) #'lispm-kernel-exec-remote-environment))
+  (should (eq (symbol-function 'lispm-kernel-exec--finish) #'lispm-kernel-exec-finish))
+  (should (eq (symbol-function 'lispm-kernel-exec--call) #'lispm-kernel-exec-call))
+  (should (eq (symbol-function 'lispm-kernel-exec--sessions-runtime) #'lispm-kernel-exec-sessions-runtime))
+  ;; Environment normalization (local and remote).
+  (let ((process-environment '("PATH=/local/bin" "HOME=/local/home" "CUSTOM=ok" "DROP" "DROP=later" "PWD=/old")))
+    (should (equal '("PWD=/work" "PATH=/local/bin" "HOME=/local/home" "CUSTOM=ok")
+                   (lispm-kernel-exec-environment "/work/")))
+    (should (equal '("PWD=/remote/work" "CUSTOM=ok")
+                   (lispm-kernel-exec-remote-environment "/remote/work/"))))
+  ;; `lispm-kernel-exec-call' forwards arguments and demotes callback errors.
+  (should (equal 7 (lispm-kernel-exec-call #'+ 3 4)))
+  (should-not (lispm-kernel-exec-call (lambda () (error "boom"))))
+  ;; `lispm-kernel-exec-finish' translates kernel settlement forms.
+  (let (got)
+    (lispm-kernel-exec-finish "sh" (lambda (&rest args) (setq got args))
+                              'success '(:exit 0 :stderr "warn") "out")
+    (should (equal '(0 "out" "warn") got))
+    (lispm-kernel-exec-finish "sh" (lambda (&rest args) (setq got args))
+                              'success '(:signal 9 :stderr "") "")
+    (should (equal '("sh ended by signal 9" "" "") got))
+    (lispm-kernel-exec-finish "sh" (lambda (&rest args) (setq got args))
+                              'failed "not found" "")
+    (should (equal '("not found" "" "") got)))
+  ;; `lispm-kernel-exec-sessions-runtime' returns nil when sessions mode is off.
+  (let ((lispm-kernel-sessions-mode nil))
+    (should-not (lispm-kernel-exec-sessions-runtime)))
+  ;; `lispm-kernel-exec-enabled-p' tracks mode state and active advice on `lispm-exec-function'.
+  (let ((had (boundp 'lispm-exec-function))
+        (old (bound-and-true-p lispm-exec-function))
+        (was-enabled (bound-and-true-p lispm-kernel-exec-mode)))
+    (unwind-protect
+        (progn
+          (setq lispm-exec-function #'ignore)
+          (lispm-kernel-exec-mode -1)
+          (should-not (lispm-kernel-exec-enabled-p))
+          (lispm-kernel-exec-mode 1)
+          (should (lispm-kernel-exec-enabled-p))
+          ;; Shadowing `lispm-exec-function' without our advice reports nil.
+          (let ((lispm-exec-function #'ignore))
+            (should-not (lispm-kernel-exec-enabled-p))))
+      (lispm-kernel-exec-mode (if was-enabled 1 -1))
+      (if had (setq lispm-exec-function old) (makunbound 'lispm-exec-function))))
+  ;; `lispm-kernel-exec-submit' submits to a live kernel and returns a cancel function.
+  (lispm-kernel-exec-test--with (runtime _local)
+    (let ((default-directory temporary-file-directory)
+          heard)
+      (let ((cancel (lispm-kernel-exec-submit
+                     "sh" '("-c" "printf 'public-submit'")
+                     (lambda (&rest args) (setq heard args))
+                     #'lispm-kernel-exec-locally)))
+        (should (functionp cancel))
+        (should (lispm-kernel-test--wait runtime (lambda () heard)))
+        (should (equal '(0 "public-submit" "") heard))))))
+
 (provide 'lispm-kernel-exec-test)
 ;;; lispm-kernel-exec-test.el ends here
