@@ -329,6 +329,7 @@ Return `(VALUES ELEMENTS FINAL-TAIL TRUNCATED-P)'."
                 (cond
                   ((minusp k) (fail))
                   ((> k 4096) (setf (solver-budget-exceeded st) :max-steps) (fail))
+                  ((not (charge-steps! st k)) (fail))
                   (t
                    (let ((fresh (plist-from-lisp
                                  (loop repeat k collect (make-pvar (solver-counter st) "_L")))))

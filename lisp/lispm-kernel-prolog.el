@@ -236,21 +236,35 @@ Return a list of plists `(:file FILE :line LINE :code STRING)'."
         (remhash k tbl)))))
 
 (defun lispm-kernel-prolog--normalize-sexp (form)
-  "Encode S-expr Prolog variables in FORM as wire-safe `(:var \"X\")' lists."
+  "Encode S-expr Prolog variables in FORM as wire-safe `(:prolog-var \"X\")'."
   (cond
    ((symbolp form)
     (let ((name (symbol-name form)))
       (cond
        ((string-prefix-p ":?" name)
-        (list :var (upcase (substring name 2))))
+        (list :prolog-var (upcase (substring name 2))))
        ((string-prefix-p "?" name)
-        (list :var (upcase (substring name 1))))
+        (list :prolog-var (upcase (substring name 1))))
        (t form))))
    ((consp form)
     (mapcar #'lispm-kernel-prolog--normalize-sexp form))
    ((vectorp form)
     (vconcat (mapcar #'lispm-kernel-prolog--normalize-sexp form)))
    (t form)))
+
+(defun lispm-kernel-prolog--normalize-merkle (merkle)
+  "Normalize `:store' and `:root' paths in MERKLE plist for the kernel."
+  (when (listp merkle)
+    (let ((out (copy-sequence merkle)))
+      (dolist (key '(:store :root))
+        (when-let* ((val (plist-get out key))
+                    ((stringp val)))
+          (let ((expanded (expand-file-name val)))
+            (setq out (plist-put out key
+                                 (if (fboundp 'lispm-kernel-local-path)
+                                     (lispm-kernel-local-path expanded)
+                                   expanded))))))
+      out)))
 
 (defun lispm-kernel-prolog-prepare-files (runtime workspace files &optional root)
   "Prepare incremental file specs for FILES in WORKSPACE on RUNTIME.
@@ -351,7 +365,8 @@ passing the diagnostics plist to ON-RESULT."
 Bundles FILES, ROOT, MERKLE, CHANGED-FILES, RULES, RULES-SEXP, QUERY,
 QUERY-SEXP, TABLE, AUTO-TABLE, PRELUDE, INCLUDE-ORG-BLOCKS, MAX-STEPS,
 MAX-DEPTH, MAX-SOLUTIONS, and TRACE."
-  (let* ((effective-root (or root (and (listp merkle) (plist-get merkle :root))))
+  (let* ((norm-merkle (lispm-kernel-prolog--normalize-merkle merkle))
+         (effective-root (or root (and (listp norm-merkle) (plist-get norm-merkle :root))))
          (prepared (when files
                      (lispm-kernel-prolog-prepare-files runtime workspace files effective-root)))
          (file-specs (plist-get prepared :files))
@@ -362,7 +377,7 @@ MAX-DEPTH, MAX-SOLUTIONS, and TRACE."
           (lambda (fspecs)
             `(,@(when workspace (list :workspace workspace))
               ,@(when fspecs (list :files fspecs))
-              ,@(when merkle (list :merkle merkle))
+              ,@(when norm-merkle (list :merkle norm-merkle))
               ,@(when changed-files (list :changed-files changed-files))
               ,@(when rules (list :rules rules))
               ,@(when rules-sexp (list :rules-sexp (lispm-kernel-prolog--normalize-sexp rules-sexp)))

@@ -667,7 +667,7 @@ Traverses list spines iteratively and bounds non-list nesting and total nodes."
     ((consp form)
      (let ((head (first form)))
        (cond
-         ((and (keywordp head) (string-equal (symbol-name head) "VAR")
+         ((and (keywordp head) (string-equal (symbol-name head) "PROLOG-VAR")
                (= (length form) 2) (stringp (second form)))
           (let ((vname (second form)))
             (if (string= vname "_")

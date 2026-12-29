@@ -29,7 +29,7 @@
 (in-package #:lispm-kernel/prolog)
 
 (defparameter *default-todo-keywords*
-  '("TODO" "NEXT" "BLOCKED" "WAITING" "IN-PROGRESS" "DONE" "CANCELLED")
+  '("TODO" "NEXT" "BLOCKED" "WAITING" "IN-PROGRESS" "DONE" "CANCELLED" "CANCELED")
   "Default LispM Org TODO state keywords recognized during projection.")
 
 (defconstant +unix-epoch-universal-offset+ 2208988800
