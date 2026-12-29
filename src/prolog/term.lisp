@@ -93,7 +93,8 @@
   (head nil :read-only t)
   (body nil :type list :read-only t)
   (source-line 0 :type fixnum :read-only t)
-  (ground-p nil :type boolean :read-only t))
+  (ground-p nil :type boolean :read-only t)
+  (has-cut-p :unknown))
 
 (defun make-pclause (head body &key (source-line 0) (ground-p :auto))
   "Construct a `pclause', computing `ground-p' when GROUND-P is `:auto'."
@@ -399,15 +400,30 @@ bounds non-list nesting, and optionally decrements NODE-BUDGET."
              (setf (gethash d var-map) (%make-pcompound (pcompound-functor d) n dst)))))
       (t d))))
 
-(defun instantiate-clause (clause counter)
+(defun instantiate-clause (clause counter &optional scratch)
   "Return (VALUES FRESH-HEAD FRESH-BODY) with fresh variables for CLAUSE.
 Ground unit facts take a zero-allocation fast path."
   (if (pclause-ground-p clause)
       (values (pclause-head clause) nil)
-      (let ((vmap (make-hash-table :test #'eq)))
+      (let ((vmap (if scratch (clrhash scratch) (make-hash-table :test #'eq))))
         (values (copy-term (pclause-head clause) counter vmap)
                 (mapcar (lambda (g) (copy-term g counter vmap))
                         (pclause-body clause))))))
+
+(defun instantiate-clause-head (clause counter scratch)
+  "Copy only CLAUSE's head into reusable SCRATCH map, returning FRESH-HEAD.
+Call `instantiate-clause-body' with the same SCRATCH only if the head unifies."
+  (if (pclause-ground-p clause)
+      (pclause-head clause)
+      (progn
+        (clrhash scratch)
+        (copy-term (pclause-head clause) counter scratch))))
+
+(defun instantiate-clause-body (clause counter scratch)
+  "Copy CLAUSE's body using variable mappings already populated in SCRATCH."
+  (let ((body (pclause-body clause)))
+    (when body
+      (mapcar (lambda (g) (copy-term g counter scratch)) body))))
 
 (defparameter *max-variant-key-nodes* 8192
   "Maximum nodes expanded while constructing one `canonical-variant-key'.")

@@ -535,6 +535,8 @@ PROLOG-BLOCKS is a list of `(:file FILE :line LINE :code STRING)' extracted from
 
 (defvar *program-cache* (make-hash-table :test #'equal)
   "Bounded cache of compiled `pprogram' instances keyed by workspace/rules signature.")
+(defvar *program-cache-lru* '()
+  "Recency-ordered keys in `*program-cache*' (most recent first, protected by `*org-cache-lock*').")
 (defvar *parsed-prelude-cache* nil
   "Cached `(CLAUSES . TABLED)' for `*default-lispm-prelude-source*'.")
 
@@ -544,7 +546,8 @@ PROLOG-BLOCKS is a list of `(:file FILE :line LINE :code STRING)' extracted from
     (clrhash *org-projection-cache*)
     (clrhash *org-latest-hash*)
     (setf *org-cached-facts-count* 0)
-    (clrhash *program-cache*))
+    (clrhash *program-cache*)
+    (setf *program-cache-lru* nil))
   t)
 
 (pushnew 'clear-prolog-caches *cache-clearers*)
@@ -640,6 +643,14 @@ Return (VALUES FACTS BLOCKS)."
                       (gethash path-key *org-latest-hash*) hash)
                 (incf *org-cached-facts-count* fcount))))
           (values facts blocks))))))
+
+(defun validate-org-workspace (files &key (workspace :default))
+  "Validate all Org file specs in FILES for WORKSPACE without aggregating fact lists.
+Ensures hash-only entries exist in cache and inline text hashes match."
+  (dolist (spec files)
+    (checkpoint)
+    (project-one-file-spec workspace spec))
+  t)
 
 (defun project-org-workspace (files &key (workspace :default))
   "Incrementally project all Org file specs in FILES for WORKSPACE.

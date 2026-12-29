@@ -47,42 +47,70 @@
           (and prelude t)
           (and include-org-blocks t))))
 
+(defun program-cache-get (cache-key)
+  "Retrieve CACHE-KEY from `*program-cache*' and promote it to most-recent."
+  (when cache-key
+    (sb-thread:with-mutex (*org-cache-lock*)
+      (let ((prog (gethash cache-key *program-cache*)))
+        (when prog
+          (setf *program-cache-lru*
+                (cons cache-key (delete cache-key *program-cache-lru* :test #'equal))))
+        prog))))
+
+(defun program-cache-put (cache-key compiled)
+  "Store COMPILED under CACHE-KEY in `*program-cache*', evicting only the LRU entry at capacity."
+  (when cache-key
+    (sb-thread:with-mutex (*org-cache-lock*)
+      (setf *program-cache-lru*
+            (cons cache-key (delete cache-key *program-cache-lru* :test #'equal)))
+      (setf (gethash cache-key *program-cache*) compiled)
+      (when (> (hash-table-count *program-cache*) 16)
+        (let ((oldest (car (last *program-cache-lru*))))
+          (when oldest
+            (remhash oldest *program-cache*)
+            (setf *program-cache-lru* (butlast *program-cache-lru*)))))))
+  compiled)
+
 (defun collect-program-clauses-and-tabled
     (workspace files merkle changed-files rules rules-sexp table prelude include-org-blocks counter)
   "Collect clauses and tabled specs from workspace files, Merkle diff, prelude, and user rules.
 Return `(VALUES CLAUSES TABLED)'."
-  (let ((clauses '())
-        (tabled '()))
-    (flet ((collect-table-dirs (dirs)
+  (let* ((head (list nil))
+         (tail head)
+         (tabled '()))
+    (flet ((append-clauses! (cls)
+             (when cls
+               (setf (cdr tail) cls
+                     tail (last cls))))
+           (collect-table-dirs (dirs)
              (dolist (d dirs)
                (when (eq (first d) :table)
                  (push (list (second d) (third d)) tabled)))))
       (when files
         (multiple-value-bind (org-facts org-blocks)
             (project-org-workspace files :workspace workspace)
-          (setf clauses (nconc clauses org-facts))
+          (append-clauses! org-facts)
           (when include-org-blocks
             (dolist (blk org-blocks)
               (multiple-value-bind (bcls bdirs) (parse-prolog-program (getf blk :code) counter)
-                (setf clauses (nconc clauses bcls))
+                (append-clauses! bcls)
                 (collect-table-dirs bdirs))))))
       (when (or changed-files merkle)
-        (setf clauses (nconc clauses (project-merkle-changes :changed-files changed-files
-                                                             :merkle merkle))))
+        (append-clauses! (project-merkle-changes :changed-files changed-files :merkle merkle)))
       (when prelude
         (let ((pair (parsed-default-prelude)))
-          (setf clauses (nconc clauses (copy-list (car pair))))
+          (append-clauses! (copy-list (car pair)))
           (dolist (ts (cdr pair)) (push ts tabled))))
       (when (and (stringp rules) (plusp (length (trim-ws rules))))
         (multiple-value-bind (rcls rdirs) (parse-prolog-program rules counter)
-          (setf clauses (nconc clauses rcls))
+          (append-clauses! rcls)
           (collect-table-dirs rdirs)))
       (when rules-sexp
         (multiple-value-bind (scls sdirs) (sexp-to-clauses rules-sexp counter)
-          (setf clauses (nconc clauses scls))
+          (append-clauses! scls)
           (collect-table-dirs sdirs)))
       (dolist (spec table) (push spec tabled)))
-    (values clauses tabled)))
+    (values (cdr head) tabled)))
 
 (defun assemble-program-and-query (input)
   "Parse workspace files, Merkle changes, rules, and query from RPC INPUT plist.
@@ -90,33 +118,27 @@ Return (VALUES PROGRAM GOALS NAMED-VARS)."
   (destructuring-bind (&key (workspace :default) files merkle changed-files
                             rules rules-sexp query query-sexp
                             table auto-table prelude include-org-blocks
-                            max-steps max-depth max-solutions trace)
+                            max-steps max-depth max-solutions trace stream)
       input
-    (declare (ignore max-steps max-depth max-solutions trace))
+    (declare (ignore max-steps max-depth max-solutions trace stream))
     (let* ((counter (make-array 1 :element-type 'fixnum :initial-element 0))
            (cache-key (compute-program-cache-key workspace files merkle changed-files
                                                  rules rules-sexp table auto-table
                                                  prelude include-org-blocks))
-           (cached-prog (when cache-key
-                          (sb-thread:with-mutex (*org-cache-lock*)
-                            (gethash cache-key *program-cache*))))
+           (cached-prog (program-cache-get cache-key))
            (program
              (progn
                (when (and cached-prog files)
-                 (project-org-workspace files :workspace workspace))
+                 (validate-org-workspace files :workspace workspace))
                (or cached-prog
                    (multiple-value-bind (clauses tabled)
                        (collect-program-clauses-and-tabled
                         workspace files merkle changed-files rules rules-sexp
                         table prelude include-org-blocks counter)
-                     (let ((compiled (compile-program clauses :tabled tabled
-                                                              :auto-table (and auto-table t))))
-                       (when cache-key
-                         (sb-thread:with-mutex (*org-cache-lock*)
-                           (when (>= (hash-table-count *program-cache*) 16)
-                             (clrhash *program-cache*))
-                           (setf (gethash cache-key *program-cache*) compiled)))
-                       compiled))))))
+                     (program-cache-put
+                      cache-key
+                      (compile-program clauses :tabled tabled
+                                               :auto-table (and auto-table t))))))))
       (multiple-value-bind (goals named-vars)
           (cond
             ((and (stringp query) (plusp (length (trim-ws query))))
@@ -142,12 +164,14 @@ Return (VALUES PROGRAM GOALS NAMED-VARS)."
                       :known-predicates extra-known)))))
 
 (define-job (prolog-query :class :io) (input)
-  "Execute a bounded Prolog query over projected Org/Merkle facts, streaming solutions via `emit'."
+  "Execute a bounded Prolog query over projected Org/Merkle facts.
+Streams solutions via `emit' unless `:stream' is explicitly NIL."
   (with-prolog-job
     (let ((max-steps (or (getf input :max-steps) *default-max-steps*))
           (max-depth (or (getf input :max-depth) *default-max-depth*))
           (max-solutions (or (getf input :max-solutions) *default-max-solutions*))
-          (trace (and (getf input :trace) t)))
+          (trace (and (getf input :trace) t))
+          (stream-p (getf input :stream t)))
       (check-type max-steps (integer 1 100000000))
       (check-type max-depth (integer 1 10000))
       (check-type max-solutions (integer 1 1000000))
@@ -158,13 +182,16 @@ Return (VALUES PROGRAM GOALS NAMED-VARS)."
                                   :max-depth max-depth
                                   :max-solutions max-solutions
                                   :trace trace
-                                  :on-solution (lambda (sol) (emit sol)))))
-          (list :status (getf summary :status)
-                :reason (getf summary :reason)
-                :count (getf summary :count)
-                :steps (getf summary :steps)
-                :max-depth-seen (getf summary :max-depth-seen)
-                :truncated (getf summary :truncated)))))))
+                                  :on-solution (when stream-p (lambda (sol) (emit sol))))))
+          (let ((base (list :status (getf summary :status)
+                            :reason (getf summary :reason)
+                            :count (getf summary :count)
+                            :steps (getf summary :steps)
+                            :max-depth-seen (getf summary :max-depth-seen)
+                            :truncated (getf summary :truncated))))
+            (if stream-p
+                base
+                (append base (list :solutions (getf summary :solutions))))))))))
 
 (define-job (prolog-explain :class :io) (input)
   "Return structured derivation tree or failing goals for a Prolog query."

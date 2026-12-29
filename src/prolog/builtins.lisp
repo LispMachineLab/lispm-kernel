@@ -32,9 +32,9 @@
   "Maximum integer bit length allowed during `eval-arith' to prevent bignum DoS.")
 
 (defun eval-arith (term)
-  "Evaluate integer arithmetic expression TERM with DAG memoization and bit/node caps.
+  "Evaluate integer arithmetic expression TERM with lazy DAG memoization and bit/node caps.
 Return `(VALUES INTEGER VALID-P ERROR-REASON)'."
-  (let ((memo (make-hash-table :test #'eq))
+  (let ((memo nil)
         (nodes 0))
     (labels ((check-int (v)
                (if (> (integer-length v) *max-arith-bits*)
@@ -53,9 +53,10 @@ Return `(VALUES INTEGER VALID-P ERROR-REASON)'."
                    ((integerp d) (check-int d))
                    ((pvar-p d) (values 0 nil :instantiation-error))
                    ((pcompound-p d)
-                    (multiple-value-bind (cached found) (gethash d memo)
-                      (when found
-                        (return-from ev (values (first cached) (second cached) (third cached)))))
+                    (when memo
+                      (multiple-value-bind (cached found) (gethash d memo)
+                        (when found
+                          (return-from ev (values (first cached) (second cached) (third cached))))))
                     (let ((f (pcompound-functor d))
                           (n (pcompound-arity d))
                           (args (pcompound-args d)))
@@ -95,6 +96,8 @@ Return `(VALUES INTEGER VALID-P ERROR-REASON)'."
                                            ((string= f "max") (check-int (max a b)))
                                            (t (values 0 nil :arithmetic-error))))))))
                             (t (values 0 nil :arithmetic-error)))
+                        (unless memo
+                          (setf memo (make-hash-table :test #'eq)))
                         (setf (gethash d memo) (list val ok err))
                         (values val ok err))))
                    (t (values 0 nil :arithmetic-error))))))
@@ -435,28 +438,44 @@ Return `(VALUES ELEMENTS FINAL-TAIL TRUNCATED-P)'."
                 (values t t rest-goals proof-log)
                 (values t nil nil proof-log)))))))
 
-(defun try-builtin (st goal rest-goals depth cut-bar trace-parent proof-log cps)
+(defparameter *builtin-dispatch-table*
+  (let ((tbl (make-hash-table :test #'equal)))
+    (dolist (k '(("true" . 0) ("fail" . 0) ("false" . 0) ("!" . 0)
+                 ("," . 2) (";" . 2) ("->" . 2) ("\\+" . 1)))
+      (setf (gethash k tbl) :control))
+    (dolist (k '(("=" . 2) ("\\=" . 2) ("==" . 2) ("\\==" . 2)
+                 ("@<" . 2) ("@=<" . 2) ("@>" . 2) ("@>=" . 2)
+                 ("var" . 1) ("nonvar" . 1) ("atom" . 1)
+                 ("integer" . 1) ("string" . 1) ("compound" . 1)))
+      (setf (gethash k tbl) :term))
+    (dolist (k '(("is" . 2) ("=:=" . 2) ("=\\=" . 2)
+                 ("<" . 2) ("=<" . 2) (">" . 2) (">=" . 2)
+                 ("split_tokens" . 2) ("string_prefix" . 2) ("sub_string" . 2)))
+      (setf (gethash k tbl) :arith))
+    (dolist (k '(("length" . 2) ("append" . 3) ("member" . 2)))
+      (setf (gethash k tbl) :list))
+    (setf (gethash '("findall" . 3) tbl) :findall)
+    tbl)
+  "O(1) dispatch table mapping built-in predicate keys to handler families.")
+
+(defun try-builtin (st goal rest-goals depth cut-bar trace-parent proof-log cps &optional precomputed-key)
   "Try executing GOAL as a built-in.
 Return `(VALUES HANDLED-P SUCCEEDED-P NEW-GOALS NEW-PROOF-LOG)'."
   (let* ((d (deref goal))
-         (key (term-pred-key d)))
+         (key (or precomputed-key (term-pred-key d))))
     (when (null key)
       (setf (solver-budget-exceeded st)
             (if (pvar-p d) :instantiation-error :type-error))
       (return-from try-builtin (values t nil nil proof-log)))
-    (let ((f (car key))
-          (n (cdr key))
-          (args (when (pcompound-p d) (pcompound-args d))))
-      (when (and (= n 3) (string= f "findall"))
-        (return-from try-builtin
-          (try-findall-builtin st args rest-goals depth proof-log)))
-      (multiple-value-bind (h ok ng nl)
-          (try-control-builtin st f n args rest-goals depth cut-bar trace-parent proof-log cps)
-        (when h (return-from try-builtin (values h ok ng nl))))
-      (multiple-value-bind (h ok ng nl)
-          (try-term-and-type-builtin st f n args rest-goals proof-log)
-        (when h (return-from try-builtin (values h ok ng nl))))
-      (multiple-value-bind (h ok ng nl)
-          (try-arith-and-string-builtin st f n args rest-goals proof-log)
-        (when h (return-from try-builtin (values h ok ng nl))))
-      (try-list-builtin st f n args rest-goals proof-log cps))))
+    (let ((family (gethash key *builtin-dispatch-table*)))
+      (unless family
+        (return-from try-builtin (values nil nil nil proof-log)))
+      (let ((f (car key))
+            (n (cdr key))
+            (args (when (pcompound-p d) (pcompound-args d))))
+        (ecase family
+          (:findall (try-findall-builtin st args rest-goals depth proof-log))
+          (:control (try-control-builtin st f n args rest-goals depth cut-bar trace-parent proof-log cps))
+          (:term (try-term-and-type-builtin st f n args rest-goals proof-log))
+          (:arith (try-arith-and-string-builtin st f n args rest-goals proof-log))
+          (:list (try-list-builtin st f n args rest-goals proof-log cps)))))))

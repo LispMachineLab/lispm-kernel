@@ -43,6 +43,9 @@
 (defvar lispm-kernel-prolog--synced-hashes (make-hash-table :test #'eq :weakness 'key)
   "Weak map from RUNTIME -> hash table of `(WORKSPACE . REL-PATH)' -> SHA-256 hex.")
 
+(defvar lispm-kernel-prolog--file-stat-cache (make-hash-table :test #'equal)
+  "Map from ABS-PATH -> `(MTIME SIZE HASH TEXT)' avoiding redundant disk reads.")
+
 (defvar lispm-kernel-prolog--retry-handles (make-hash-table :test #'eq :weakness 'key)
   "Weak map from RUNTIME -> hash table of ORIG-ID -> retry handle plist.")
 
@@ -205,7 +208,9 @@ Return a list of plists `(:file FILE :line LINE :code STRING)'."
 (defun lispm-kernel-prolog-reset-sync-cache (&optional runtime)
   "Clear cached synced file hashes for RUNTIME, or all runtimes if NIL."
   (if (null runtime)
-      (clrhash lispm-kernel-prolog--synced-hashes)
+      (progn
+        (clrhash lispm-kernel-prolog--synced-hashes)
+        (clrhash lispm-kernel-prolog--file-stat-cache))
     (remhash runtime lispm-kernel-prolog--synced-hashes)))
 
 (defun lispm-kernel-prolog--read-file-text (abs-path)
@@ -268,13 +273,31 @@ Return a list of plists `(:file FILE :line LINE :code STRING)'."
                                    expanded))))))
       out)))
 
-(defun lispm-kernel-prolog-prepare-files (runtime workspace files &optional root)
+(defun lispm-kernel-prolog--read-file-cached (abs-path)
+  "Return `(HASH . TEXT)' for ABS-PATH using mtime/size stat cache when unchanged."
+  (let* ((attrs (file-attributes abs-path))
+         (mtime (and attrs (file-attribute-modification-time attrs)))
+         (size (and attrs (file-attribute-size attrs)))
+         (cached (and attrs (gethash abs-path lispm-kernel-prolog--file-stat-cache))))
+    (if (and cached
+             (equal (nth 0 cached) mtime)
+             (eql (nth 1 cached) size))
+        (cons (nth 2 cached) (nth 3 cached))
+      (let* ((text (lispm-kernel-prolog--read-file-text abs-path))
+             (hash (secure-hash 'sha256 (encode-coding-string text 'utf-8))))
+        (when attrs
+          (when (>= (hash-table-count lispm-kernel-prolog--file-stat-cache) 1024)
+            (clrhash lispm-kernel-prolog--file-stat-cache))
+          (puthash abs-path (list mtime size hash text)
+                   lispm-kernel-prolog--file-stat-cache))
+        (cons hash text)))))
+
+(defun lispm-kernel-prolog-prepare-files (runtime workspace files &optional root skip-extract)
   "Prepare incremental file specs for FILES in WORKSPACE on RUNTIME.
 Each element of FILES may be a file path string or a plist
-`(:path REL :text TEXT)'.  Unchanged files (matching SHA-256 already
-acknowledged by RUNTIME) omit `:text' so the kernel reuses its cached
-projection.  Returns `:files', `:extracted-rules', and `:sent-hashes'
-without mutating the sync cache until the kernel acknowledges the request."
+`(:path REL :text TEXT)'.  Optional ROOT normalizes relative paths.
+When SKIP-EXTRACT is non-nil, omit client-side `:extracted-rules' scanning.
+Unchanged files omit `:text' so the kernel reuses its cached projection."
   (let ((specs nil)
         (full-specs nil)
         (rules-parts nil)
@@ -305,15 +328,19 @@ without mutating the sync cache until the kernel acknowledges the request."
                        (abs (if norm-root (file-relative-name abs norm-root) abs)))))
                    (t (signal 'lispm-kernel-prolog-error
                               (list (format "Invalid file spec: %S" entry))))))
-             (text (if (and (listp entry) (stringp (plist-get entry :text)))
-                       (plist-get entry :text)
-                     (lispm-kernel-prolog--read-file-text abs)))
-             (hash (secure-hash 'sha256 (encode-coding-string text 'utf-8)))
+             (inline-p (and (listp entry) (stringp (plist-get entry :text))))
+             (pair (if inline-p
+                       (let ((txt (plist-get entry :text)))
+                         (cons (secure-hash 'sha256 (encode-coding-string txt 'utf-8)) txt))
+                     (lispm-kernel-prolog--read-file-cached abs)))
+             (hash (car pair))
+             (text (cdr pair))
              (cache-key (list runtime workspace rel))
              (rt-tbl (lispm-kernel-prolog--runtime-cache runtime))
              (prev-hash (and rt-tbl (gethash (cons workspace rel) rt-tbl))))
-        (dolist (blk (lispm-kernel-prolog-extract-blocks-from-string text rel))
-          (push (plist-get blk :code) rules-parts))
+        (unless skip-extract
+          (dolist (blk (lispm-kernel-prolog-extract-blocks-from-string text rel))
+            (push (plist-get blk :code) rules-parts)))
         (push (cons cache-key hash) all-hashes)
         (push (list :path rel :hash hash :text text) full-specs)
         (if (and prev-hash (string= prev-hash hash))
@@ -362,15 +389,15 @@ passing the diagnostics plist to ON-RESULT."
 (defun lispm-kernel-prolog--build-query-payload
     (runtime workspace files root merkle changed-files rules rules-sexp
              query query-sexp table auto-table prelude include-org-blocks
-             max-steps max-depth max-solutions trace)
+             max-steps max-depth max-solutions trace &optional stream-p)
   "Construct query payload plist for RUNTIME and WORKSPACE.
 Bundles FILES, ROOT, MERKLE, CHANGED-FILES, RULES, RULES-SEXP, QUERY,
 QUERY-SEXP, TABLE, AUTO-TABLE, PRELUDE, INCLUDE-ORG-BLOCKS, MAX-STEPS,
-MAX-DEPTH, MAX-SOLUTIONS, and TRACE."
+MAX-DEPTH, MAX-SOLUTIONS, TRACE, and STREAM-P."
   (let* ((effective-root (or root (and (listp merkle) (plist-get merkle :root))))
          (norm-merkle (lispm-kernel-prolog--normalize-merkle merkle))
          (prepared (when files
-                     (lispm-kernel-prolog-prepare-files runtime workspace files effective-root)))
+                     (lispm-kernel-prolog-prepare-files runtime workspace files effective-root t)))
          (file-specs (plist-get prepared :files))
          (full-specs (plist-get prepared :full-files))
          (sent-hashes (plist-get prepared :sent-hashes))
@@ -392,7 +419,8 @@ MAX-DEPTH, MAX-SOLUTIONS, and TRACE."
               ,@(when max-steps (list :max-steps max-steps))
               ,@(when max-depth (list :max-depth max-depth))
               ,@(when max-solutions (list :max-solutions max-solutions))
-              ,@(when trace (list :trace t))))))
+              ,@(when trace (list :trace t))
+              :stream ,(and stream-p t)))))
     (list :payload (funcall make-payload file-specs)
           :full-payload (when full-specs (funcall make-payload full-specs))
           :sent-hashes sent-hashes
@@ -479,7 +507,8 @@ maintaining cancellation through the returned request ID across retries."
                (cond
                 ((eq kind 'success)
                  (lispm-kernel-prolog--commit-synced-hashes sent-hashes))
-                ((memq kind '(failed error))
+                ((and (memq kind '(failed error))
+                      (lispm-kernel-prolog--cache-miss-error-p value))
                  (lispm-kernel-prolog--invalidate-workspace-hashes runtime workspace)))
                (when on-result (funcall on-result kind value)))))
            owner generation timeout))
@@ -504,7 +533,8 @@ chunks and ON-RESULT for completion."
   (let ((built (lispm-kernel-prolog--build-query-payload
                 runtime workspace files root merkle changed-files
                 rules rules-sexp query query-sexp table auto-table
-                prelude include-org-blocks max-steps max-depth max-solutions trace)))
+                prelude include-org-blocks max-steps max-depth max-solutions trace
+                (not (null on-solution)))))
     (lispm-kernel-prolog--submit-with-retry
      runtime 'prolog-query workspace built owner generation timeout
      on-solution on-result)))

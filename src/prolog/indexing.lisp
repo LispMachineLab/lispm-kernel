@@ -128,8 +128,12 @@ and merged in source order at lookup time."
     nil))
 
 (defun clause-has-cut-p (clause)
-  "Return true when CLAUSE body contains a clause-level cut `!'."
-  (some #'goal-has-cut-p (pclause-body clause)))
+  "Return true when CLAUSE body contains a clause-level cut `!' (cached on CLAUSE)."
+  (let ((cached (pclause-has-cut-p clause)))
+    (if (eq cached :unknown)
+        (setf (pclause-has-cut-p clause)
+              (and (some #'goal-has-cut-p (pclause-body clause)) t))
+        cached)))
 
 (defun build-predicate-call-graph (clauses)
   "Build `(VALUES NODES EDGES)' call graph for CLAUSES.
@@ -269,9 +273,9 @@ When AUTO-TABLE is non-nil, automatically table all recursive predicates."
           (setf (gethash k tset) t)))
       (%make-pprogram preds tset sccs))))
 
-(defun lookup-clauses (program goal)
+(defun lookup-clauses (program goal &optional pred-key)
   "Return most selective candidate clause list in PROGRAM for dereferenced GOAL."
-  (let* ((k (term-pred-key goal))
+  (let* ((k (or pred-key (term-pred-key goal)))
          (idx (and k (gethash k (pprogram-predicates program)))))
     (unless idx (return-from lookup-clauses nil))
     (let ((arg-indexes (pred-index-arg-indexes idx)))
@@ -370,6 +374,9 @@ When AUTO-TABLE is non-nil, automatically table all recursive predicates."
   (trail (make-ptrail) :type ptrail :read-only t)
   (counter (make-array 1 :element-type 'fixnum :initial-element init-var-id) :read-only t)
   (steps 0 :type fixnum)
+  (checkpoint-interval (max 1 *checkpoint-interval*) :type fixnum :read-only t)
+  (next-checkpoint (max 1 *checkpoint-interval*) :type fixnum)
+  (copy-scratch (make-hash-table :test #'eq) :type hash-table :read-only t)
   (max-steps *default-max-steps* :type fixnum :read-only t)
   (max-depth *default-max-depth* :type fixnum :read-only t)
   (max-depth-seen 0 :type fixnum)
@@ -405,13 +412,17 @@ When AUTO-TABLE is non-nil, automatically table all recursive predicates."
            (push (list :goal gstr :depth depth :reason reason) (solver-failed-goals st))))))))
 
 (defun charge-steps! (st count)
-  "Charge COUNT solver steps, checking cancellation if a `*checkpoint-interval*' boundary is crossed.
+  "Charge COUNT solver steps, checking cancellation when `solver-next-checkpoint' is crossed.
 Return true if within `:max-steps', nil if exceeded."
-  (let* ((old (solver-steps st))
-         (new (+ old count)))
+  (declare (type fixnum count))
+  (let ((new (+ (solver-steps st) count)))
+    (declare (type fixnum new))
     (setf (solver-steps st) new)
-    (when (> (floor new *checkpoint-interval*)
-             (floor old *checkpoint-interval*))
+    (when (>= new (solver-next-checkpoint st))
+      (let ((iv (solver-checkpoint-interval st)))
+        (declare (type fixnum iv))
+        (setf (solver-next-checkpoint st)
+              (+ new (- iv (rem new iv)))))
       (checkpoint))
     (if (> new (solver-max-steps st))
         (progn
