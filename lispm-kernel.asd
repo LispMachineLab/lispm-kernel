@@ -54,6 +54,17 @@
                (:file "merkle-diff")
                (:file "merkle")
                (:file "merkle-jobs")
+               (:module "prolog"
+                :serial t
+                :components ((:file "term")
+                             (:file "parser")
+                             (:file "check")
+                             (:file "indexing")
+                             (:file "builtins")
+                             (:file "tabling")
+                             (:file "engine")
+                             (:file "org-project")
+                             (:file "jobs")))
                (:file "main"))
   :in-order-to ((test-op (test-op "lispm-kernel/test"))))
 
@@ -79,7 +90,8 @@
                (:file "plan-test")
                (:file "plan-continuation-test")
                (:file "agent-test")
-               (:file "merkle-test"))
+               (:file "merkle-test")
+               (:file "prolog-test"))
   :perform (test-op (operation component)
              (unless (uiop:symbol-call :lispm-kernel/test :run-tests)
                (error "The kernel's tests failed"))))
