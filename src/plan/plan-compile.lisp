@@ -1821,6 +1821,51 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                                               (plan-wave-items w))))
                        (compiled-plan-waves plan))))
 
+(defun normalize-digest-string (str root-prefix root)
+  "Strip ROOT prefix from STR so canonical plan digests are root-independent."
+  (cond
+    ((and root (string= str root)) ".")
+    ((and root-prefix
+          (> (length str) (length root-prefix))
+          (string= str root-prefix :end1 (length root-prefix)))
+     (subseq str (length root-prefix)))
+    (t str)))
+
+(defun strip-resource-for-digest (form root-prefix root)
+  "Recursively strip `:resource' entries and ROOT prefixes from serialized plan FORM."
+  (cond
+    ((stringp form) (normalize-digest-string form root-prefix root))
+    ((not (consp form)) form)
+    ((and (keywordp (car form)) (consp (cdr form)))
+     (loop for (k v) on form by #'cddr
+           unless (eq k :resource)
+           nconc (list k (strip-resource-for-digest v root-prefix root))))
+    (t
+     (mapcar (lambda (x) (strip-resource-for-digest x root-prefix root)) form))))
+
+(defun compiled-plan-canonical-digest (payload)
+  "Return root-independent SHA-256 hex digest of canonical compiled plan PAYLOAD."
+  (let* ((raw-root (getf payload :root))
+         (norm-root (and (stringp raw-root)
+                         (plusp (length raw-root))
+                         (string-right-trim "/" raw-root)))
+         (root-prefix (and norm-root (plusp (length norm-root))
+                           (concatenate 'string norm-root "/")))
+         (basis (list :effect-row (getf payload :effect-row)
+                      :refs (getf payload :refs)
+                      :waves (strip-resource-for-digest (getf payload :waves)
+                                                        root-prefix norm-root)))
+         (text (let ((*print-case* :downcase)
+                     (*print-pretty* nil)
+                     (*print-readably* nil)
+                     (*print-length* nil)
+                     (*print-level* nil)
+                     (*print-circle* nil)
+                     (*package* (find-package :keyword)))
+                 (prin1-to-string basis)))
+         (octets (sb-ext:string-to-octets text :external-format :utf-8)))
+    (lispm-kernel/merkle:sha256-tagged "plan-v1" octets)))
+
 (defun compiled-plan-to-sexp (plan &key max-bytes)
   "Serialize COMPILED-PLAN to an isolated plain plist readable by Emacs, enforcing MAX-BYTES incrementally."
   (let* ((acc 0)
@@ -1831,7 +1876,10 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                        (error 'plan-budget-error
                               :reason (format nil "Compiled plan response exceeds ~D-byte wire budget"
                                               max-bytes)))))))
-    (let ((payload (compiled-plan-to-sexp-with-charge plan charge)))
+    (let* ((base (compiled-plan-to-sexp-with-charge plan charge))
+           (digest (compiled-plan-canonical-digest base))
+           (payload (list* :canonical-digest digest base)))
+      (when charge (funcall charge (+ 24 (length digest))))
       (when (and max-bytes (> (estimate-datum-bytes payload max-bytes) max-bytes))
         (error 'plan-budget-error
                :reason (format nil "Compiled plan response exceeds ~D-byte wire budget" max-bytes)))

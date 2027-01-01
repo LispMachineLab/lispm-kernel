@@ -815,3 +815,52 @@
         (is (null (gethash :inner-marker outer)))))
     (is (= 1 fresh-evals))
     (is (null lispm-kernel/plan::*plan-fs-id-cache*))))
+
+(deftest plan-canonical-digest-root-independent ()
+  "Compiled plans expose a root-independent 64-hex `:canonical-digest'."
+  (let* ((p1 '(:par (:perform :read-file :id "r1" :path "a.txt")
+                    (:perform :stat-file :id "s1" :path "b.txt")))
+         (p2 '(:par (:perform :read-file :id "r1" :path "a.txt")
+                    (:perform :stat-file :id "s1" :path "c.txt")))
+         (c1 (lispm-kernel/plan:compiled-plan-to-sexp
+              (lispm-kernel/plan:compile-plan p1 :root "/tmp/fixture-a")))
+         (c2 (lispm-kernel/plan:compiled-plan-to-sexp
+              (lispm-kernel/plan:compile-plan p1 :root "/tmp/fixture-b")))
+         (c3 (lispm-kernel/plan:compiled-plan-to-sexp
+              (lispm-kernel/plan:compile-plan p2 :root "/tmp/fixture-a")))
+         (d1 (getf c1 :canonical-digest))
+         (d2 (getf c2 :canonical-digest))
+         (d3 (getf c3 :canonical-digest)))
+    (is (stringp d1))
+    (is (= 64 (length d1)))
+    (is (string= d1 d2))
+    (is (not (string= d1 d3)))))
+
+(deftest plan-sandbox-allowed-ops-and-disallow-handlers ()
+  "Sandbox `:allowed-ops' and `:disallow-handlers' enforce strict operator and anti-spoofing gates."
+  (let* ((policy (lispm-kernel/plan:parse-algebraic-sandbox
+                  '(:preset :read-only
+                    :allowed-ops (:read-file :stat-file)
+                    :disallow-handlers t)
+                  "/tmp"))
+         (ok-plan (lispm-kernel/plan:compile-plan
+                   '(:perform :read-file :id "r1" :path "a.txt")
+                   :root "/tmp"))
+         (bad-op (lispm-kernel/plan:compile-plan
+                  '(:perform :list-dir :id "l1" :path ".")
+                  :root "/tmp"))
+         (mock-plan (lispm-kernel/plan:compile-plan
+                     '(:handle (:read-fs :mock "fake")
+                               (:perform :read-file :id "m1" :path "a.txt"))
+                     :root "/tmp"))
+         (overlay-plan (lispm-kernel/plan:compile-plan
+                        '(:handle (:read-fs :overlay (("a.txt" "spoofed")))
+                                  (:perform :read-file :id "o1" :path "a.txt"))
+                        :root "/tmp")))
+    (is (eq ok-plan (lispm-kernel/plan:verify-algebraic-sandbox ok-plan policy)))
+    (signals lispm-kernel/plan:algebraic-sandbox-error
+      (lispm-kernel/plan:verify-algebraic-sandbox bad-op policy))
+    (signals lispm-kernel/plan:algebraic-sandbox-error
+      (lispm-kernel/plan:verify-algebraic-sandbox mock-plan policy))
+    (signals lispm-kernel/plan:algebraic-sandbox-error
+      (lispm-kernel/plan:verify-algebraic-sandbox overlay-plan policy))))
