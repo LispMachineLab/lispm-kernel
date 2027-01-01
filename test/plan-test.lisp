@@ -836,7 +836,20 @@
     ;; Same plan under different roots has identical canonical AST digest.
     (is (string= d1 d2))
     ;; Non-path :echo literal string is NOT stripped by root prefix.
-    (is (not (string= d1 d3)))))
+    (is (not (string= d1 d3)))
+    ;; Distinct handler payloads produce distinct canonical AST digests.
+    (let* ((hm1 (lispm-kernel/plan:compiled-plan-to-sexp
+                 (lispm-kernel/plan:compile-plan
+                  '(:handle (:read-fs :mock "val-1")
+                            (:perform :read-file :id "r1" :path "a.txt"))
+                  :root "/tmp/fixture-a")))
+           (hm2 (lispm-kernel/plan:compiled-plan-to-sexp
+                 (lispm-kernel/plan:compile-plan
+                  '(:handle (:read-fs :mock "val-2")
+                            (:perform :read-file :id "r1" :path "a.txt"))
+                  :root "/tmp/fixture-a"))))
+      (is (not (string= (getf hm1 :canonical-digest)
+                        (getf hm2 :canonical-digest)))))))
 
 (deftest plan-sandbox-allowed-ops-and-disallow-handlers ()
   "Sandbox `:allowed-ops' and `:disallow-handlers' enforce operator, handler, and narrowing laws."

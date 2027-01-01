@@ -1584,6 +1584,24 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                            (normalize-fs-digest-path v root-prefix norm-root))
                           (t (wire-safe-value v nil)))))))
 
+(defun canonical-handler-for-digest (h root-prefix norm-root)
+  "Normalize handler frame H `(EFFECT STRATEGY CONFIG)' for AST digesting."
+  (let ((eff (first h))
+        (strat (second h))
+        (cfg (third h)))
+    (list eff strat
+          (cond
+            ((and (eq strat :overlay) (listp cfg))
+             (sort (mapcar (lambda (entry)
+                             (if (consp entry)
+                                 (list (normalize-fs-digest-path (car entry) root-prefix norm-root)
+                                       (if (consp (cdr entry)) (cadr entry) (cdr entry)))
+                                 entry))
+                           cfg)
+                   #'string<
+                   :key (lambda (e) (if (and (consp e) (stringp (car e))) (car e) ""))))
+            (t cfg)))))
+
 (defun canonical-node-to-digest-sexp (node root-prefix norm-root registry)
   "Serialize pre-scheduling canonical AST NODE into a deterministic S-expression."
   (etypecase node
@@ -1594,7 +1612,8 @@ Returns (values WAVES NEW-BARRIER-INFO)."
            :args (canonical-call-args-for-digest
                   (plan-call-op node) (plan-call-args node)
                   root-prefix norm-root registry)
-           :handlers (mapcar (lambda (h) (list (first h) (second h)))
+           :handlers (mapcar (lambda (h)
+                               (canonical-handler-for-digest h root-prefix norm-root))
                              (plan-call-handlers node))))
     (plan-par
      (list :par (mapcar (lambda (c) (canonical-node-to-digest-sexp c root-prefix norm-root registry))
