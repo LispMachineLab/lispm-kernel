@@ -285,6 +285,9 @@ if no router is registered."
     (when (and world-router (not (functionp world-router)))
       (error 'plan-validation-error
              :reason "Sandbox :world-router must be a function or NIL"))
+    (when (and eff-stage disallow-handlers)
+      (error 'plan-validation-error
+             :reason "Sandbox :stage-writes t cannot be combined with :disallow-handlers t"))
     (let ((roots (when eff-roots
                    (validate-sandbox-path-list :allowed-roots eff-roots base-root)))
           (denies (when eff-denies
@@ -536,6 +539,9 @@ Enforces Requested(child) <= Declared(splice) and AuthorizedBehavior(child) <= A
                                        (algebraic-sandbox-policy-disallow-handlers requested-policy)))
             (eff-stage (or (algebraic-sandbox-policy-stage-writes saved-policy)
                            (algebraic-sandbox-policy-stage-writes requested-policy)))
+            (_chk (when (and eff-stage eff-disallow-handlers)
+                    (error 'algebraic-sandbox-error
+                           :reason "Narrowed sandbox cannot combine :stage-writes t with :disallow-handlers t")))
             (sw (algebraic-sandbox-policy-world-policy saved-policy))
             (rw (algebraic-sandbox-policy-world-policy requested-policy))
             (eff-world (cond
@@ -545,6 +551,7 @@ Enforces Requested(child) <= Declared(splice) and AuthorizedBehavior(child) <= A
             (eff-router (when (eq eff-world :route)
                           (or (algebraic-sandbox-policy-world-router saved-policy)
                               (algebraic-sandbox-policy-world-router requested-policy)))))
+       (declare (ignore _chk))
        (%make-algebraic-sandbox-policy
         :allowed-roots eff-roots
         :deny-paths eff-denies

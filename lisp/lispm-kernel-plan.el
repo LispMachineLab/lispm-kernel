@@ -418,11 +418,11 @@ ALLOWED-ROOTS and DENY-PATHS are lists of path strings.  ALLOW-EFFECTS,
 when supplied, restricts the plan's unhandled effect row to that list of
 keywords (pass nil for pure-only).  ALLOWED-OPS, when supplied,
 restricts leaf operators to that exact keyword allowlist.
-DISALLOW-HANDLERS non-nil rejects candidate-authored effect handlers
-(`:mock', `:overlay', `:stage-patch') and dynamic `splice' nodes.
-STAGE-WRITES non-nil automatically wraps `:write-fs' operations in
-`:stage-patch' (zero disk writes).  WORLD-POLICY is `:route' (default),
-`:deny', or `:allow'."
+DISALLOW-HANDLERS non-nil rejects all effect handlers (`:mock', `:overlay',
+`:stage-patch') and dynamic `splice' nodes; cannot be combined with
+STAGE-WRITES non-nil (which injects `:stage-patch').  STAGE-WRITES non-nil
+automatically wraps `:write-fs' operations in `:stage-patch' (zero disk
+writes).  WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
   (let ((out '()))
     (when preset
       (unless (memq preset '(:read-only :staged :workspace :interactive))

@@ -817,11 +817,11 @@
     (is (null lispm-kernel/plan::*plan-fs-id-cache*))))
 
 (deftest plan-canonical-digest-root-independent ()
-  "Compiled plans expose a root-independent 64-hex `:canonical-digest'."
+  "Pre-scheduling canonical AST digest is root-independent for FS paths and preserves literal strings."
   (let* ((p1 '(:par (:perform :read-file :id "r1" :path "a.txt")
-                    (:perform :stat-file :id "s1" :path "b.txt")))
+                    (:call :echo :id "e1" :value "/tmp/fixture-a/literal")))
          (p2 '(:par (:perform :read-file :id "r1" :path "a.txt")
-                    (:perform :stat-file :id "s1" :path "c.txt")))
+                    (:call :echo :id "e1" :value "/tmp/fixture-b/literal")))
          (c1 (lispm-kernel/plan:compiled-plan-to-sexp
               (lispm-kernel/plan:compile-plan p1 :root "/tmp/fixture-a")))
          (c2 (lispm-kernel/plan:compiled-plan-to-sexp
@@ -833,16 +833,21 @@
          (d3 (getf c3 :canonical-digest)))
     (is (stringp d1))
     (is (= 64 (length d1)))
+    ;; Same plan under different roots has identical canonical AST digest.
     (is (string= d1 d2))
+    ;; Non-path :echo literal string is NOT stripped by root prefix.
     (is (not (string= d1 d3)))))
 
 (deftest plan-sandbox-allowed-ops-and-disallow-handlers ()
-  "Sandbox `:allowed-ops' and `:disallow-handlers' enforce strict operator and anti-spoofing gates."
+  "Sandbox `:allowed-ops' and `:disallow-handlers' enforce operator, handler, and narrowing laws."
   (let* ((policy (lispm-kernel/plan:parse-algebraic-sandbox
                   '(:preset :read-only
                     :allowed-ops (:read-file :stat-file)
                     :disallow-handlers t)
                   "/tmp"))
+         (empty-ops (lispm-kernel/plan:parse-algebraic-sandbox
+                     '(:preset :read-only :allowed-ops ())
+                     "/tmp"))
          (ok-plan (lispm-kernel/plan:compile-plan
                    '(:perform :read-file :id "r1" :path "a.txt")
                    :root "/tmp"))
@@ -859,8 +864,23 @@
                         :root "/tmp")))
     (is (eq ok-plan (lispm-kernel/plan:verify-algebraic-sandbox ok-plan policy)))
     (signals lispm-kernel/plan:algebraic-sandbox-error
+      (lispm-kernel/plan:verify-algebraic-sandbox ok-plan empty-ops))
+    (signals lispm-kernel/plan:algebraic-sandbox-error
       (lispm-kernel/plan:verify-algebraic-sandbox bad-op policy))
     (signals lispm-kernel/plan:algebraic-sandbox-error
       (lispm-kernel/plan:verify-algebraic-sandbox mock-plan policy))
     (signals lispm-kernel/plan:algebraic-sandbox-error
-      (lispm-kernel/plan:verify-algebraic-sandbox overlay-plan policy))))
+      (lispm-kernel/plan:verify-algebraic-sandbox overlay-plan policy))
+    ;; Combining :stage-writes t and :disallow-handlers t fails cleanly at construction.
+    (signals lispm-kernel/plan:plan-validation-error
+      (lispm-kernel/plan:make-algebraic-sandbox
+       :root "/tmp" :preset :staged :disallow-handlers t))
+    ;; Narrowing intersects :allowed-ops and ORs :disallow-handlers.
+    (let* ((p-a (lispm-kernel/plan:make-algebraic-sandbox
+                 :root "/tmp" :preset :read-only :allowed-ops '(:read-file :stat-file)))
+           (p-b (lispm-kernel/plan:make-algebraic-sandbox
+                 :root "/tmp" :preset :read-only :allowed-ops '(:stat-file :list-dir)
+                 :disallow-handlers t))
+           (narrowed (lispm-kernel/plan::narrow-sandbox-policy p-a p-b)))
+      (is (equal '(:stat-file) (lispm-kernel/plan::algebraic-sandbox-policy-allowed-ops narrowed)))
+      (is (eq t (lispm-kernel/plan::algebraic-sandbox-policy-disallow-handlers narrowed))))))

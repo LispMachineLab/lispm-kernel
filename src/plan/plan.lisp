@@ -982,7 +982,7 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
   (kind :compute :type wave-kind :read-only t))
 
 (defstruct (compiled-plan (:constructor make-compiled-plan
-                              (waves refs stats root &optional effect-row registry strict-par fs-assumptions))
+                              (waves refs stats root &optional effect-row registry strict-par fs-assumptions canonical-digest))
                           (:copier nil))
   "Result of compiling a surface plan into scheduled parallel waves."
   (waves '() :type list :read-only t)
@@ -993,7 +993,8 @@ When CHECK-DISK is non-nil, also checks device/inode hard links on disk."
   (effect-row '() :type list :read-only t)
   (registry nil :type (or null hash-table) :read-only t)
   (strict-par nil :type boolean :read-only t)
-  (fs-assumptions '() :type list :read-only t))
+  (fs-assumptions '() :type list :read-only t)
+  (canonical-digest nil :type (or null string) :read-only t))
 
 (defun plan-arg-ref-sexp (ref)
   "Serialize `plan-arg-ref' REF to a wire-safe list key."
