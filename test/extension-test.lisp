@@ -198,25 +198,44 @@
                             do (sleep 0.02))
                       (is (null (lispm-kernel:list-mounted-extensions))))
                  (setf lispm-kernel::*extension-max-line-chars* saved-line-cap)))
-             ;; 2) Outbound byte cap rejects oversized submit and unmount completes promptly
-             ;;    even when the sidecar never reads stdin.
+             ;; 2) Stalled stdin pipe: admit a 128 KiB payload to block the writer on
+             ;;    the kernel pipe buffer, verify repeated rejected submits do NOT grow
+             ;;    the control queue, cancel while stalled, and unmount promptly.
              (let ((saved-write-cap lispm-kernel::*extension-max-queued-write-bytes*))
                (unwind-protect
                     (progn
-                      (setf lispm-kernel::*extension-max-queued-write-bytes* 256)
-                      (lispm-kernel:mount-extension
-                       "stall" sbcl :args (list "--script" stalled-script))
-                      (with-kernel (kernel collector)
-                        (lispm-kernel:handle-message
-                         kernel (list :submit 2 :ext-stall (make-string 400 :initial-element #\x)))
-                        (let* ((ms (await collector (lambda (m) (ext-find-done m 2))))
-                               (done (ext-find-done ms 2)))
-                          (is (eq :failed (third done)))
-                          (is (search "write queue limit exceeded" (fourth done)))))
-                      (let ((t0 (get-internal-real-time)))
-                        (lispm-kernel:unmount-extension "stall")
-                        (let ((elapsed (/ (- (get-internal-real-time) t0)
-                                          (float internal-time-units-per-second 1.0d0))))
-                          (is (< elapsed 1.5d0)))))
+                      (setf lispm-kernel::*extension-max-queued-write-bytes* (* 140 1024))
+                      (let ((ext (lispm-kernel:mount-extension
+                                  "stall" sbcl :args (list "--script" stalled-script))))
+                        (with-kernel (kernel collector)
+                          ;; Admitted 128 KiB submit fills the OS pipe buffer and blocks writer.
+                          (lispm-kernel:handle-message
+                           kernel (list :submit 2 :ext-stall
+                                        (make-string (* 128 1024) :initial-element #\x)))
+                          (sleep 0.1)
+                          ;; Repeated oversized submits are rejected and must NOT append :cancel frames.
+                          (dolist (req-id '(3 4 5))
+                            (lispm-kernel:handle-message
+                             kernel (list :submit req-id :ext-stall
+                                          (make-string (* 160 1024) :initial-element #\y)))
+                            (let* ((ms (await collector (lambda (m) (ext-find-done m req-id))))
+                                   (done (ext-find-done ms req-id)))
+                              (is (eq :failed (third done)))
+                              (is (search "write queue limit exceeded" (fourth done)))))
+                          (let ((cancel-count
+                                  (sb-thread:with-mutex ((lispm-kernel::kernel-extension-state-lock ext))
+                                    (count :cancel (lispm-kernel::kernel-extension-write-head ext)
+                                           :key #'lispm-kernel::ext-write-item-kind))))
+                            (is (zerop cancel-count)))
+                          ;; Cancel the in-flight blocked request, then verify prompt unmount.
+                          (lispm-kernel:handle-message kernel '(:cancel 2))
+                          (let* ((ms2 (await collector (lambda (m) (ext-find-done m 2))))
+                                 (done2 (ext-find-done ms2 2)))
+                            (is (eq :cancelled (third done2)))))
+                        (let ((t0 (get-internal-real-time)))
+                          (lispm-kernel:unmount-extension "stall")
+                          (let ((elapsed (/ (- (get-internal-real-time) t0)
+                                            (float internal-time-units-per-second 1.0d0))))
+                            (is (< elapsed 1.5d0))))))
                  (setf lispm-kernel::*extension-max-queued-write-bytes* saved-write-cap))))
         (lispm-kernel:unmount-all-extensions)))))

@@ -520,6 +520,7 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
   "Forward JOB-KW with INPUT to mounted sidecar EXT, streaming chunks and cancellation."
   (let ((call nil)
         (ext-id 0)
+        (submitted nil)
         (settled nil))
     (sb-thread:with-mutex ((kernel-extension-state-lock ext))
       (unless (kernel-extension-alive-p ext)
@@ -530,6 +531,7 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
     (unwind-protect
          (progn
            (extension-enqueue-submit ext ext-id job-kw input)
+           (setf submitted t)
            (loop
              (extension-drain-chunks ext call)
              (let ((term (sb-thread:with-mutex ((kernel-extension-state-lock ext))
@@ -560,13 +562,14 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
                                (zerop (ext-call-queued-chunks call)))
                       (sb-concurrency:close-gate (ext-call-gate call)))))))))
       ;; Guaranteed cleanup on normal error OR non-local `cancelled' throw from `emit'/`checkpoint'.
+      ;; Only forward `(cancel ID)' if the submit was actually admitted to the outbound queue.
       (unless settled
         (let ((removed nil))
           (sb-thread:with-mutex ((kernel-extension-state-lock ext))
             (when (gethash ext-id (kernel-extension-pending ext))
               (remhash ext-id (kernel-extension-pending ext))
               (setf removed t)))
-          (when removed
+          (when (and removed submitted)
             (extension-enqueue-cancel ext ext-id)))))))
 
 (defun mount-extension (name program &key (args '()) (handshake-timeout *extension-handshake-timeout*))
