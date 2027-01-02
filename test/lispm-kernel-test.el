@@ -270,6 +270,82 @@ return the last."
       (should (= 1 errors))
       (should (equal (lispm-kernel-runtime-last-error runtime) '(error "A callback failing"))))))
 
+(defun lispm-kernel-test--dispatch-slice (poll &optional callback clock)
+  "Return (LAST POLLS) for one slice and verify that its tail drains in order.
+POLL and CALLBACK receive the last delivered message number.  CLOCK
+returns seconds and defaults to a stopped clock."
+  (let* ((heard nil) (polls nil) (scheduled nil)
+         (unread-command-events nil)
+         (unread-input-method-events nil)
+         (unread-post-input-method-events nil)
+         (lispm-kernel-event-functions nil)
+         (lispm-kernel-slice-seconds 0.003)
+         (lispm-kernel-scheduler (lambda (runtime) (push runtime scheduled)))
+         (runtime (lispm-kernel--make-runtime
+                   :ready (cl-loop for n from 1 to 12 collect (format "(turn-event %d)" n))
+                   :event-handler (lambda (event)
+                                    (push (cadr event) heard)
+                                    (when callback (funcall callback (car heard))))))
+         ;; These local probes need no native trampolines.
+         (native-comp-enable-subr-trampolines nil))
+    (cl-letf (((symbol-function 'float-time) (or clock (lambda () 0.0)))
+              ((symbol-function 'input-pending-p)
+               (lambda ()
+                 (when poll
+                   (push (car heard) polls)
+                   (funcall poll (car heard))))))
+      (lispm-kernel-dispatch runtime)
+      (let ((last (car heard)) (checks (nreverse polls)))
+        ;; The next slice must check again after its own first message.
+        (should (eq (pop scheduled) runtime))
+        (setq poll #'always polls nil callback nil
+              unread-command-events nil
+              unread-input-method-events nil
+              unread-post-input-method-events nil)
+        (lispm-kernel-dispatch runtime)
+        (should (equal polls (list (1+ last))))
+        (should (eq (pop scheduled) runtime))
+        (setq poll nil)
+        (lispm-kernel-dispatch runtime)
+        (should-not scheduled)
+        (should-not (lispm-kernel-runtime-last-error runtime))
+        (should (equal (nreverse heard) (number-sequence 1 12)))
+        (list last checks)))))
+
+(ert-deftest lispm-kernel-dispatch-yields-after-first-message ()
+  (should (equal (lispm-kernel-test--dispatch-slice #'always) '(1 (1)))))
+
+(ert-deftest lispm-kernel-dispatch-polls-after-eight-more-messages ()
+  (should (equal (lispm-kernel-test--dispatch-slice (lambda (n) (> n 1))) '(9 (1 9)))))
+
+(ert-deftest lispm-kernel-dispatch-polls-after-250-microseconds ()
+  (let ((now 0.0))
+    (should (equal (lispm-kernel-test--dispatch-slice
+                    (lambda (n) (> n 1))
+                    (lambda (n) (pcase n (2 (setq now 0.000249)) (3 (setq now 0.000250))))
+                    (lambda () now))
+                   '(3 (1 3))))))
+
+(ert-deftest lispm-kernel-dispatch-yields-to-requeued-input ()
+  (dolist (queue '(unread-command-events unread-input-method-events
+                   unread-post-input-method-events))
+    (should (equal (lispm-kernel-test--dispatch-slice
+                    #'ignore (lambda (n) (when (= n 2) (set queue (list ?x)))))
+                   '(2 (1))))))
+
+(ert-deftest lispm-kernel-dispatch-rechecks-budget-after-poll ()
+  (let ((now 0.0))
+    (should (equal (lispm-kernel-test--dispatch-slice
+                    (lambda (_) (setq now 0.003) nil) nil (lambda () now))
+                   '(1 (1))))))
+
+(ert-deftest lispm-kernel-dispatch-rechecks-budget-between-polls ()
+  (let ((now 0.0))
+    (should (equal (lispm-kernel-test--dispatch-slice
+                    #'ignore (lambda (n) (when (= n 2) (setq now 0.003)))
+                    (lambda () now))
+                   '(2 (1))))))
+
 (ert-deftest lispm-kernel-ping ()
   (lispm-kernel-test--with-runtime runtime
     (let (pongs)

@@ -1278,6 +1278,45 @@ When EXACT is given, remove only that failed send, preserving reply order."
   (and (lispm-kernel-runtime-p runtime)
        (not (null (lispm-kernel-runtime-dispatching runtime)))))
 
+(defconst lispm-kernel--input-poll-lines 8
+  "Maximum messages between native input checks during a burst.")
+
+(defconst lispm-kernel--input-poll-seconds 0.00025
+  "Check for native input after this interval at the next message boundary.")
+
+(defsubst lispm-kernel--requeued-input-p ()
+  "Return non-nil if Emacs already has input queued for the command loop."
+  (or unread-command-events unread-input-method-events
+      unread-post-input-method-events))
+
+(defun lispm-kernel--dispatch-lines (runtime)
+  "Process queued lines of RUNTIME until input or the slice deadline."
+  (let ((deadline (+ (float-time) (max 0 lispm-kernel-slice-seconds)))
+        (first t)
+        (left 0)
+        (poll-at 0.0))
+    (catch 'lispm-kernel-yield
+      (while (and (not (lispm-kernel-runtime-closed runtime))
+                  (lispm-kernel--lines-p runtime))
+        ;; Always make progress.  Thereafter check queued keys and the
+        ;; deadline on every line.  A native poll can enter AppKit, so
+        ;; share a negative result only across a short burst of replies.
+        (if first
+            (setq first nil)
+          (let ((now (float-time)))
+            (when (or (lispm-kernel--requeued-input-p) (>= now deadline))
+              (throw 'lispm-kernel-yield nil))
+            (when (or (zerop left) (>= now poll-at))
+              (when (input-pending-p)
+                (throw 'lispm-kernel-yield nil))
+              (setq now (float-time))
+              (when (>= now deadline)
+                (throw 'lispm-kernel-yield nil))
+              (setq left lispm-kernel--input-poll-lines
+                    poll-at (+ now lispm-kernel--input-poll-seconds)))
+            (cl-decf left)))
+        (lispm-kernel--handle runtime (lispm-kernel--next-line runtime))))))
+
 (defun lispm-kernel-dispatch (runtime)
   "Take in RUNTIME's messages for up to `lispm-kernel-slice-seconds'.
 At least one message is processed per slice, yielding to pending input
@@ -1285,13 +1324,8 @@ afterwards and rescheduling any remainder.  Never re-enters itself."
   (unless (or (lispm-kernel-runtime-closed runtime) (lispm-kernel-runtime-dispatching runtime))
     (setf (lispm-kernel-runtime-dispatching runtime) t)
     (unwind-protect
-        (let ((deadline (+ (float-time) (max 0 lispm-kernel-slice-seconds)))
-              (first t))
-          (while (and (not (lispm-kernel-runtime-closed runtime))
-                      (lispm-kernel--lines-p runtime)
-                      (or first (and (< (float-time) deadline) (not (input-pending-p)))))
-            (setq first nil)
-            (lispm-kernel--handle runtime (lispm-kernel--next-line runtime)))
+        (progn
+          (lispm-kernel--dispatch-lines runtime)
           (unless (lispm-kernel-runtime-closed runtime)
             (lispm-kernel--expire runtime)
             (when (and (lispm-kernel-runtime-exited runtime) (not (lispm-kernel--lines-p runtime)))

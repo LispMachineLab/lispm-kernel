@@ -176,12 +176,17 @@ holding what Emacs cannot read, fails its request instead.
 
 `lisp/lispm-kernel.el` starts the program, sends requests and takes the
 kernel's output in. The process filter only splits lines. `lispm-kernel-dispatch`
-reads and acts on them for `lispm-kernel-slice-seconds`, at least one, and
-gives way to typing; `lispm-kernel-scheduler` decides when it runs: a
-timer, unless a host sets it to a clock of its own. LispM Desktop sets it
+handles at least one message per slice. Before each further message it
+checks queued Emacs input and the `lispm-kernel-slice-seconds` deadline.
+It polls for native input after the first message and then at the next
+message boundary after eight more messages or 250 microseconds, whichever
+comes first. A running callback cannot be preempted.
+
+`lispm-kernel-scheduler` decides when dispatch runs. It uses a timer
+unless a host sets it to a clock of its own. LispM Desktop sets it
 to its frame clock, at depth 10, after the terminals
-(`lisp/lispm-desktop-kernel.el` in its repository). Nothing polls.
-Process output asks for a timer or a frame, and one timer a second
+(`lisp/lispm-desktop-kernel.el` in its repository).
+Process output requests a timer or a frame, and one timer a second
 watches deadlines while requests wait. A request past `lispm-kernel-request-timeout` hears `timeout`, and
 the kernel is asked to cancel it. When the kernel exits, every request
 waiting hears `lost`.
