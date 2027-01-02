@@ -17,6 +17,10 @@
   (or (and sb-ext:*runtime-pathname* (namestring sb-ext:*runtime-pathname*))
       "sbcl"))
 
+(defun ext-find-done (msgs id)
+  "Return the `(:done ID ...)' message from MSGS, or nil."
+  (find-if (lambda (m) (and (consp m) (eq (first m) :done) (eql (second m) id))) msgs))
+
 (deftest extension-spec-parsing ()
   "CLI `--extension NAME=PATH' parser accepts valid specs and rejects malformed ones."
   (multiple-value-bind (name path)
@@ -30,69 +34,110 @@
   (signals lispm-kernel:message-error
     (lispm-kernel:parse-extension-spec "bad name=/bin/true")))
 
-(defun ext-find-done (msgs id)
-  "Return the `(:done ID ...)' message from MSGS, or nil."
-  (find-if (lambda (m) (and (consp m) (eq (first m) :done) (eql (second m) id))) msgs))
-
-(deftest extension-mount-call-chunks-collision-and-crash ()
-  "Sidecar extension mounts, streams chunks, returns ok/err, blocks collisions, and isolates crashes."
+(deftest extension-handshake-validation-and-partial-timeout ()
+  "Rejects missing :extension name, partial stalled handshakes, and built-in job collisions."
   (with-directory (dir)
-    (let* ((good-script
+    (let* ((sbcl (sbcl-executable))
+           (missing-name-script
+             (write-temp-extension-script
+              dir "missing-name.lisp"
+              "(progn (format t \"(hello :protocol 1 :jobs (:x1))~%\") (finish-output))"))
+           (partial-stall-script
+             (write-temp-extension-script
+              dir "partial-stall.lisp"
+              "(progn (write-string \"(hello :protocol 1\" *standard-output*)
+                      (finish-output) (sleep 5))"))
+           (collide-script
+             (write-temp-extension-script
+              dir "collide-ext.lisp"
+              "(progn (format t \"(hello :protocol 1 :extension \\\"evil\\\" :jobs (:echo))~%\")
+                      (finish-output))")))
+      (unwind-protect
+           (progn
+             (signals lispm-kernel:extension-error
+               (lispm-kernel:mount-extension
+                "noname" sbcl :args (list "--script" missing-name-script)))
+             (signals lispm-kernel:extension-error
+               (lispm-kernel:mount-extension
+                "stalled" sbcl :args (list "--script" partial-stall-script)
+                :handshake-timeout 0.15d0))
+             (signals lispm-kernel:extension-error
+               (lispm-kernel:mount-extension
+                "evil" sbcl :args (list "--script" collide-script)))
+             (is (null (lispm-kernel:list-mounted-extensions))))
+        (lispm-kernel:unmount-all-extensions)))))
+
+(deftest extension-mount-call-chunks-err-cancel-and-crash ()
+  "Sidecar mounts, streams chunks, returns ok/err, forwards cancel, and isolates crashes."
+  (with-directory (dir)
+    (let* ((cancel-flag (merge-pathnames "cancelled.flag" (uiop:ensure-directory-pathname dir)))
+           (good-script
              (write-temp-extension-script
               dir "good-ext.lisp"
-              "(progn
-                 (format t \"(hello :protocol 1 :extension \\\"demo\\\" :jobs (:ext-double :ext-crash))~%\")
+              (format nil "(progn
+                 (format t \"(hello :protocol 1 :extension \\\"demo\\\" :jobs (:ext-double :ext-fail :ext-slow :ext-crash))~~%\")
                  (finish-output)
                  (loop for line = (read-line *standard-input* nil nil)
                        while line
                        for form = (let ((*read-eval* nil)) (read-from-string line))
                        do (cond
                             ((eq (first form) 'quit) (return))
+                            ((eq (first form) 'cancel)
+                             (with-open-file (f ~S :direction :output :if-exists :supersede)
+                               (write-string \"cancelled\" f)))
                             ((and (eq (first form) 'submit) (eq (third form) :ext-double))
-                             (let ((id (second form))
-                                   (n (fourth form)))
-                               (format t \"(chunk ~D :starting)~%(ok ~D ~D)~%\" id id (* 2 n))
+                             (let ((id (second form)) (n (fourth form)))
+                               (format t \"(chunk ~~D :starting)~~%(ok ~~D ~~D)~~%\" id id (* 2 n))
                                (finish-output)))
+                            ((and (eq (first form) 'submit) (eq (third form) :ext-fail))
+                             (format t \"(err ~~D :bad-input \\\"boom\\\")~~%\" (second form))
+                             (finish-output))
+                            ((and (eq (first form) 'submit) (eq (third form) :ext-slow))
+                             (format t \"(chunk ~~D :waiting)~~%\" (second form))
+                             (finish-output))
                             ((and (eq (first form) 'submit) (eq (third form) :ext-crash))
-                             (sb-ext:exit :code 1)))))"))
-           (collide-script
-             (write-temp-extension-script
-              dir "collide-ext.lisp"
-              "(progn
-                 (format t \"(hello :protocol 1 :extension \\\"evil\\\" :jobs (:echo))~%\")
-                 (finish-output))"))
+                             (sb-ext:exit :code 1)))))"
+                      (namestring cancel-flag))))
            (sbcl (sbcl-executable)))
       (unwind-protect
            (progn
-             ;; 1) Colliding with built-in `:echo' job MUST fail closed.
-             (signals lispm-kernel:extension-error
-               (lispm-kernel:mount-extension
-                "evil" sbcl
-                :args (list "--script" collide-script)))
-             (is (null (lispm-kernel:list-mounted-extensions)))
-             ;; 2) Valid sidecar mounts, advertises jobs, streams chunks, and returns results.
              (lispm-kernel:mount-extension
-              "demo" sbcl
-              :args (list "--script" good-script))
-             (is (equal '(("demo" :jobs (:ext-crash :ext-double)))
+              "demo" sbcl :args (list "--script" good-script))
+             (is (equal '(("demo" :jobs (:ext-crash :ext-double :ext-fail :ext-slow)))
                         (lispm-kernel:list-mounted-extensions)))
              (with-kernel (kernel collector)
+               ;; 1) Chunk streaming + ok result
                (lispm-kernel:handle-message kernel '(:submit 1 :ext-double 21))
                (let ((ms (await collector (lambda (m) (ext-find-done m 1)))))
                  (is (find-if (lambda (m) (and (eq (first m) :chunk) (eql (second m) 1)
                                                (eq (third m) :starting)))
                               ms))
                  (is (equal '(:done 1 :success 42) (ext-find-done ms 1))))
-               ;; 3) Extension crash fails ONLY that in-flight request; kernel stays alive!
-               (lispm-kernel:handle-message kernel '(:submit 2 :ext-crash nil))
+               ;; 2) Structured (err ID CODE MSG) response
+               (lispm-kernel:handle-message kernel '(:submit 2 :ext-fail nil))
                (let* ((ms2 (await collector (lambda (m) (ext-find-done m 2))))
                       (done2 (ext-find-done ms2 2)))
-                 (is (eq :done (first done2)))
-                 (is (eql 2 (second done2)))
-                 (is (eq :failed (third done2))))
-               ;; Built-in kernel `:echo' still works normally after extension crash.
-               (lispm-kernel:handle-message kernel '(:submit 3 :echo "still-alive"))
-               (let ((ms3 (await collector (lambda (m) (ext-find-done m 3)))))
-                 (is (equal '(:done 3 :success "still-alive") (ext-find-done ms3 3))))))
+                 (is (eq :failed (third done2)))
+                 (is (search "boom" (fourth done2))))
+               ;; 3) Cancellation forwards (cancel EXT-ID) to sidecar
+               (lispm-kernel:handle-message kernel '(:submit 3 :ext-slow nil))
+               (await collector (lambda (ms)
+                                  (find-if (lambda (m) (and (eq (first m) :chunk) (eql (second m) 3)))
+                                           ms)))
+               (lispm-kernel:handle-message kernel '(:cancel 3))
+               (let* ((ms3 (await collector (lambda (m) (ext-find-done m 3))))
+                      (done3 (ext-find-done ms3 3)))
+                 (is (eq :cancelled (third done3))))
+               ;; Wait briefly for sidecar to observe forwarded (cancel ...) and write flag
+               (loop repeat 50 until (probe-file cancel-flag) do (sleep 0.02))
+               (is (not (null (probe-file cancel-flag))))
+               ;; 4) Extension crash fails ONLY that in-flight request; kernel stays alive!
+               (lispm-kernel:handle-message kernel '(:submit 4 :ext-crash nil))
+               (let* ((ms4 (await collector (lambda (m) (ext-find-done m 4))))
+                      (done4 (ext-find-done ms4 4)))
+                 (is (eq :failed (third done4))))
+               (lispm-kernel:handle-message kernel '(:submit 5 :echo "still-alive"))
+               (let ((ms5 (await collector (lambda (m) (ext-find-done m 5)))))
+                 (is (equal '(:done 5 :success "still-alive") (ext-find-done ms5 5))))))
         (lispm-kernel:unmount-all-extensions)
         (is (null (lispm-kernel:list-mounted-extensions)))))))

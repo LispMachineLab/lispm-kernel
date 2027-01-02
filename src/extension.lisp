@@ -23,9 +23,11 @@
 ;;;       Extension -> Kernel: (hello :protocol 1 :extension NAME :jobs (:j1 ...))
 ;;;       Kernel -> Extension: (submit ID JOB INPUT) / (cancel ID) / (quit)
 ;;;       Extension -> Kernel: (chunk ID VAL) / (ok ID VAL) / (err ID CODE MSG) / (cancelled ID)
-;;;   - Fail-closed on protocol mismatch, handshake timeout, or job-name collision
-;;;     with built-in kernel jobs or other mounted extensions.
-;;;   - Fault-isolated: extension crashes fail only in-flight extension requests.
+;;;   - Fail-closed on protocol mismatch, partial/timed-out handshake, malformed
+;;;     responses, or job-name collision with built-in or other extension jobs.
+;;;   - Separate `state-lock' and `write-lock' prevent bidirectional pipe deadlocks;
+;;;     per-call chunk cap bounds memory; `unwind-protect' guarantees cancellation
+;;;     forwarding and pending-table cleanup even if `emit' unwinds.
 
 (in-package #:lispm-kernel)
 
@@ -40,15 +42,21 @@
 (defparameter *extension-handshake-timeout* 5.0d0
   "Maximum seconds to wait for an extension's initial `(hello ...)' line.")
 
+(defparameter *extension-max-handshake-chars* 65536
+  "Maximum characters accepted in an extension's handshake line.")
+
+(defparameter *extension-max-queued-chunks* 4096
+  "Maximum undrained chunks buffered per in-flight extension call.")
+
 (defstruct (ext-call (:constructor make-ext-call (id)) (:copier nil))
   "One in-flight request routed to a mounted sidecar extension."
   (id 0 :type integer :read-only t)
   (gate (sb-concurrency:make-gate :name "ext-call" :open nil) :read-only t)
   (chunks (sb-concurrency:make-queue :name "ext-call-chunks") :read-only t)
-  (status :pending :type (member :pending :ok :error :cancelled))
-  (result nil)
-  (error-code nil)
-  (error-message nil :type (or null string)))
+  (queued-chunks 0 :type fixnum)
+  ;; Atomic terminal publication: nil while pending, or
+  ;; `(:ok VALUE)', `(:error CODE MESSAGE)', or `(:cancelled)'.
+  (terminal nil))
 
 (defstruct (kernel-extension (:constructor make-kernel-extension
                               (name program args process in-stream out-stream jobs))
@@ -61,7 +69,11 @@
   (in-stream nil :read-only t)
   (out-stream nil :read-only t)
   (jobs '() :type list :read-only t)
-  (lock (sb-thread:make-mutex :name "kernel-extension") :read-only t)
+  ;; Separate locks: `state-lock' protects `next-id', `pending', `alive-p',
+  ;; and `ext-call' counters/terminal; `write-lock' serializes stdin writes.
+  ;; The reader thread NEVER acquires `write-lock'.
+  (state-lock (sb-thread:make-mutex :name "kernel-extension-state") :read-only t)
+  (write-lock (sb-thread:make-mutex :name "kernel-extension-write") :read-only t)
   (next-id 0 :type integer)
   (pending (make-hash-table :test 'eql) :type hash-table :read-only t)
   (alive-p t :type boolean)
@@ -81,6 +93,13 @@
                 (or (alphanumericp ch) (char= ch #\-) (char= ch #\_)))
               name)))
 
+(defun wire-serializable-keyword-p (kw)
+  "Return true when KW is a keyword that `lispm-kernel/wire:message-string' accepts."
+  (and (keywordp kw)
+       (handler-case
+           (progn (message-string kw) t)
+         (wire-error () nil))))
+
 (defun parse-extension-spec (spec)
   "Parse CLI `--extension NAME=PATH' SPEC into (values NAME PATH).
 Signals `message-error' if SPEC is malformed."
@@ -97,9 +116,10 @@ Signals `message-error' if SPEC is malformed."
 
 (defun validate-extension-hello (expected-name datum)
   "Validate extension handshake DATUM; return sorted list of declared job keywords.
-Signals `extension-error' on invalid syntax, protocol mismatch, or empty jobs."
+Signals `extension-error' on invalid syntax, protocol mismatch, missing/mismatched
+`:extension' name, non-serializable job keywords, or duplicate/empty jobs."
   (unless (and (consp datum) (eq (first datum) :hello) (evenp (length (rest datum))))
-    (extension-error "Extension ~A sent invalid handshake: ~S" expected-name datum))
+    (extension-error "Extension ~A sent invalid handshake" expected-name))
   (let* ((plist (rest datum))
          (proto (getf plist :protocol))
          (ext-name (getf plist :extension))
@@ -107,158 +127,213 @@ Signals `extension-error' on invalid syntax, protocol mismatch, or empty jobs."
     (unless (eql proto +protocol+)
       (extension-error "Extension ~A protocol ~S does not match kernel protocol ~D"
                        expected-name proto +protocol+))
-    (when (and ext-name (not (and (stringp ext-name) (string= ext-name expected-name))))
-      (extension-error "Extension ~A declared mismatched name ~S" expected-name ext-name))
-    (unless (and (consp jobs) (every #'keywordp jobs))
-      (extension-error "Extension ~A must declare a non-empty list of keyword :jobs, got ~S"
-                       expected-name jobs))
+    (unless (and (stringp ext-name) (string= ext-name expected-name))
+      (extension-error "Extension ~A must declare matching :extension name, got ~S"
+                       expected-name ext-name))
+    (unless (and (consp jobs) (every #'wire-serializable-keyword-p jobs))
+      (extension-error "Extension ~A must declare a non-empty list of wire-safe keyword :jobs"
+                       expected-name))
     (let ((unique (remove-duplicates jobs :test #'eq)))
       (unless (= (length unique) (length jobs))
         (extension-error "Extension ~A declared duplicate :jobs" expected-name))
       (sort (copy-list unique) #'string<))))
 
-(defun read-line-with-timeout (stream timeout-seconds)
-  "Read one line from STREAM within TIMEOUT-SECONDS, or return `:timeout' / NIL."
+(defun read-line-with-timeout (stream timeout-seconds &optional (max-chars *extension-max-handshake-chars*))
+  "Read one newline-terminated line from STREAM within TIMEOUT-SECONDS without blocking.
+Reads character-by-character while `listen' is true so a stalled partial line
+cannot hang past TIMEOUT-SECONDS.  Returns string, `:timeout', `:too-long', or NIL (EOF)."
   (let ((deadline (+ (get-internal-real-time)
-                     (round (* timeout-seconds internal-time-units-per-second)))))
+                     (round (* timeout-seconds internal-time-units-per-second))))
+        (buf (make-array 128 :element-type 'character :adjustable t :fill-pointer 0)))
     (loop
       (handler-case
-          (if (listen stream)
-              (let ((line (read-line stream nil nil)))
-                (return (and line (string-right-trim '(#\Return) line))))
-              (if (>= (get-internal-real-time) deadline)
-                  (return :timeout)
-                  (sleep 0.01)))
+          (cond
+            ((listen stream)
+             (let ((ch (read-char stream nil :eof)))
+               (cond
+                 ((eq ch :eof)
+                  (return (if (plusp (length buf))
+                              (string-right-trim '(#\Return) (copy-seq buf))
+                              nil)))
+                 ((char= ch #\Newline)
+                  (return (string-right-trim '(#\Return) (copy-seq buf))))
+                 ((>= (length buf) max-chars)
+                  (return :too-long))
+                 (t
+                  (vector-push-extend ch buf)))))
+            ((>= (get-internal-real-time) deadline)
+             (return :timeout))
+            (t
+             (sleep 0.005)))
         (stream-error () (return nil))))))
 
-(defun extension-fail-all-pending (ext reason)
-  "Mark EXT dead and fail all in-flight calls with REASON."
+(defun extension-fail-all-pending (ext code reason)
+  "Mark EXT dead and atomically fail all in-flight calls with CODE and REASON."
   (let ((calls '()))
-    (sb-thread:with-mutex ((kernel-extension-lock ext))
+    (sb-thread:with-mutex ((kernel-extension-state-lock ext))
       (setf (kernel-extension-alive-p ext) nil)
       (maphash (lambda (id call)
                  (declare (ignore id))
-                 (push call calls))
+                 (unless (ext-call-terminal call)
+                   (setf (ext-call-terminal call) (list :error code reason))
+                   (push call calls)))
                (kernel-extension-pending ext))
       (clrhash (kernel-extension-pending ext)))
     (dolist (call calls)
-      (setf (ext-call-status call) :error
-            (ext-call-error-code call) :extension-exited
-            (ext-call-error-message call) reason)
       (sb-concurrency:open-gate (ext-call-gate call)))))
 
 (defun extension-handle-line (ext line)
-  "Dispatch one wire response LINE from EXT to its matching pending `ext-call'."
+  "Dispatch one wire response LINE from EXT.
+Returns T on valid message, or NIL on protocol violation (caller aborts EXT)."
   (let ((datum (handler-case (read-message line)
-                 (error () nil))))
-    (when (and (consp datum) (integerp (second datum)))
-      (let* ((tag (first datum))
-             (id (second datum))
-             (call (sb-thread:with-mutex ((kernel-extension-lock ext))
-                     (let ((c (gethash id (kernel-extension-pending ext))))
-                       (when (and c (member tag '(:ok :err :cancelled) :test #'eq))
-                         (remhash id (kernel-extension-pending ext)))
-                       c))))
-        (when call
-          (case tag
-            (:chunk
-             (sb-concurrency:enqueue (third datum) (ext-call-chunks call))
-             (sb-concurrency:open-gate (ext-call-gate call)))
-            (:ok
-             (setf (ext-call-status call) :ok
-                   (ext-call-result call) (third datum))
-             (sb-concurrency:open-gate (ext-call-gate call)))
-            (:err
-             (setf (ext-call-status call) :error
-                   (ext-call-error-code call) (third datum)
-                   (ext-call-error-message call)
-                   (if (stringp (fourth datum))
-                       (fourth datum)
-                       (format nil "~A" (or (fourth datum) "extension error"))))
-             (sb-concurrency:open-gate (ext-call-gate call)))
-            (:cancelled
-             (setf (ext-call-status call) :cancelled)
-             (sb-concurrency:open-gate (ext-call-gate call)))))))))
+                 (error () :parse-error))))
+    (when (or (eq datum :parse-error)
+              (not (consp datum))
+              (not (integerp (second datum))))
+      (return-from extension-handle-line nil))
+    (let* ((tag (first datum))
+           (id (second datum))
+           (len (length datum)))
+      (unless (or (and (eq tag :chunk) (= len 3))
+                  (and (eq tag :ok) (= len 3))
+                  (and (eq tag :err) (= len 4))
+                  (and (eq tag :cancelled) (= len 2)))
+        (return-from extension-handle-line nil))
+      (let ((wake-call nil))
+        (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+          (let ((call (gethash id (kernel-extension-pending ext))))
+            (when (and call (null (ext-call-terminal call)))
+              (case tag
+                (:chunk
+                 (if (>= (ext-call-queued-chunks call) *extension-max-queued-chunks*)
+                     (progn
+                       (remhash id (kernel-extension-pending ext))
+                       (setf (ext-call-terminal call)
+                             (list :error :chunk-limit-exceeded
+                                   "Extension exceeded maximum buffered chunks"))
+                       (setf wake-call call))
+                     (progn
+                       (incf (ext-call-queued-chunks call))
+                       (sb-concurrency:enqueue (third datum) (ext-call-chunks call))
+                       (setf wake-call call))))
+                (:ok
+                 (remhash id (kernel-extension-pending ext))
+                 (setf (ext-call-terminal call) (list :ok (third datum))
+                       wake-call call))
+                (:err
+                 (remhash id (kernel-extension-pending ext))
+                 (setf (ext-call-terminal call)
+                       (list :error (third datum)
+                             (if (stringp (fourth datum))
+                                 (fourth datum)
+                                 (format nil "~A" (or (fourth datum) "extension error"))))
+                       wake-call call))
+                (:cancelled
+                 (remhash id (kernel-extension-pending ext))
+                 (setf (ext-call-terminal call) (list :cancelled)
+                       wake-call call))))))
+        (when wake-call
+          (sb-concurrency:open-gate (ext-call-gate wake-call)))
+        t))))
 
 (defun extension-reader-loop (ext)
   "Dedicated reader thread pumping responses from EXT's stdout."
-  (let ((out (kernel-extension-out-stream ext)))
+  (let ((out (kernel-extension-out-stream ext))
+        (fail-code :extension-exited)
+        (fail-msg (format nil "Extension ~A exited unexpectedly" (kernel-extension-name ext))))
     (unwind-protect
          (handler-case
              (loop for line = (read-line out nil nil)
                    while line
-                   do (extension-handle-line ext (string-right-trim '(#\Return) line)))
+                   do (unless (extension-handle-line ext (string-right-trim '(#\Return) line))
+                        (setf fail-code :protocol-error
+                              fail-msg (format nil "Extension ~A sent malformed wire response"
+                                               (kernel-extension-name ext)))
+                        (return)))
            (error () nil))
-      (extension-fail-all-pending
-       ext (format nil "Extension ~A exited unexpectedly" (kernel-extension-name ext))))))
+      (extension-fail-all-pending ext fail-code fail-msg))))
 
 (defun extension-send-line (ext form)
-  "Serialize FORM and write one wire line to EXT's stdin under its mutex."
+  "Serialize FORM and write one wire line to EXT's stdin under `write-lock'."
   (let ((line (message-string form)))
-    (sb-thread:with-mutex ((kernel-extension-lock ext))
+    (sb-thread:with-mutex ((kernel-extension-state-lock ext))
       (unless (kernel-extension-alive-p ext)
-        (extension-error "Extension ~A is not running" (kernel-extension-name ext)))
+        (extension-error "Extension ~A is not running" (kernel-extension-name ext))))
+    (sb-thread:with-mutex ((kernel-extension-write-lock ext))
       (handler-case
           (let ((in (kernel-extension-in-stream ext)))
             (write-string line in)
             (write-char #\Newline in)
             (finish-output in))
         (stream-error (err)
-          (setf (kernel-extension-alive-p ext) nil)
+          (extension-fail-all-pending
+           ext :extension-exited
+           (format nil "Write to extension ~A failed: ~A" (kernel-extension-name ext) err))
           (extension-error "Write to extension ~A failed: ~A"
                            (kernel-extension-name ext) err))))))
 
-(defun extension-drain-chunks (call)
+(defun extension-drain-chunks (ext call)
   "Emit all queued chunks from CALL to the current kernel request."
   (loop
     (multiple-value-bind (chunk ok) (sb-concurrency:dequeue (ext-call-chunks call))
       (unless ok (return))
+      (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+        (setf (ext-call-queued-chunks call)
+              (max 0 (1- (ext-call-queued-chunks call)))))
       (emit chunk))))
 
 (defun extension-call (ext job-kw input)
   "Forward JOB-KW with INPUT to mounted sidecar EXT, streaming chunks and cancellation."
   (let ((call nil)
-        (ext-id 0))
-    (sb-thread:with-mutex ((kernel-extension-lock ext))
+        (ext-id 0)
+        (settled nil))
+    (sb-thread:with-mutex ((kernel-extension-state-lock ext))
       (unless (kernel-extension-alive-p ext)
         (extension-error "Extension ~A is not running" (kernel-extension-name ext)))
       (setf ext-id (incf (kernel-extension-next-id ext))
             call (make-ext-call ext-id)
             (gethash ext-id (kernel-extension-pending ext)) call))
-    (handler-case
-        (extension-send-line ext (list 'submit ext-id job-kw input))
-      (error (err)
-        (sb-thread:with-mutex ((kernel-extension-lock ext))
-          (remhash ext-id (kernel-extension-pending ext)))
-        (error err)))
-    (loop
-      (extension-drain-chunks call)
-      (let ((status (ext-call-status call)))
-        (case status
-          (:ok
-           (extension-drain-chunks call)
-           (return (ext-call-result call)))
-          (:error
-           (extension-error "Extension ~A (~A): ~A"
-                            (kernel-extension-name ext)
-                            (or (ext-call-error-code call) :error)
-                            (or (ext-call-error-message call) "failed")))
-          (:cancelled
-           (let ((tok (current-cancel-token)))
-             (when tok (cancel! tok)))
-           (checkpoint)
-           (extension-error "Extension ~A cancelled request ~D"
-                            (kernel-extension-name ext) ext-id))
-          (:pending
-           (let ((tok (current-cancel-token)))
-             (when (and tok (cancelled-p tok))
-               (ignore-errors (extension-send-line ext (list 'cancel ext-id)))
-               (sb-thread:with-mutex ((kernel-extension-lock ext))
-                 (remhash ext-id (kernel-extension-pending ext)))
-               (checkpoint)))
-           (sb-concurrency:wait-on-gate (ext-call-gate call) :timeout 0.05)
-           (when (eq (ext-call-status call) :pending)
-             (sb-concurrency:close-gate (ext-call-gate call)))))))))
+    (unwind-protect
+         (progn
+           (extension-send-line ext (list 'submit ext-id job-kw input))
+           (loop
+             (extension-drain-chunks ext call)
+             (let ((term (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+                           (ext-call-terminal call))))
+               (cond
+                 (term
+                  (setf settled t)
+                  (ecase (first term)
+                    (:ok
+                     (extension-drain-chunks ext call)
+                     (return (second term)))
+                    (:error
+                     (extension-error "Extension ~A (~A): ~A"
+                                      (kernel-extension-name ext)
+                                      (or (second term) :error)
+                                      (or (third term) "failed")))
+                    (:cancelled
+                     (let ((tok (current-cancel-token)))
+                       (when tok (cancel! tok)))
+                     (checkpoint)
+                     (extension-error "Extension ~A cancelled request ~D"
+                                      (kernel-extension-name ext) ext-id))))
+                 (t
+                  (checkpoint)
+                  (sb-concurrency:wait-on-gate (ext-call-gate call) :timeout 0.05)
+                  (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+                    (when (and (null (ext-call-terminal call))
+                               (zerop (ext-call-queued-chunks call)))
+                      (sb-concurrency:close-gate (ext-call-gate call)))))))))
+      ;; Guaranteed cleanup on normal error OR non-local `cancelled' throw from `emit'/`checkpoint'.
+      (unless settled
+        (let ((removed nil))
+          (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+            (when (gethash ext-id (kernel-extension-pending ext))
+              (remhash ext-id (kernel-extension-pending ext))
+              (setf removed t)))
+          (when removed
+            (ignore-errors (extension-send-line ext (list 'cancel ext-id)))))))))
 
 (defun terminate-extension-process (proc in-stream out-stream)
   "Cleanly shut down and reap sidecar process PROC and its stdio streams."
@@ -285,7 +360,8 @@ Signals `extension-error' on invalid syntax, protocol mismatch, or empty jobs."
 
 (defun mount-extension (name program &key (args '()) (handshake-timeout *extension-handshake-timeout*))
   "Spawn sidecar PROGRAM as extension NAME, validate handshake, and register its jobs.
-Rejects duplicate extension names and any job colliding with `*jobs*' (fail-closed)."
+Rejects duplicate extension names, stalled partial handshakes, and any job
+colliding with `*jobs*' (fail-closed)."
   (unless (valid-extension-name-p name)
     (extension-error "Invalid extension name: ~S" name))
   (unless (and (stringp program) (plusp (length program)))
@@ -314,6 +390,8 @@ Rejects duplicate extension names and any job colliding with `*jobs*' (fail-clos
              (cond
                ((eq hello-line :timeout)
                 (extension-error "Extension ~A timed out waiting for handshake" name))
+               ((eq hello-line :too-long)
+                (extension-error "Extension ~A handshake exceeded max length" name))
                ((null hello-line)
                 (extension-error "Extension ~A closed stdout before handshake" name))
                (t
@@ -355,7 +433,7 @@ Rejects duplicate extension names and any job colliding with `*jobs*' (fail-clos
         (dolist (job-kw (kernel-extension-jobs ext))
           (remhash job-kw *jobs*))))
     (when ext
-      (extension-fail-all-pending ext (format nil "Extension ~A unmounted" name))
+      (extension-fail-all-pending ext :unmounted (format nil "Extension ~A unmounted" name))
       (terminate-extension-process (kernel-extension-process ext)
                                    (kernel-extension-in-stream ext)
                                    (kernel-extension-out-stream ext))
