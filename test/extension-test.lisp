@@ -263,11 +263,12 @@
                  (when (read-line *standard-input* nil nil)
                    (write-string \"(ok 1 42)\" *standard-output*)
                    (finish-output)))"))
+           (kw-prefix (format nil "EXT-FLOOD-~D-" (get-internal-real-time)))
            (utf8-and-kw-script
              (write-temp-extension-script
               dir "utf8-kw-ext.lisp"
-              "(progn
-                 (format t \"(hello :protocol 1 :extension \\\"uk\\\" :jobs (:ext-echo-u8 :ext-vec :ext-kw-flood))~%\")
+              (format nil "(progn
+                 (format t \"(hello :protocol 1 :extension \\\"uk\\\" :jobs (:ext-echo-u8 :ext-vec :ext-kw-flood))~~%\")
                  (finish-output)
                  (loop for line = (read-line *standard-input* nil nil)
                        while line
@@ -275,15 +276,16 @@
                        do (cond
                             ((eq (first form) 'quit) (return))
                             ((and (eq (first form) 'submit) (eq (third form) :ext-echo-u8))
-                             (format t \"(ok ~D ~S)~%\" (second form) (fourth form))
+                             (format t \"(ok ~~D ~~S)~~%\" (second form) (fourth form))
                              (finish-output))
                             ((and (eq (first form) 'submit) (eq (third form) :ext-vec))
-                             (format t \"(ok ~D [1 [2~C3] 4])~%\" (second form) #\\Page)
+                             (format t \"(ok ~~D [1 [2~~C3] 4])~~%\" (second form) #\\Page)
                              (finish-output))
                             ((and (eq (first form) 'submit) (eq (third form) :ext-kw-flood))
-                             (format t \"(ok ~D (:ext-flood-k1 :ext-flood-k2 :ext-flood-k3 :ext-flood-k4 :ext-flood-k5))~%\"
+                             (format t \"(ok ~~D (:~A1 :~A2 :~A3 :~A4 :~A5))~~%\"
                                      (second form))
-                             (finish-output)))))")))
+                             (finish-output)))))"
+                      kw-prefix kw-prefix kw-prefix kw-prefix kw-prefix))))
       (unwind-protect
            (progn
              ;; 1) Partial multibyte UTF-8 handshake byte must time out promptly
@@ -333,6 +335,6 @@
                                (done3 (ext-find-done ms3 3)))
                           (is (eq :failed (third done3)))
                           (is (search "PROTOCOL-ERROR" (fourth done3)))
-                          (is (null (find-symbol "EXT-FLOOD-K5" :keyword))))))
+                          (is (null (find-symbol (format nil "~A5" kw-prefix) :keyword))))))
                  (setf lispm-kernel::*extension-max-new-keywords* saved-kw-cap))))
         (lispm-kernel:unmount-all-extensions)))))
