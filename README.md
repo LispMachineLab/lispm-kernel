@@ -1,9 +1,13 @@
 # lispm-kernel
 
+<p align="center"><a href="https://lispm.ai">Website</a> · <a href="https://github.com/LispMachineLab/lispm">LispM</a> · <a href="https://github.com/LispMachineLab/lispm-desktop">LispM Desktop</a> · <a href="https://github.com/LispMachineLab/lispm-agent">LispM Agent</a></p>
+
 LispM's kernel: the work Emacs should not wait on, done on threads of a
 Lisp of its own. It is a Common Lisp program, SBCL's runtime with the
 kernel's core in one executable. Emacs runs it as a process, and the two
 Lisps talk in S-expressions, one per line:
+
+<p align="center"><img src="https://lispm.ai/assets/screenshots/kernel-panel.webp" alt="LispM Kernel running in Control Panels inside LispM Desktop" width="820" /></p>
 
 ```
 Emacs   (submit 7 scan-sessions (:agent codex :root "~/.codex/sessions/") :owner 1 :generation 3)
