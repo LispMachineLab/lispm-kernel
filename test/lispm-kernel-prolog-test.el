@@ -40,6 +40,19 @@
       (error "Set LISPM_KERNEL_PROGRAM to the kernel program"))
   "The kernel program the Prolog tests run.")
 
+(defun lispm-kernel-prolog-test--sidecar ()
+  "Return the executable path of `lispm-prolog-ext', or nil if unavailable."
+  (let ((env-path (getenv "LISPM_PROLOG_EXT")))
+    (cond
+     ((and env-path (not (string-empty-p env-path)) (file-executable-p env-path))
+      env-path)
+     (t
+      (let* ((repo-root (file-name-directory
+                         (directory-file-name
+                          (file-name-directory (or load-file-name buffer-file-name default-directory)))))
+             (sibling (expand-file-name "../lispm-prolog/ext/build/lispm-prolog-ext" repo-root)))
+        (when (file-executable-p sibling) sibling))))))
+
 (defun lispm-kernel-prolog-test--wait (runtime predicate &optional seconds)
   "Take in RUNTIME's messages until PREDICATE is true, at most SECONDS."
   (let ((deadline (+ (float-time) (or seconds 10))))
@@ -74,23 +87,28 @@
     (should (string-match-p "bar(X) :- foo(X)\\." (plist-get (car blocks) :code)))))
 
 (ert-deftest lispm-kernel-prolog-end-to-end-org-and-merkle ()
-  "Verify feature flag, incremental sync, actionable tasks, Merkle staleness, check, and explain."
-  (let* ((tmp (make-temp-file "lispm-prolog-rpc-" t))
-         (ws-dir (expand-file-name "ws" tmp))
-         (repo-dir (expand-file-name "repo" tmp))
-         (store-dir (expand-file-name "store" tmp))
-         (tasks-file (expand-file-name "tasks.org" ws-dir))
-         (memory-file (expand-file-name "memory.org" ws-dir))
-         (bb-file (expand-file-name "blackboard.org" ws-dir))
-         (rt (lispm-kernel-start lispm-kernel-prolog-test-program)))
-    (unwind-protect
-        (progn
-          (make-directory ws-dir t)
-          (make-directory repo-dir t)
-          (lispm-kernel-prolog-reset-sync-cache rt)
-          (should (lispm-kernel-prolog-test--wait
-                   rt (lambda () (lispm-kernel-runtime-hello rt))))
-          (should (lispm-kernel-feature-p rt :prolog))
+  "Verify sidecar extension mount, incremental sync, actionable tasks, Merkle staleness, check, and explain."
+  (let ((sidecar (lispm-kernel-prolog-test--sidecar)))
+    (skip-unless sidecar)
+    (let* ((tmp (make-temp-file "lispm-prolog-rpc-" t))
+           (ws-dir (expand-file-name "ws" tmp))
+           (repo-dir (expand-file-name "repo" tmp))
+           (store-dir (expand-file-name "store" tmp))
+           (tasks-file (expand-file-name "tasks.org" ws-dir))
+           (memory-file (expand-file-name "memory.org" ws-dir))
+           (bb-file (expand-file-name "blackboard.org" ws-dir))
+           (lispm-kernel-extensions `((prolog . ,sidecar)))
+           (rt (lispm-kernel-start lispm-kernel-prolog-test-program)))
+      (unwind-protect
+          (progn
+            (make-directory ws-dir t)
+            (make-directory repo-dir t)
+            (lispm-kernel-prolog-reset-sync-cache rt)
+            (should (lispm-kernel-prolog-test--wait
+                     rt (lambda () (lispm-kernel-runtime-hello rt))))
+            (should (memq :prolog-query (plist-get (lispm-kernel-runtime-hello rt) :jobs)))
+            (should (equal (lispm-kernel-mounted-extensions rt)
+                           '(("prolog" :jobs (:prolog-check :prolog-explain :prolog-query)))))
 
           ;; 1. Write sample Org workspace with embedded prolog rule block
           (with-temp-file tasks-file
@@ -178,35 +196,38 @@
                 (should (eq :proved (plist-get (cdr exp-val) :status)))
                 (should (listp (plist-get (cdr exp-val) :derivation)))))))
       (lispm-kernel-stop rt)
-      (delete-directory tmp t))))
+      (delete-directory tmp t)))))
 
 (ert-deftest lispm-kernel-prolog-budget-and-cancellation-isolation ()
-  "Verify non-terminating Prolog queries terminate on budget/cancel without blocking other jobs."
-  (let ((rt (lispm-kernel-start lispm-kernel-prolog-test-program)))
-    (unwind-protect
-        (progn
-          (should (lispm-kernel-prolog-test--wait
-                   rt (lambda () (lispm-kernel-runtime-hello rt))))
-          ;; 1. Hard step budget
-          (let ((r (lispm-kernel-prolog-test--query
-                    rt :rules "loop :- loop." :query "loop." :max-steps 200 :max-depth 500)))
-            (should (eq (plist-get r :status) 'success))
-            (should (eq :budget-exceeded (plist-get (plist-get r :summary) :status))))
-          ;; 2. Cancellation while echo job succeeds cleanly
-          (let (q-status q-done echo-val echo-done)
-            (let ((req-id (lispm-kernel-prolog-query
-                           rt :rules "loop :- loop." :query "loop."
-                           :max-steps 10000000 :max-depth 10000
-                           :on-result (lambda (k _v) (setq q-status k q-done t)))))
-              (lispm-kernel-cancel rt req-id)
-              (lispm-kernel-submit rt 'echo "alive"
-                                   :on-result (lambda (k v)
-                                                (unless (eq k 'chunk)
-                                                  (setq echo-val (cons k v) echo-done t))))
-              (should (lispm-kernel-prolog-test--wait rt (lambda () (and q-done echo-done))))
-              (should (memq q-status '(cancelled success)))
-              (should (equal '(success . "alive") echo-val)))))
-      (lispm-kernel-stop rt))))
+  "Verify non-terminating Prolog sidecar queries terminate on budget/cancel without blocking other jobs."
+  (let ((sidecar (lispm-kernel-prolog-test--sidecar)))
+    (skip-unless sidecar)
+    (let* ((lispm-kernel-extensions `((prolog . ,sidecar)))
+           (rt (lispm-kernel-start lispm-kernel-prolog-test-program)))
+      (unwind-protect
+          (progn
+            (should (lispm-kernel-prolog-test--wait
+                     rt (lambda () (lispm-kernel-runtime-hello rt))))
+            ;; 1. Hard step budget
+            (let ((r (lispm-kernel-prolog-test--query
+                      rt :rules "loop :- loop." :query "loop." :max-steps 200 :max-depth 500)))
+              (should (eq (plist-get r :status) 'success))
+              (should (eq :budget-exceeded (plist-get (plist-get r :summary) :status))))
+            ;; 2. Cancellation while echo job succeeds cleanly
+            (let (q-status q-done echo-val echo-done)
+              (let ((req-id (lispm-kernel-prolog-query
+                             rt :rules "loop :- loop." :query "loop."
+                             :max-steps 10000000 :max-depth 10000
+                             :on-result (lambda (k _v) (setq q-status k q-done t)))))
+                (lispm-kernel-cancel rt req-id)
+                (lispm-kernel-submit rt 'echo "alive"
+                                     :on-result (lambda (k v)
+                                                  (unless (eq k 'chunk)
+                                                    (setq echo-val (cons k v) echo-done t))))
+                (should (lispm-kernel-prolog-test--wait rt (lambda () (and q-done echo-done))))
+                (should (memq q-status '(cancelled success)))
+                (should (equal '(success . "alive") echo-val)))))
+        (lispm-kernel-stop rt)))))
 
 (ert-deftest lispm-kernel-prolog-extract-ignores-nested-non-prolog-blocks ()
   "Verify `#+begin_src prolog' lines inside non-Prolog src blocks are ignored."
