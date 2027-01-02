@@ -140,64 +140,12 @@
            (progn (message-string kw) t)
          (wire-error () nil))))
 
-(defun wire-integer-token-p (token)
-  "Return true when wire TOKEN represents an integer literal."
-  (let ((len (length token)))
-    (and (plusp len)
-         (let ((start (if (or (char= (char token 0) #\-)
-                              (char= (char token 0) #\+))
-                          1
-                          0)))
-           (and (< start len)
-                (loop for i from start below len
-                      always (digit-char-p (char token i))))))))
-
-(defun count-new-wire-keywords (line budget)
-  "Count distinct symbols in wire LINE that would newly intern in `:keyword'.
-Stops early and returns `:exceeded' if the count exceeds BUDGET.
-Runs before `read-message' so rejected frames intern zero new keywords."
-  (let ((len (length line))
-        (i 0)
-        (seen (make-hash-table :test 'equal))
-        (count 0))
-    (loop while (< i len)
-          for ch = (char line i)
-          do (cond
-               ((or (char= ch #\Space) (char= ch #\Tab)
-                    (char= ch #\Newline) (char= ch #\Return)
-                    (char= ch #\() (char= ch #\)))
-                (incf i))
-               ((char= ch #\")
-                (incf i)
-                (loop while (< i len)
-                      for c = (char line i)
-                      do (cond
-                           ((char= c #\\) (incf i 2))
-                           ((char= c #\") (incf i) (return))
-                           (t (incf i)))))
-               (t
-                (let ((start i))
-                  (loop while (and (< i len)
-                                   (let ((c (char line i)))
-                                     (not (or (char= c #\Space) (char= c #\Tab)
-                                              (char= c #\Newline) (char= c #\Return)
-                                              (char= c #\() (char= c #\)) (char= c #\")))))
-                        do (incf i))
-                  (let ((tok (subseq line start i)))
-                    (unless (or (string= tok "nil")
-                                (string= tok "t")
-                                (wire-integer-token-p tok))
-                      (let* ((raw (if (and (> (length tok) 1) (char= (char tok 0) #\:))
-                                      (subseq tok 1)
-                                      tok))
-                             (up (string-upcase raw)))
-                        (unless (or (find-symbol up :keyword)
-                                    (gethash up seen))
-                          (setf (gethash up seen) t)
-                          (incf count)
-                          (when (> count budget)
-                            (return-from count-new-wire-keywords :exceeded))))))))))
-    count))
+(defun read-extension-message (line remaining-budget)
+  "Parse wire LINE using `lispm-kernel/wire:read-message' under REMAINING-BUDGET new keywords.
+Returns `(values DATUM USED-KEYWORDS)' or signals `wire-error'."
+  (let ((lispm-kernel/wire:*new-keyword-budget* (cons (max 0 remaining-budget) 0)))
+    (values (read-message line)
+            (cdr lispm-kernel/wire:*new-keyword-budget*))))
 
 (defun parse-extension-spec (spec)
   "Parse CLI `--extension NAME=PATH' SPEC into (values NAME PATH).
@@ -421,11 +369,12 @@ Control cancellations bypass `:submit' queue saturation so they are never silent
       t)))
 
 (defun extension-retire (ext code reason &key (send-quit nil))
-  "Unregister EXT, fail all pending calls, and terminate its subprocess at most once."
-  (extension-unregister ext)
+  "Mark EXT dead, unregister it, fail all pending calls, and terminate its subprocess at most once.
+Setting `alive-p' to NIL before unregistering closes the race with post-startup publication."
   (when send-quit
     (ignore-errors (extension-enqueue-quit ext)))
   (extension-fail-all-pending ext code reason)
+  (extension-unregister ext)
   (let ((should-terminate nil))
     (sb-thread:with-mutex ((kernel-extension-state-lock ext))
       (unless (kernel-extension-terminated-p ext)
@@ -467,17 +416,19 @@ Control cancellations bypass `:submit' queue saturation so they are never silent
 
 (defun extension-handle-line (ext line)
   "Dispatch one wire response LINE from EXT.
-Enforces `*extension-max-new-keywords*' before calling `read-message'.
+Enforces `*extension-max-new-keywords*' directly inside `read-message'.
 Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
   (let* ((remaining (max 0 (- *extension-max-new-keywords*
                               (kernel-extension-interned-keywords ext))))
-         (new-kws (count-new-wire-keywords line remaining)))
-    (when (eq new-kws :exceeded)
-      (return-from extension-handle-line nil))
-    (incf (kernel-extension-interned-keywords ext) new-kws))
-  (let ((datum (handler-case (read-message line)
-                 (error () :parse-error)))
-        (line-octets (utf8-octet-length line)))
+         (datum :parse-error)
+         (used-kws 0)
+         (line-octets (utf8-octet-length line)))
+    (handler-case
+        (multiple-value-setq (datum used-kws)
+          (read-extension-message line remaining))
+      (error ()
+        (setf datum :parse-error)))
+    (incf (kernel-extension-interned-keywords ext) used-kws)
     (when (or (eq datum :parse-error)
               (not (consp datum))
               (not (integerp (second datum))))
@@ -680,17 +631,28 @@ job colliding with `*jobs*' (fail-closed).  Startup is transactional."
                ((null hello-line)
                 (extension-error "Extension ~A closed stdout before handshake" name))
                (t
-                (let ((new-kws (count-new-wire-keywords hello-line *extension-max-new-keywords*)))
-                  (when (eq new-kws :exceeded)
-                    (extension-error "Extension ~A handshake exceeded keyword budget" name))
-                  (let* ((datum (handler-case (read-message hello-line)
-                                  (error (err)
-                                    (extension-error "Extension ~A sent unparseable handshake: ~A"
-                                                     name err))))
-                         (jobs (validate-extension-hello name datum)))
+                (multiple-value-bind (datum new-kws)
+                    (handler-case (read-extension-message hello-line *extension-max-new-keywords*)
+                      (error (err)
+                        (extension-error "Extension ~A sent unparseable or over-budget handshake: ~A"
+                                         name err)))
+                  (let ((jobs (validate-extension-hello name datum)))
                     (setf ext (make-kernel-extension name program args proc in-stream out-stream jobs)
                           (kernel-extension-interned-keywords ext) new-kws)
+                    ;; Start worker threads BEFORE publishing into `*extensions*' / `*jobs*'
+                    ;; so concurrent callers never observe an extension whose startup fails.
+                    (setf (kernel-extension-writer-thread ext)
+                          (sb-thread:make-thread
+                           (lambda () (extension-writer-loop ext))
+                           :name (format nil "ext-writer-~A" name)))
+                    (setf (kernel-extension-reader-thread ext)
+                          (sb-thread:make-thread
+                           (lambda () (extension-reader-loop ext))
+                           :name (format nil "ext-reader-~A" name)))
                     (sb-thread:with-mutex (*extensions-lock*)
+                      (unless (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+                                (kernel-extension-alive-p ext))
+                        (extension-error "Extension ~A exited during startup" name))
                       (when (gethash name *extensions*)
                         (extension-error "Extension ~A is already mounted" name))
                       (dolist (job-kw jobs)
@@ -702,16 +664,8 @@ job colliding with `*jobs*' (fail-closed).  Startup is transactional."
                         (let ((kw job-kw))
                           (setf (gethash kw *jobs*)
                                 (make-job kw :io (lambda (input)
-                                                   (extension-call ext kw input)))))))
-                    (setf (kernel-extension-writer-thread ext)
-                          (sb-thread:make-thread
-                           (lambda () (extension-writer-loop ext))
-                           :name (format nil "ext-writer-~A" name)))
-                    (setf (kernel-extension-reader-thread ext)
-                          (sb-thread:make-thread
-                           (lambda () (extension-reader-loop ext))
-                           :name (format nil "ext-reader-~A" name)))
-                    (setf mounted ext)
+                                                   (extension-call ext kw input))))))
+                      (setf mounted ext))
                     ext))))))
       (unless mounted
         (if ext

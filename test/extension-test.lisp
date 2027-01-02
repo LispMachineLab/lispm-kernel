@@ -267,7 +267,7 @@
              (write-temp-extension-script
               dir "utf8-kw-ext.lisp"
               "(progn
-                 (format t \"(hello :protocol 1 :extension \\\"uk\\\" :jobs (:ext-echo-u8 :ext-kw-flood))~%\")
+                 (format t \"(hello :protocol 1 :extension \\\"uk\\\" :jobs (:ext-echo-u8 :ext-vec :ext-kw-flood))~%\")
                  (finish-output)
                  (loop for line = (read-line *standard-input* nil nil)
                        while line
@@ -276,6 +276,9 @@
                             ((eq (first form) 'quit) (return))
                             ((and (eq (first form) 'submit) (eq (third form) :ext-echo-u8))
                              (format t \"(ok ~D ~S)~%\" (second form) (fourth form))
+                             (finish-output))
+                            ((and (eq (first form) 'submit) (eq (third form) :ext-vec))
+                             (format t \"(ok ~D [1 [2~C3] 4])~%\" (second form) #\\Page)
                              (finish-output))
                             ((and (eq (first form) 'submit) (eq (third form) :ext-kw-flood))
                              (format t \"(ok ~D (:ext-flood-k1 :ext-flood-k2 :ext-flood-k3 :ext-flood-k4 :ext-flood-k5))~%\"
@@ -319,6 +322,12 @@
                           (lispm-kernel:handle-message kernel (list :submit 2 :ext-echo-u8 sample))
                           (let ((ms (await collector (lambda (m) (ext-find-done m 2)))))
                             (is (equal (list :done 2 :success sample) (ext-find-done ms 2)))))
+                        ;; Nested numeric vectors with #\Page whitespace consume 0 keyword budget
+                        (lispm-kernel:handle-message kernel '(:submit 4 :ext-vec nil))
+                        (let* ((ms4 (await collector (lambda (m) (ext-find-done m 4))))
+                               (done4 (ext-find-done ms4 4)))
+                          (is (eq :success (third done4)))
+                          (is (equalp #(1 #(2 3) 4) (fourth done4))))
                         (lispm-kernel:handle-message kernel '(:submit 3 :ext-kw-flood nil))
                         (let* ((ms3 (await collector (lambda (m) (ext-find-done m 3))))
                                (done3 (ext-find-done ms3 3)))

@@ -74,6 +74,7 @@
   (:use #:common-lisp)
   (:documentation "S-expression wire reader and printer between Emacs and the kernel.")
   (:export #:wire-error
+           #:*new-keyword-budget*
            #:read-message
            #:write-message
            #:message-string))
