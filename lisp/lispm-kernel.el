@@ -84,6 +84,14 @@ This opts into experimental algebraic Plan IR jobs (`plan-compile',
 algebraic wave scheduling without breaking older kernel executables."
   :type 'boolean)
 
+(defcustom lispm-kernel-extensions nil
+  "Alist of process-isolated sidecar extensions to mount for local kernels.
+Each entry is `(NAME . PATH)', where NAME is a string or symbol matching
+`[A-Za-z0-9_-]{1,64}' and PATH is an executable path or command name.
+When non-nil and `lispm-kernel-start' runs a local kernel (HOST is nil),
+each entry is passed as `--extension NAME=PATH'."
+  :type '(alist :key-type (choice string symbol) :value-type file))
+
 (defconst lispm-kernel-experimental-plan-wrapper-safe t
   "Non-nil when `lispm-kernel-start' activates Plan IR via environment.")
 
@@ -770,6 +778,57 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
          (t (setq rest nil)))))
     clears))
 
+(defun lispm-kernel--extension-args (extensions)
+  "Validate EXTENSIONS alist and return `--extension NAME=PATH' CLI arguments.
+Signals `lispm-kernel-state-error' on malformed or improper lists, invalid
+names, duplicate extension names, remote TRAMP paths, or empty paths.
+Relative paths resolve deterministically against `~/' (independent of the
+invoking buffer's `default-directory'); bare command names pass through."
+  (unless (proper-list-p extensions)
+    (signal 'lispm-kernel-state-error
+            (list (format "Invalid lispm-kernel-extensions (expected proper alist): %S" extensions))))
+  (let ((seen (make-hash-table :test #'equal))
+        (base-dir (expand-file-name "~/"))
+        (args nil))
+    (dolist (entry extensions (nreverse args))
+      (unless (consp entry)
+        (signal 'lispm-kernel-state-error
+                (list (format "Invalid extension entry (expected (NAME . PATH)): %S" entry))))
+      (let* ((raw-name (car entry))
+             (raw-path (cdr entry))
+             (name (cond
+                    ((stringp raw-name) raw-name)
+                    ((and (symbolp raw-name) (not (null raw-name)) (not (keywordp raw-name)))
+                     (symbol-name raw-name))
+                    (t nil))))
+        (unless (and (stringp name)
+                     (string-match-p "\\`[A-Za-z0-9_-]\\{1,64\\}\\'" name))
+          (signal 'lispm-kernel-state-error
+                  (list (format "Invalid extension name (use [A-Za-z0-9_-], 1..64 chars): %S"
+                                raw-name))))
+        (when (gethash name seen)
+          (signal 'lispm-kernel-state-error
+                  (list (format "Duplicate extension name in lispm-kernel-extensions: %s" name))))
+        (unless (and (stringp raw-path) (not (string-empty-p raw-path)))
+          (signal 'lispm-kernel-state-error
+                  (list (format "Invalid extension path for %s: %S" name raw-path))))
+        (when (file-remote-p raw-path)
+          (signal 'lispm-kernel-state-error
+                  (list (format "Remote TRAMP extension path is not allowed for local kernel %s: %s"
+                                name raw-path))))
+        (puthash name t seen)
+        (let ((resolved (if (or (file-name-directory raw-path)
+                                (string-prefix-p "~" raw-path))
+                            (expand-file-name raw-path base-dir)
+                          raw-path)))
+          (push "--extension" args)
+          (push (format "%s=%s" name resolved) args))))))
+
+(defun lispm-kernel-mounted-extensions (runtime)
+  "Return the mounted extension list advertised in RUNTIME's `hello' greeting."
+  (and (lispm-kernel-runtime-p runtime)
+       (plist-get (lispm-kernel-runtime-hello runtime) :extensions)))
+
 (defun lispm-kernel-start (program &optional host)
   "Run the kernel PROGRAM and return its runtime.
 PROGRAM is an executable file, or a command list (EXECUTABLE . ARGS) such
@@ -791,7 +850,12 @@ nil for this computer).  Its standard error goes to the buffer
               (signal 'lispm-kernel-state-error
                       (list (format "Cannot inject LISPM_KERNEL_EXPERIMENTAL_PLAN into env -i command: %S"
                                     program)))))
-         (command (if env-injected (car env-res) base-command)))
+         (ext-args (when (and lispm-kernel-extensions (null host))
+                     (lispm-kernel--extension-args lispm-kernel-extensions)))
+         (base-cmd (if env-injected (car env-res) base-command))
+         (command (if (and (consp base-cmd) ext-args)
+                      (append base-cmd ext-args)
+                    base-cmd)))
     (unless (and (consp command)
                  (cl-every #'stringp command)
                  (if (consp program)

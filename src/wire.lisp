@@ -47,6 +47,9 @@
 
 (defconstant +max-symbol-length+ 256)
 
+(defvar *new-keyword-budget* nil
+  "When bound to a cons `(REMAINING . USED)', caps newly interned keywords during `read-message'.")
+
 (defconstant +replacement+ (code-char #xFFFD)
   "What stands for a character the other side cannot have.")
 
@@ -98,9 +101,18 @@
          (wire-error "A symbol is longer than ~D characters" +max-symbol-length+))
         ((string= token "nil") nil)
         ((string= token "t") t)
-        ((and (> (length token) 1) (char= (char token 0) #\:))
-         (intern (string-upcase (subseq token 1)) :keyword))
-        (t (intern (string-upcase token) :keyword))))
+        (t
+         (let ((name (string-upcase (if (and (> (length token) 1) (char= (char token 0) #\:))
+                                        (subseq token 1)
+                                        token))))
+           (or (find-symbol name :keyword)
+               (progn
+                 (when *new-keyword-budget*
+                   (when (<= (car *new-keyword-budget*) 0)
+                     (wire-error "Wire message exceeded new-keyword interning budget"))
+                   (decf (car *new-keyword-budget*))
+                   (incf (cdr *new-keyword-budget*)))
+                 (intern name :keyword)))))))
 
 (defun read-string-escape (next-fn peek-fn position-fn)
   "Read one backslash escape from a wire string using NEXT-FN, PEEK-FN and POSITION-FN."

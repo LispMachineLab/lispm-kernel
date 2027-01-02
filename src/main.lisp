@@ -69,6 +69,14 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
                 (return-from parse-cli-options :version))
                ((string= flag "--experimental-plan")
                 (setf (getf options :experimental-plan) t))
+               ((string= flag "--extension")
+                (unless rest
+                  (message-error "Option ~A requires NAME=PATH" flag))
+                (multiple-value-bind (ext-name ext-path)
+                    (parse-extension-spec (pop rest))
+                  (setf (getf options :extensions)
+                        (append (getf options :extensions)
+                                (list (cons ext-name ext-path))))))
                ((string= flag "--socket")
                 (unless rest
                   (message-error "Option ~A requires a path argument" flag))
@@ -98,27 +106,26 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
 
 (defun hello (&optional kernel)
   "Construct the initial `(hello ...)' greeting form for optional KERNEL."
-  (list 'hello
-        :protocol +protocol+
-        :pid (sb-posix:getpid)
-        :epoch (if kernel (kernel-epoch kernel) (next-kernel-epoch))
-        :lisp (format nil "~A ~A" (lisp-implementation-type) (lisp-implementation-version))
-        :machine (string-downcase (machine-type))
-        :workers (list :cpu *cpu-workers* :io *io-workers* :reactor *max-reactor-slots*)
-        :limits (list :requests *max-requests*
-                      :per-owner *max-requests-per-owner*
-                      :reactor *max-reactor-slots*
-                      :stream-credit *exec-stream-credit*)
-        :nanoseconds (and (lispm-kernel/files:native-stat-p) t)
-        :features (append '(:agent-actors :sse-decode :effect-rpc :socket-reconnect :merkle-tree :acp-proxy :prolog)
-                          (when *experimental-plan*
-                            '(:experimental-plan :plan-continuations-v1)))
-        :jobs (sort (loop for name being the hash-keys of *jobs*
-                          when (or *experimental-plan*
-                                   (not (member name '(:plan-compile :plan-run :plan-resume :plan-abort :plan-export)
-                                                :test #'eq)))
-                            collect name)
-                    #'string<)))
+  (multiple-value-bind (extensions jobs)
+      (snapshot-extensions-and-jobs :include-experimental-plan *experimental-plan*)
+    (list 'hello
+          :protocol +protocol+
+          :pid (sb-posix:getpid)
+          :epoch (if kernel (kernel-epoch kernel) (next-kernel-epoch))
+          :lisp (format nil "~A ~A" (lisp-implementation-type) (lisp-implementation-version))
+          :machine (string-downcase (machine-type))
+          :workers (list :cpu *cpu-workers* :io *io-workers* :reactor *max-reactor-slots*)
+          :limits (list :requests *max-requests*
+                        :per-owner *max-requests-per-owner*
+                        :reactor *max-reactor-slots*
+                        :stream-credit *exec-stream-credit*)
+          :nanoseconds (and (lispm-kernel/files:native-stat-p) t)
+          :features (append '(:agent-actors :sse-decode :effect-rpc :socket-reconnect
+                              :merkle-tree :acp-proxy :prolog :kernel-extensions-v1)
+                            (when *experimental-plan*
+                              '(:experimental-plan :plan-continuations-v1)))
+          :extensions extensions
+          :jobs jobs)))
 
 (declaim (ftype (function () *) main))
 
@@ -137,6 +144,7 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
             (when *kernel*
               (stop-kernel *kernel* :timeout 2))
           (serious-condition () nil))
+        (ignore-errors (unmount-all-extensions))
         (sb-ext:exit :code 0 :abort t)))))
 
 ;;;; Reconnectable Unix domain socket daemon transport (single-owner P_writer)
@@ -438,7 +446,16 @@ with SOCKET-PATH once bound and listening."
           *experimental-plan* (or (getf options :experimental-plan)
                                   (experimental-plan-env-p)
                                   *experimental-plan*))
-    (let* ((*cpu-workers* (or (getf options :cpu-workers) *cpu-workers*))
+    (handler-case
+        (dolist (ext-spec (getf options :extensions))
+          (mount-extension (car ext-spec) (cdr ext-spec)))
+      (extension-error (condition)
+        (unmount-all-extensions)
+        (format *error-output* "lispm-kernel: ~A~%" (condition-text condition))
+        (finish-output *error-output*)
+        (sb-ext:exit :code 2)))
+    (unwind-protect
+        (let* ((*cpu-workers* (or (getf options :cpu-workers) *cpu-workers*))
            (*io-workers* (or (getf options :io-workers) *io-workers*))
            (*subworkers* (or (getf options :subworkers) *subworkers*))
            (*max-requests* (or (getf options :max-requests) *max-requests*))
@@ -475,5 +492,6 @@ with SOCKET-PATH once bound and listening."
                      (error (condition)
                        (format *error-output* "lispm-kernel: ~A~%" (condition-text condition))))
                 (handler-case (stop-kernel kernel :timeout 2)
-                  (serious-condition () nil))))))
-      (sb-ext:exit :code 0 :abort t))))
+                  (serious-condition () nil)))))))
+      (unmount-all-extensions))
+    (sb-ext:exit :code 0 :abort t)))

@@ -392,5 +392,63 @@ as the session's :parent; a parent that is no id is none."
             (should-not result)))
       (delete-directory directory t))))
 
+(ert-deftest lispm-kernel-extensions-arg-validation ()
+  (should (null (lispm-kernel--extension-args nil)))
+  (let ((abs-path (expand-file-name "my-ext" temporary-file-directory)))
+    (should (equal (lispm-kernel--extension-args
+                    `((heuristic . "lispm-heuristic-ext")
+                      ("my_ext-1" . ,abs-path)))
+                   (list "--extension" "heuristic=lispm-heuristic-ext"
+                         "--extension" (format "my_ext-1=%s" abs-path)))))
+  ;; Relative and tilde paths resolve deterministically against ~/, not current buffer dir
+  (let ((default-directory temporary-file-directory))
+    (should (equal (lispm-kernel--extension-args '(("rel" . "./bin/my-ext")
+                                                   ("tilde" . "~/bin/my-ext")))
+                   (list "--extension" (format "rel=%s" (expand-file-name "./bin/my-ext" "~/"))
+                         "--extension" (format "tilde=%s" (expand-file-name "~/bin/my-ext" "~/"))))))
+  (should-error (lispm-kernel--extension-args "not-an-alist") :type 'lispm-kernel-state-error)
+  (should-error (lispm-kernel--extension-args (cons (cons "demo" "/bin/demo") 7))
+                :type 'lispm-kernel-state-error)
+  (should-error (lispm-kernel--extension-args '(("bad name" . "/bin/true"))) :type 'lispm-kernel-state-error)
+  (should-error (lispm-kernel--extension-args '((:kw . "/bin/true"))) :type 'lispm-kernel-state-error)
+  (should-error (lispm-kernel--extension-args '((dup . "/a") ("dup" . "/b"))) :type 'lispm-kernel-state-error)
+  (should-error (lispm-kernel--extension-args '((empty . ""))) :type 'lispm-kernel-state-error)
+  (should-error (lispm-kernel--extension-args '(("remote" . "/ssh:host:/usr/bin/ext")))
+                :type 'lispm-kernel-state-error))
+
+(ert-deftest lispm-kernel-extensions-mount-and-call ()
+  (skip-unless (and (not (eq system-type 'windows-nt))
+                    (executable-find "sbcl")))
+  (let* ((dir (make-temp-file "lispm-kernel-ext-el" t))
+         (script (expand-file-name "ext.lisp" dir))
+         (wrapper (expand-file-name "ext-run" dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file script
+            (insert "(progn
+  (format t \"(hello :protocol 1 :extension \\\"eltest\\\" :jobs (:el-ext-inc))~%\")
+  (finish-output)
+  (loop for line = (read-line *standard-input* nil nil)
+        while line
+        for form = (let ((*read-eval* nil)) (read-from-string line))
+        do (cond
+             ((eq (first form) 'quit) (return))
+             ((and (eq (first form) 'submit) (eq (third form) :el-ext-inc))
+              (format t \"(ok ~D ~D)~%\" (second form) (1+ (fourth form)))
+              (finish-output)))))"))
+          (with-temp-file wrapper
+            (insert (format "#!/bin/sh\nexec %s --script %s\n"
+                            (shell-quote-argument (executable-find "sbcl"))
+                            (shell-quote-argument script))))
+          (set-file-modes wrapper #o755)
+          (let ((lispm-kernel-extensions `((eltest . ,wrapper))))
+            (lispm-kernel-test--with-runtime runtime
+              (should (lispm-kernel-test--wait runtime (lambda () (lispm-kernel-runtime-hello runtime))))
+              (should (equal (lispm-kernel-mounted-extensions runtime)
+                             '(("eltest" :jobs (:el-ext-inc)))))
+              (should (equal (lispm-kernel-test--collect runtime :el-ext-inc 41)
+                             '((success 42)))))))
+      (delete-directory dir t))))
+
 (provide 'lispm-kernel-test)
 ;;; lispm-kernel-test.el ends here

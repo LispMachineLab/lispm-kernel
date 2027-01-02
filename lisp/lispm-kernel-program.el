@@ -570,8 +570,9 @@ ends; nil when there is none and none can be had, and
 
 (defun lispm-kernel-program--check (program)
   "Return non-nil when PROGRAM runs and says hello in this Lisp's protocol."
-  (let ((runtime (lispm-kernel-start program))
-        (deadline (+ (float-time) 30)))
+  (let* ((lispm-kernel-extensions nil)
+         (runtime (lispm-kernel-start program))
+         (deadline (+ (float-time) 30)))
     (unwind-protect
         (progn
           (while (and (null (lispm-kernel-runtime-hello runtime))
