@@ -155,3 +155,68 @@
                  (is (equal '(:done 5 :success "still-alive") (ext-find-done ms5 5))))))
         (lispm-kernel:unmount-all-extensions)
         (is (null (lispm-kernel:list-mounted-extensions)))))))
+
+(deftest extension-oversized-frame-and-stalled-writer-bounds ()
+  "Oversized response frames fail and retire; stalled stdin rejects overflow and unmounts promptly."
+  (with-directory (dir)
+    (let* ((sbcl (sbcl-executable))
+           (oversize-script
+             (write-temp-extension-script
+              dir "oversize-ext.lisp"
+              "(progn
+                 (format t \"(hello :protocol 1 :extension \\\"big\\\" :jobs (:ext-big))~%\")
+                 (finish-output)
+                 (let ((line (read-line *standard-input* nil nil)))
+                   (when line
+                     (format t \"(ok 1 \\\"~A\\\")~%\" (make-string 512 :initial-element #\\a))
+                     (finish-output)
+                     (sleep 5))))"))
+           (stalled-script
+             (write-temp-extension-script
+              dir "stalled-stdin.lisp"
+              "(progn
+                 (format t \"(hello :protocol 1 :extension \\\"stall\\\" :jobs (:ext-stall))~%\")
+                 (finish-output)
+                 (sleep 10))")))
+      (unwind-protect
+           (progn
+             ;; 1) Oversized response frame fails with PROTOCOL-ERROR and retires extension
+             (let ((saved-line-cap lispm-kernel::*extension-max-line-chars*))
+               (unwind-protect
+                    (progn
+                      (setf lispm-kernel::*extension-max-line-chars* 128)
+                      (lispm-kernel:mount-extension
+                       "big" sbcl :args (list "--script" oversize-script))
+                      (with-kernel (kernel collector)
+                        (lispm-kernel:handle-message kernel '(:submit 1 :ext-big nil))
+                        (let* ((ms (await collector (lambda (m) (ext-find-done m 1))))
+                               (done (ext-find-done ms 1)))
+                          (is (eq :failed (third done)))
+                          (is (search "PROTOCOL-ERROR" (fourth done)))))
+                      (loop repeat 50
+                            while (lispm-kernel:list-mounted-extensions)
+                            do (sleep 0.02))
+                      (is (null (lispm-kernel:list-mounted-extensions))))
+                 (setf lispm-kernel::*extension-max-line-chars* saved-line-cap)))
+             ;; 2) Outbound byte cap rejects oversized submit and unmount completes promptly
+             ;;    even when the sidecar never reads stdin.
+             (let ((saved-write-cap lispm-kernel::*extension-max-queued-write-bytes*))
+               (unwind-protect
+                    (progn
+                      (setf lispm-kernel::*extension-max-queued-write-bytes* 256)
+                      (lispm-kernel:mount-extension
+                       "stall" sbcl :args (list "--script" stalled-script))
+                      (with-kernel (kernel collector)
+                        (lispm-kernel:handle-message
+                         kernel (list :submit 2 :ext-stall (make-string 400 :initial-element #\x)))
+                        (let* ((ms (await collector (lambda (m) (ext-find-done m 2))))
+                               (done (ext-find-done ms 2)))
+                          (is (eq :failed (third done)))
+                          (is (search "write queue limit exceeded" (fourth done)))))
+                      (let ((t0 (get-internal-real-time)))
+                        (lispm-kernel:unmount-extension "stall")
+                        (let ((elapsed (/ (- (get-internal-real-time) t0)
+                                          (float internal-time-units-per-second 1.0d0))))
+                          (is (< elapsed 1.5d0)))))
+                 (setf lispm-kernel::*extension-max-queued-write-bytes* saved-write-cap))))
+        (lispm-kernel:unmount-all-extensions)))))

@@ -106,29 +106,26 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
 
 (defun hello (&optional kernel)
   "Construct the initial `(hello ...)' greeting form for optional KERNEL."
-  (list 'hello
-        :protocol +protocol+
-        :pid (sb-posix:getpid)
-        :epoch (if kernel (kernel-epoch kernel) (next-kernel-epoch))
-        :lisp (format nil "~A ~A" (lisp-implementation-type) (lisp-implementation-version))
-        :machine (string-downcase (machine-type))
-        :workers (list :cpu *cpu-workers* :io *io-workers* :reactor *max-reactor-slots*)
-        :limits (list :requests *max-requests*
-                      :per-owner *max-requests-per-owner*
-                      :reactor *max-reactor-slots*
-                      :stream-credit *exec-stream-credit*)
-        :nanoseconds (and (lispm-kernel/files:native-stat-p) t)
-        :features (append '(:agent-actors :sse-decode :effect-rpc :socket-reconnect
-                            :merkle-tree :acp-proxy :prolog :kernel-extensions-v1)
-                          (when *experimental-plan*
-                            '(:experimental-plan :plan-continuations-v1)))
-        :extensions (list-mounted-extensions)
-        :jobs (sort (loop for name being the hash-keys of *jobs*
-                          when (or *experimental-plan*
-                                   (not (member name '(:plan-compile :plan-run :plan-resume :plan-abort :plan-export)
-                                                :test #'eq)))
-                            collect name)
-                    #'string<)))
+  (multiple-value-bind (extensions jobs)
+      (snapshot-extensions-and-jobs :include-experimental-plan *experimental-plan*)
+    (list 'hello
+          :protocol +protocol+
+          :pid (sb-posix:getpid)
+          :epoch (if kernel (kernel-epoch kernel) (next-kernel-epoch))
+          :lisp (format nil "~A ~A" (lisp-implementation-type) (lisp-implementation-version))
+          :machine (string-downcase (machine-type))
+          :workers (list :cpu *cpu-workers* :io *io-workers* :reactor *max-reactor-slots*)
+          :limits (list :requests *max-requests*
+                        :per-owner *max-requests-per-owner*
+                        :reactor *max-reactor-slots*
+                        :stream-credit *exec-stream-credit*)
+          :nanoseconds (and (lispm-kernel/files:native-stat-p) t)
+          :features (append '(:agent-actors :sse-decode :effect-rpc :socket-reconnect
+                              :merkle-tree :acp-proxy :prolog :kernel-extensions-v1)
+                            (when *experimental-plan*
+                              '(:experimental-plan :plan-continuations-v1)))
+          :extensions extensions
+          :jobs jobs)))
 
 (declaim (ftype (function () *) main))
 

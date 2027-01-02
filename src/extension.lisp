@@ -25,10 +25,12 @@
 ;;;       Extension -> Kernel: (chunk ID VAL) / (ok ID VAL) / (err ID CODE MSG) / (cancelled ID)
 ;;;   - Fail-closed on protocol mismatch, partial/timed-out handshake, oversized
 ;;;     or malformed responses, or job-name collision with built-in/extension jobs.
-;;;   - Dedicated writer thread with bounded queue ensures stdin stalls never
-;;;     block cancellation or kernel shutdown; bounded response frame size and
-;;;     per-call byte/chunk budgets bound memory; fatal protocol errors retire
-;;;     the subprocess and remove its advertised availability.
+;;;   - Dedicated writer thread with count- and UTF-8-octet-bounded outbound
+;;;     queue ensures stdin stalls never block cancellation or shutdown;
+;;;     cancelling a still-queued submit purges it in place, while control
+;;;     messages (`cancel', `quit') bypass submit saturation; bounded response
+;;;     frame chars and per-call UTF-8 octet/chunk caps bound memory; fatal
+;;;     protocol errors retire the subprocess and unregister its jobs.
 
 (in-package #:lispm-kernel)
 
@@ -53,22 +55,37 @@
   "Maximum undrained chunks buffered per in-flight extension call.")
 
 (defparameter *extension-max-queued-bytes* (* 4 1024 1024)
-  "Maximum undrained response bytes buffered per in-flight extension call.")
+  "Maximum undrained response UTF-8 octets buffered per in-flight extension call.")
 
 (defparameter *extension-max-queued-writes* 512
-  "Maximum outbound wire lines buffered for an extension's writer thread.")
+  "Maximum outbound `:submit' wire lines buffered for an extension's writer thread.")
+
+(defparameter *extension-max-queued-write-bytes* (* 4 1024 1024)
+  "Maximum outbound `:submit' UTF-8 octets buffered for an extension's writer thread.")
+
+(defun utf8-octet-length (string)
+  "Return the exact UTF-8 encoded octet length of STRING."
+  (length (sb-ext:string-to-octets string :external-format :utf-8)))
 
 (defstruct (ext-call (:constructor make-ext-call (id)) (:copier nil))
   "One in-flight request routed to a mounted sidecar extension."
   (id 0 :type integer :read-only t)
   (gate (sb-concurrency:make-gate :name "ext-call" :open nil) :read-only t)
-  ;; Queue elements are `(BYTE-SIZE . CHUNK-DATUM)'.
+  ;; Queue elements are `(OCTET-SIZE . CHUNK-DATUM)'.
   (chunks (sb-concurrency:make-queue :name "ext-call-chunks") :read-only t)
   (queued-chunks 0 :type fixnum)
   (queued-bytes 0 :type fixnum)
   ;; Atomic terminal publication: nil while pending, or
   ;; `(:ok VALUE)', `(:error CODE MESSAGE)', or `(:cancelled)'.
   (terminal nil))
+
+(defstruct (ext-write-item (:constructor make-ext-write-item (kind id octets line))
+                           (:copier nil))
+  "One outbound wire frame waiting for the extension's writer thread."
+  (kind :submit :type (member :submit :cancel :quit) :read-only t)
+  (id nil :read-only t)
+  (octets 0 :type fixnum :read-only t)
+  (line "" :type string :read-only t))
 
 (defstruct (kernel-extension (:constructor make-kernel-extension
                               (name program args process in-stream out-stream jobs))
@@ -84,9 +101,12 @@
   ;; Lock hierarchy: `*extensions-lock*' may be taken before `state-lock', never reverse.
   ;; No blocking I/O is ever performed while holding `state-lock'.
   (state-lock (sb-thread:make-mutex :name "kernel-extension-state") :read-only t)
-  (write-queue (sb-concurrency:make-queue :name "kernel-extension-writes") :read-only t)
+  ;; FIFO outbound queue protected by `state-lock' (head/tail cons pointers).
+  (write-head nil :type list)
+  (write-tail nil :type list)
   (write-gate (sb-concurrency:make-gate :name "kernel-extension-write-gate" :open nil) :read-only t)
-  (queued-writes 0 :type fixnum)
+  (queued-submits 0 :type fixnum)
+  (queued-submit-bytes 0 :type fixnum)
   (next-id 0 :type integer)
   (pending (make-hash-table :test 'eql) :type hash-table :read-only t)
   (alive-p t :type boolean)
@@ -95,7 +115,7 @@
   (writer-thread nil))
 
 (defvar *extensions-lock* (sb-thread:make-mutex :name "kernel-extensions")
-  "Mutex protecting the global `*extensions*' registry and job collision checks.")
+  "Mutex protecting the global `*extensions*' registry, `*jobs*' mutations, and snapshots.")
 
 (defvar *extensions* (make-hash-table :test 'equal)
   "Mounted sidecar extensions keyed by extension name string.")
@@ -183,7 +203,7 @@ cannot hang past TIMEOUT-SECONDS.  Returns string, `:timeout', `:too-long', or N
         (stream-error () (return nil))))))
 
 (defun read-bounded-line (stream &optional (max-chars *extension-max-line-chars*))
-  "Read one newline-terminated line from STREAM capped at MAX-CHARS.
+  "Read one newline-terminated line from STREAM capped at MAX-CHARS characters.
 Returns string, `:too-long', or NIL on EOF/stream-error."
   (let ((buf (make-array 128 :element-type 'character :adjustable t :fill-pointer 0)))
     (handler-case
@@ -223,11 +243,79 @@ Returns string, `:too-long', or NIL on EOF/stream-error."
     (ignore-errors (sb-ext:process-wait proc))
     (ignore-errors (sb-ext:process-close proc))))
 
+(defun %write-queue-push-locked (ext item)
+  "Append ITEM to EXT's FIFO write queue (caller MUST hold `state-lock')."
+  (let ((cell (list item)))
+    (if (kernel-extension-write-tail ext)
+        (setf (cdr (kernel-extension-write-tail ext)) cell
+              (kernel-extension-write-tail ext) cell)
+        (setf (kernel-extension-write-head ext) cell
+              (kernel-extension-write-tail ext) cell))
+    (when (eq (ext-write-item-kind item) :submit)
+      (incf (kernel-extension-queued-submits ext))
+      (incf (kernel-extension-queued-submit-bytes ext) (ext-write-item-octets item)))
+    (sb-concurrency:open-gate (kernel-extension-write-gate ext))))
+
+(defun %write-queue-pop-locked (ext)
+  "Pop and return the head `ext-write-item' from EXT, or NIL (caller holds `state-lock')."
+  (let ((head (kernel-extension-write-head ext)))
+    (when head
+      (let ((item (car head)))
+        (setf (kernel-extension-write-head ext) (cdr head))
+        (unless (kernel-extension-write-head ext)
+          (setf (kernel-extension-write-tail ext) nil))
+        (when (eq (ext-write-item-kind item) :submit)
+          (setf (kernel-extension-queued-submits ext)
+                (max 0 (1- (kernel-extension-queued-submits ext)))
+                (kernel-extension-queued-submit-bytes ext)
+                (max 0 (- (kernel-extension-queued-submit-bytes ext)
+                          (ext-write-item-octets item)))))
+        item))))
+
+(defun %write-queue-purge-submit-locked (ext ext-id)
+  "Remove any unsent `:submit' for EXT-ID from EXT's outbound queue (caller holds `state-lock').
+Returns T if removed (so no `(cancel EXT-ID)' needs to be sent), or NIL if already sent."
+  (let ((prev nil)
+        (cur (kernel-extension-write-head ext)))
+    (loop while cur
+          for item = (car cur)
+          do (when (and (eq (ext-write-item-kind item) :submit)
+                        (eql (ext-write-item-id item) ext-id))
+               (if prev
+                   (setf (cdr prev) (cdr cur))
+                   (setf (kernel-extension-write-head ext) (cdr cur)))
+               (when (eq cur (kernel-extension-write-tail ext))
+                 (setf (kernel-extension-write-tail ext) prev))
+               (setf (kernel-extension-queued-submits ext)
+                     (max 0 (1- (kernel-extension-queued-submits ext)))
+                     (kernel-extension-queued-submit-bytes ext)
+                     (max 0 (- (kernel-extension-queued-submit-bytes ext)
+                               (ext-write-item-octets item))))
+               (return-from %write-queue-purge-submit-locked t))
+             (setf prev cur
+                   cur (cdr cur)))
+    nil))
+
 (defun extension-fail-all-pending (ext code reason)
-  "Mark EXT dead, wake its writer thread, and atomically fail all in-flight calls."
+  "Mark EXT dead, clear unsent submits, wake writer thread, and atomically fail pending calls."
   (let ((calls '()))
     (sb-thread:with-mutex ((kernel-extension-state-lock ext))
       (setf (kernel-extension-alive-p ext) nil)
+      ;; Retain only control items (e.g. `:quit') so large unsent submits are freed immediately.
+      (let ((kept-head nil)
+            (kept-tail nil))
+        (dolist (item (kernel-extension-write-head ext))
+          (unless (eq (ext-write-item-kind item) :submit)
+            (let ((cell (list item)))
+              (if kept-tail
+                  (setf (cdr kept-tail) cell
+                        kept-tail cell)
+                  (setf kept-head cell
+                        kept-tail cell)))))
+        (setf (kernel-extension-write-head ext) kept-head
+              (kernel-extension-write-tail ext) kept-tail
+              (kernel-extension-queued-submits ext) 0
+              (kernel-extension-queued-submit-bytes ext) 0))
       (maphash (lambda (id call)
                  (declare (ignore id))
                  (unless (ext-call-terminal call)
@@ -239,19 +327,38 @@ Returns string, `:too-long', or NIL on EOF/stream-error."
     (dolist (call calls)
       (sb-concurrency:open-gate (ext-call-gate call)))))
 
-(defun extension-enqueue-line (ext form &key (allow-when-dying nil))
-  "Serialize FORM and enqueue it for EXT's writer thread without blocking on I/O.
-Returns T if enqueued, or signals `extension-error' if EXT is dead or backpressured."
-  (let ((line (message-string form)))
+(defun extension-enqueue-submit (ext ext-id job-kw input)
+  "Serialize and enqueue a `:submit' frame subject to count and UTF-8 octet caps."
+  (let* ((line (message-string (list 'submit ext-id job-kw input)))
+         (octets (utf8-octet-length line)))
     (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-      (unless (or allow-when-dying (kernel-extension-alive-p ext))
+      (unless (kernel-extension-alive-p ext)
         (extension-error "Extension ~A is not running" (kernel-extension-name ext)))
-      (when (and (not allow-when-dying)
-                 (>= (kernel-extension-queued-writes ext) *extension-max-queued-writes*))
-        (extension-error "Extension ~A write queue is full" (kernel-extension-name ext)))
-      (incf (kernel-extension-queued-writes ext))
-      (sb-concurrency:enqueue line (kernel-extension-write-queue ext))
-      (sb-concurrency:open-gate (kernel-extension-write-gate ext)))
+      (when (or (>= (kernel-extension-queued-submits ext) *extension-max-queued-writes*)
+                (> (+ (kernel-extension-queued-submit-bytes ext) octets)
+                   *extension-max-queued-write-bytes*))
+        (extension-error "Extension ~A outbound write queue limit exceeded"
+                         (kernel-extension-name ext)))
+      (%write-queue-push-locked ext (make-ext-write-item :submit ext-id octets line)))
+    t))
+
+(defun extension-enqueue-cancel (ext ext-id)
+  "Cancel EXT-ID: purge its unsent submit in place if still queued, else enqueue `(cancel ID)'.
+Control cancellations bypass `:submit' queue saturation so they are never silently dropped."
+  (let* ((line (message-string (list 'cancel ext-id)))
+         (octets (utf8-octet-length line)))
+    (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+      (when (kernel-extension-alive-p ext)
+        (unless (%write-queue-purge-submit-locked ext ext-id)
+          (%write-queue-push-locked ext (make-ext-write-item :cancel ext-id octets line)))))
+    t))
+
+(defun extension-enqueue-quit (ext)
+  "Enqueue a control `(quit)' frame unconditionally for graceful shutdown."
+  (let* ((line (message-string '(quit)))
+         (octets (utf8-octet-length line)))
+    (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+      (%write-queue-push-locked ext (make-ext-write-item :quit nil octets line)))
     t))
 
 (defun extension-unregister (ext)
@@ -267,7 +374,7 @@ Returns T if enqueued, or signals `extension-error' if EXT is dead or backpressu
   "Unregister EXT, fail all pending calls, and terminate its subprocess at most once."
   (extension-unregister ext)
   (when send-quit
-    (ignore-errors (extension-enqueue-line ext '(quit) :allow-when-dying t)))
+    (ignore-errors (extension-enqueue-quit ext)))
   (extension-fail-all-pending ext code reason)
   (let ((should-terminate nil))
     (sb-thread:with-mutex ((kernel-extension-state-lock ext))
@@ -281,18 +388,22 @@ Returns T if enqueued, or signals `extension-error' if EXT is dead or backpressu
                                    :grace-seconds (if send-quit 0.15d0 0.0d0)))))
 
 (defun extension-writer-loop (ext)
-  "Dedicated writer thread draining outbound wire lines to EXT's stdin."
+  "Dedicated writer thread draining outbound wire frames to EXT's stdin."
   (let ((in (kernel-extension-in-stream ext)))
     (loop
-      (multiple-value-bind (line ok) (sb-concurrency:dequeue (kernel-extension-write-queue ext))
+      (let ((item nil)
+            (done nil))
+        (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+          (setf item (%write-queue-pop-locked ext))
+          (unless item
+            (if (not (kernel-extension-alive-p ext))
+                (setf done t)
+                (sb-concurrency:close-gate (kernel-extension-write-gate ext)))))
         (cond
-          (ok
-           (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-             (setf (kernel-extension-queued-writes ext)
-                   (max 0 (1- (kernel-extension-queued-writes ext)))))
+          (item
            (handler-case
                (progn
-                 (write-string line in)
+                 (write-string (ext-write-item-line item) in)
                  (write-char #\Newline in)
                  (finish-output in))
              (error (err)
@@ -300,23 +411,16 @@ Returns T if enqueued, or signals `extension-error' if EXT is dead or backpressu
                 ext :extension-exited
                 (format nil "Write to extension ~A failed: ~A" (kernel-extension-name ext) err))
                (return))))
+          (done (return))
           (t
-           (let ((done nil))
-             (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-               (cond
-                 ((not (kernel-extension-alive-p ext))
-                  (setf done t))
-                 ((zerop (kernel-extension-queued-writes ext))
-                  (sb-concurrency:close-gate (kernel-extension-write-gate ext)))))
-             (when done (return))
-             (sb-concurrency:wait-on-gate (kernel-extension-write-gate ext) :timeout 0.05))))))))
+           (sb-concurrency:wait-on-gate (kernel-extension-write-gate ext) :timeout 0.05)))))))
 
 (defun extension-handle-line (ext line)
   "Dispatch one wire response LINE from EXT.
 Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
   (let ((datum (handler-case (read-message line)
                  (error () :parse-error)))
-        (line-bytes (length line)))
+        (line-octets (utf8-octet-length line)))
     (when (or (eq datum :parse-error)
               (not (consp datum))
               (not (integerp (second datum))))
@@ -337,19 +441,19 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
               (case tag
                 (:chunk
                  (if (or (>= (ext-call-queued-chunks call) *extension-max-queued-chunks*)
-                         (> (+ (ext-call-queued-bytes call) line-bytes)
+                         (> (+ (ext-call-queued-bytes call) line-octets)
                             *extension-max-queued-bytes*))
                      (progn
                        (remhash id (kernel-extension-pending ext))
                        (setf (ext-call-terminal call)
                              (list :error :chunk-limit-exceeded
-                                   "Extension exceeded maximum buffered chunks or bytes")
+                                   "Extension exceeded maximum buffered chunks or octets")
                              wake-call call
                              cancel-overflow-id id))
                      (progn
                        (incf (ext-call-queued-chunks call))
-                       (incf (ext-call-queued-bytes call) line-bytes)
-                       (sb-concurrency:enqueue (cons line-bytes (third datum))
+                       (incf (ext-call-queued-bytes call) line-octets)
+                       (sb-concurrency:enqueue (cons line-octets (third datum))
                                                (ext-call-chunks call))
                        (setf wake-call call))))
                 (:ok
@@ -369,7 +473,7 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
                  (setf (ext-call-terminal call) (list :cancelled)
                        wake-call call))))))
         (when cancel-overflow-id
-          (ignore-errors (extension-enqueue-line ext (list 'cancel cancel-overflow-id))))
+          (extension-enqueue-cancel ext cancel-overflow-id))
         (when wake-call
           (sb-concurrency:open-gate (ext-call-gate wake-call)))
         t))))
@@ -403,13 +507,13 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
   (loop
     (multiple-value-bind (entry ok) (sb-concurrency:dequeue (ext-call-chunks call))
       (unless ok (return))
-      (let ((byte-size (car entry))
+      (let ((octet-size (car entry))
             (chunk (cdr entry)))
         (sb-thread:with-mutex ((kernel-extension-state-lock ext))
           (setf (ext-call-queued-chunks call)
                 (max 0 (1- (ext-call-queued-chunks call)))
                 (ext-call-queued-bytes call)
-                (max 0 (- (ext-call-queued-bytes call) byte-size))))
+                (max 0 (- (ext-call-queued-bytes call) octet-size))))
         (emit chunk)))))
 
 (defun extension-call (ext job-kw input)
@@ -425,7 +529,7 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
             (gethash ext-id (kernel-extension-pending ext)) call))
     (unwind-protect
          (progn
-           (extension-enqueue-line ext (list 'submit ext-id job-kw input))
+           (extension-enqueue-submit ext ext-id job-kw input)
            (loop
              (extension-drain-chunks ext call)
              (let ((term (sb-thread:with-mutex ((kernel-extension-state-lock ext))
@@ -463,7 +567,7 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
               (remhash ext-id (kernel-extension-pending ext))
               (setf removed t)))
           (when removed
-            (ignore-errors (extension-enqueue-line ext (list 'cancel ext-id)))))))))
+            (extension-enqueue-cancel ext ext-id)))))))
 
 (defun mount-extension (name program &key (args '()) (handshake-timeout *extension-handshake-timeout*))
   "Spawn sidecar PROGRAM as extension NAME, validate handshake, and register its jobs.
@@ -563,5 +667,22 @@ colliding with `*jobs*' (fail-closed)."
                               :jobs (copy-list (kernel-extension-jobs ext))))
           #'string<
           :key #'first)))
+
+(defun snapshot-extensions-and-jobs (&key (include-experimental-plan nil))
+  "Atomically snapshot mounted `:extensions' and registered `:jobs' under `*extensions-lock*'."
+  (sb-thread:with-mutex (*extensions-lock*)
+    (values
+     (sort (loop for ext being the hash-values of *extensions*
+                 collect (list (kernel-extension-name ext)
+                               :jobs (copy-list (kernel-extension-jobs ext))))
+           #'string<
+           :key #'first)
+     (sort (loop for name being the hash-keys of *jobs*
+                 when (or include-experimental-plan
+                          (not (member name '(:plan-compile :plan-run :plan-resume
+                                              :plan-abort :plan-export)
+                                       :test #'eq)))
+                   collect name)
+           #'string<))))
 
 (pushnew #'unmount-all-extensions *background-stoppers*)
