@@ -204,6 +204,8 @@ CONFIGURATION defaults to `system-configuration'."
           ((string-match-p "\\`x86_64-[^-]+-linux-gnu\\'" configuration) "x86_64-unknown-linux-gnu")
           ((string-match-p "\\`\\(?:x86_64\\|amd64\\)-[^-]+-freebsd" configuration) "x86_64-unknown-freebsd")
           ((string-match-p "\\`\\(?:aarch64\\|arm64\\)-[^-]+-freebsd" configuration) "aarch64-unknown-freebsd")
+          ((string-match-p "\\`\\(?:x86_64\\|amd64\\)-[^-]*-netbsd" configuration) "x86_64-unknown-netbsd")
+          ((string-match-p "\\`\\(?:aarch64\\|arm64\\)-[^-]*-netbsd" configuration) "aarch64-unknown-netbsd")
           ((string-match-p "\\`x86_64-[^-]+-\\(?:mingw32\\|windows\\)" configuration) "x86_64-pc-windows-msvc")
           ((string-match-p "\\`\\(?:aarch64\\|arm64\\)-[^-]+-\\(?:mingw32\\|windows\\)" configuration) "aarch64-pc-windows-msvc"))))
 
@@ -246,13 +248,20 @@ TARGET defaults to `lispm-kernel-program--target'."
   (eq lispm-kernel-program-source 'build))
 
 (defun lispm-kernel-program--freebsd-fallback-p ()
-  "Return non-nil on FreeBSD or Windows when no prebuilt program is pinned.
+  "Return non-nil on BSD or Windows when no prebuilt program is pinned.
 In that case, fall back cleanly to building locally with SBCL."
   (and (not (lispm-kernel-program--building-p))
        (let ((target (lispm-kernel-program--target)))
          (and target (or (string-suffix-p "-freebsd" target)
+                         (string-suffix-p "-netbsd" target)
                          (string-search "-windows-" target))))
        (not (lispm-kernel-program--pinned-sha256))))
+
+(defun lispm-kernel-program--sbcl-install-hint (&optional target)
+  "Return the SBCL install command hint for TARGET, or nil."
+  (let ((target (or target (lispm-kernel-program--target))))
+    (cond ((and target (string-suffix-p "-freebsd" target)) "pkg install sbcl")
+          ((and target (string-suffix-p "-netbsd" target)) "pkgin install sbcl"))))
 
 (defun lispm-kernel-program--effective-building-p ()
   "Return non-nil when the program is built locally.
@@ -334,8 +343,13 @@ to an older built binary until a rebuild completes."
         (cond ((not version) "the kernel's sources, to build it from, are not there")
               ((not (executable-find "sbcl"))
                (if (lispm-kernel-program--freebsd-fallback-p)
-                   (format "no prebuilt kernel is published for %s; install SBCL (pkg install sbcl) to build it locally"
-                           (lispm-kernel-program--target))
+                   (let* ((target (lispm-kernel-program--target))
+                          (hint (lispm-kernel-program--sbcl-install-hint target)))
+                     (if hint
+                         (format "no prebuilt kernel is published for %s; install SBCL (%s) to build it locally"
+                                 target hint)
+                       (format "no prebuilt kernel is published for %s; install SBCL to build it locally"
+                               target)))
                  "building it needs SBCL"))
               (t "SBCL built no program: see *lispm-kernel build*"))
       (lispm-kernel-program--why-not-download))))
@@ -726,10 +740,12 @@ which case any version mismatch exits with 1."
 (declare-function tramp-file-name-port "tramp" (vec))
 (declare-function tramp-file-name-host "tramp" (vec))
 
-(defun lispm-kernel-program-uname-target (sysname machine)
-  "Return the prebuilt target for SYSNAME (`uname -s') and MACHINE (`uname -m')."
+(defun lispm-kernel-program-uname-target (sysname machine &optional processor)
+  "Return the prebuilt target for SYSNAME (`uname -s') and MACHINE (`uname -m').
+Optional PROCESSOR (`uname -p') disambiguates NetBSD `evbarm' hosts."
   (let ((sys (string-trim (or sysname "")))
-        (arch (string-trim (or machine ""))))
+        (arch (string-trim (or machine "")))
+        (proc (string-trim (or processor ""))))
     (cond ((and (string= sys "Darwin") (member arch '("arm64" "aarch64")))
            "aarch64-apple-darwin")
           ((and (string= sys "Darwin") (string= arch "x86_64"))
@@ -741,7 +757,14 @@ which case any version mismatch exits with 1."
           ((and (string= sys "FreeBSD") (member arch '("x86_64" "amd64")))
            "x86_64-unknown-freebsd")
           ((and (string= sys "FreeBSD") (member arch '("aarch64" "arm64")))
-           "aarch64-unknown-freebsd"))))
+           "aarch64-unknown-freebsd")
+          ((and (string= sys "NetBSD") (member arch '("x86_64" "amd64")))
+           "x86_64-unknown-netbsd")
+          ((and (string= sys "NetBSD")
+                (or (member arch '("aarch64" "arm64"))
+                    (and (string= arch "evbarm")
+                         (member proc '("aarch64" "aarch64eb")))))
+           "aarch64-unknown-netbsd"))))
 
 (defun lispm-kernel-program-ssh-args (host)
   "Return the non-interactive `ssh' command prefix for HOST, a TRAMP prefix."
@@ -818,14 +841,14 @@ Call CALLBACK with (FILE nil) on success, or (nil PROBLEM) on failure."
 (defun lispm-kernel-program--remote-sha256-script (remote-path sha256)
   "Shell script returning 0 when REMOTE-PATH is executable and has SHA256."
   (format
-   "f=%s; [ -x \"$f\" ] || exit 1; if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum \"$f\" | awk '{print $1}'); elif command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 \"$f\" | awk '{print $1}'); else exit 1; fi; [ \"$got\" = %s ]"
+   "f=%s; [ -x \"$f\" ] || exit 1; if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum \"$f\" | awk '{print $1}'); elif command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 \"$f\" | awk '{print $1}'); elif command -v sha256 >/dev/null 2>&1; then got=$(sha256 -q \"$f\"); elif command -v cksum >/dev/null 2>&1; then got=$(cksum -q -a sha256 \"$f\"); else exit 1; fi; [ \"$got\" = %s ]"
    remote-path (shell-quote-argument sha256)))
 
 (defun lispm-kernel-program--remote-install-script (remote-dir remote-path sha256)
   "Return a shell script installing stdin to REMOTE-PATH in REMOTE-DIR.
 Verifies that the uploaded file digest matches SHA256 before moving into place."
   (format
-   "set -e; mkdir -p %s; tmp=%s.part.$$; trap 'rm -f \"$tmp\"' EXIT; cat > \"$tmp\"; if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum \"$tmp\" | awk '{print $1}'); elif command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 \"$tmp\" | awk '{print $1}'); else exit 1; fi; [ \"$got\" = %s ]; chmod 755 \"$tmp\"; mv -f \"$tmp\" %s; trap - EXIT"
+   "set -e; mkdir -p %s; tmp=%s.part.$$; trap 'rm -f \"$tmp\"' EXIT; cat > \"$tmp\"; if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum \"$tmp\" | awk '{print $1}'); elif command -v shasum >/dev/null 2>&1; then got=$(shasum -a 256 \"$tmp\" | awk '{print $1}'); elif command -v sha256 >/dev/null 2>&1; then got=$(sha256 -q \"$tmp\"); elif command -v cksum >/dev/null 2>&1; then got=$(cksum -q -a sha256 \"$tmp\"); else exit 1; fi; [ \"$got\" = %s ]; chmod 755 \"$tmp\"; mv -f \"$tmp\" %s; trap - EXIT"
    remote-dir remote-path (shell-quote-argument sha256) remote-path))
 
 (defun lispm-kernel-program--stage-remote-binary (host ssh-args local-file callback)
@@ -886,14 +909,15 @@ to run the remote kernel, or (nil PROBLEM) when it cannot be staged."
       (let ((probe-buf (generate-new-buffer " *lispm-kernel ssh probe*" t)))
         (lispm-kernel-program--run
          "lispm-kernel ssh probe" probe-buf
-         (append ssh-args (list "uname -s; uname -m"))
+         (append ssh-args (list "uname -s; uname -m; uname -p 2>/dev/null || true"))
          (lambda (ok)
            (let ((lines (and (buffer-live-p probe-buf)
                              (split-string (with-current-buffer probe-buf (buffer-string))
                                            "[\r\n]+" t "[ \t]+"))))
              (when (buffer-live-p probe-buf) (kill-buffer probe-buf))
              (let ((target (and ok (>= (length lines) 2)
-                                (lispm-kernel-program-uname-target (nth 0 lines) (nth 1 lines)))))
+                                (lispm-kernel-program-uname-target
+                                 (nth 0 lines) (nth 1 lines) (nth 2 lines)))))
                (if (not target)
                    (funcall callback nil (format "unsupported remote platform on %s: %S" host lines))
                  (lispm-kernel-program-download-target
