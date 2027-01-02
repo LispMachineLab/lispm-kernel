@@ -654,6 +654,38 @@ requires every target in `lispm-kernel-program-targets'."
                   (mapconcat (lambda (program) (format "(%S . %S)" (car program) (cdr program)))
                              programs "\n            "))))
 
+(defun lispm-kernel-program-verify-pins (&optional strict)
+  "Verify `lispm-kernel-program-sums.eld' against the published release.
+Returns non-nil when the file pins the current sources' version and its
+SHA-256 entries match the release under `lispm-kernel-program-prebuilt-url'.
+When the file pins another version (or nothing), signals
+`lispm-kernel-program-error' if STRICT is non-nil; otherwise logs a
+notice and returns nil.  Always signals `lispm-kernel-program-error'
+when the pinned version matches the sources but its checksums differ
+from the published release."
+  (let* ((version (or (lispm-kernel-program-source-version)
+                      (signal 'lispm-kernel-program-error '("No sources here"))))
+         (pins (lispm-kernel-program--pins))
+         (file (lispm-kernel-program--sums-file))
+         (pinned (plist-get pins :version)))
+    (cond ((not (equal pinned version))
+           (let ((detail (format "%s pins %s, not the sources' %s: run `make pin' once kernel-program-%s is published"
+                                 (file-name-nondirectory file)
+                                 (if pinned (format "kernel-program-%s" pinned) "nothing")
+                                 version version)))
+             (if strict
+                 (signal 'lispm-kernel-program-error (list detail))
+               (message "::notice::%s" detail)
+               nil)))
+          ((equal (lispm-kernel-program-published lispm-kernel-program-prebuilt-url version)
+                  (sort (copy-sequence (plist-get pins :programs))
+                        (lambda (a b) (string< (car a) (car b)))))
+           (message "%s pins kernel-program-%s as published" (file-name-nondirectory file) version)
+           t)
+          (t (signal 'lispm-kernel-program-error
+                     (list (format "%s differs from the release kernel-program-%s"
+                                   (file-name-nondirectory file) version)))))))
+
 (defun lispm-kernel-program-batch-pin ()
   "Pin the published programs of these sources, for Emacs in batch.
 It writes lispm-kernel-program-sums.eld from the release
@@ -663,28 +695,16 @@ workflow has published the release, and commit the file with a change of
 lispm-kernel.el's Version header.  With LISPM_KERNEL_PIN_CHECK set it
 writes nothing and exits with 1 when the file pins these sources
 otherwise than the release has them; a file pinning other sources
-passes, with a notice, as it does between a change of the sources and
-the next release."
+passes with a notice unless LISPM_KERNEL_PIN_STRICT is also non-empty
+and non-\"0\", in which case any version mismatch exits with 1."
   (let ((version (or (lispm-kernel-program-source-version)
                      (signal 'lispm-kernel-program-error '("No sources here"))))
-        (pins (lispm-kernel-program--pins))
-        (file (lispm-kernel-program--sums-file)))
+        (file (lispm-kernel-program--sums-file))
+        (strict (let ((val (getenv "LISPM_KERNEL_PIN_STRICT")))
+                  (and val (not (string-empty-p val)) (not (equal val "0"))))))
     (condition-case error
         (if (getenv "LISPM_KERNEL_PIN_CHECK")
-            (cond ((not (equal (plist-get pins :version) version))
-                   (message "::notice::%s pins %s, not the sources' %s: pin it once kernel-program-%s is published"
-                            (file-name-nondirectory file)
-                            (if (plist-get pins :version)
-                                (format "kernel-program-%s" (plist-get pins :version))
-                              "nothing")
-                            version version))
-                  ((equal (lispm-kernel-program-published lispm-kernel-program-prebuilt-url version)
-                          (sort (copy-sequence (plist-get pins :programs))
-                                (lambda (a b) (string< (car a) (car b)))))
-                   (message "%s pins kernel-program-%s as published" (file-name-nondirectory file) version))
-                  (t (signal 'lispm-kernel-program-error
-                             (list (format "%s differs from the release kernel-program-%s"
-                                           (file-name-nondirectory file) version)))))
+            (lispm-kernel-program-verify-pins strict)
           (with-temp-file file
             (insert (lispm-kernel-program--render-pins
                      version (lispm-kernel-program-published lispm-kernel-program-prebuilt-url version))))

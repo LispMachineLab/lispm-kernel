@@ -387,5 +387,35 @@ it is not there."
       (should (string-match-p "has no program for x86_64-apple-darwin"
                               (cadr (should-error (lispm-kernel-program-published url "abcdef0123456789"))))))))
 
+(ert-deftest lispm-kernel-program-verify-pins-strict ()
+  (lispm-kernel-program-test--with-sources
+    (let* ((releases (expand-file-name "releases" root))
+           (version (lispm-kernel-program-source-version))
+           (programs (mapcar (lambda (target) (cons target (format "#!/bin/sh\n# %s\n" target)))
+                             lispm-kernel-program-targets))
+           (lispm-kernel-program-prebuilt-url (concat "file://" releases)))
+      (lispm-kernel-program-test--release releases version programs)
+      ;; Missing sums file: non-strict returns nil, strict signals an error.
+      (should-not (lispm-kernel-program-verify-pins nil))
+      (should-error (lispm-kernel-program-verify-pins t) :type 'lispm-kernel-program-error)
+      ;; Stale version in sums file: non-strict returns nil, strict signals an error.
+      (with-temp-file (lispm-kernel-program--sums-file)
+        (insert (lispm-kernel-program--render-pins "0000000000000000" nil)))
+      (should-not (lispm-kernel-program-verify-pins nil))
+      (should-error (lispm-kernel-program-verify-pins t) :type 'lispm-kernel-program-error)
+      ;; Matching version and checksums: both modes pass.
+      (with-temp-file (lispm-kernel-program--sums-file)
+        (insert (lispm-kernel-program--render-pins
+                 version (lispm-kernel-program-published lispm-kernel-program-prebuilt-url version))))
+      (should (lispm-kernel-program-verify-pins nil))
+      (should (lispm-kernel-program-verify-pins t))
+      ;; Matching version with mismatched checksum: both modes fail.
+      (with-temp-file (lispm-kernel-program--sums-file)
+        (insert (lispm-kernel-program--render-pins
+                 version (mapcar (lambda (target) (cons target (make-string 64 ?0)))
+                                 lispm-kernel-program-targets))))
+      (should-error (lispm-kernel-program-verify-pins nil) :type 'lispm-kernel-program-error)
+      (should-error (lispm-kernel-program-verify-pins t) :type 'lispm-kernel-program-error))))
+
 (provide 'lispm-kernel-program-test)
 ;;; lispm-kernel-program-test.el ends here
