@@ -417,5 +417,16 @@ it is not there."
       (should-error (lispm-kernel-program-verify-pins nil) :type 'lispm-kernel-program-error)
       (should-error (lispm-kernel-program-verify-pins t) :type 'lispm-kernel-program-error))))
 
+(ert-deftest lispm-kernel-program-env-flag-p ()
+  (let ((process-environment (copy-sequence process-environment)))
+    (setenv "LISPM_KERNEL_TEST_FLAG" nil)
+    (should-not (lispm-kernel-program--env-flag-p "LISPM_KERNEL_TEST_FLAG"))
+    (setenv "LISPM_KERNEL_TEST_FLAG" "")
+    (should-not (lispm-kernel-program--env-flag-p "LISPM_KERNEL_TEST_FLAG"))
+    (setenv "LISPM_KERNEL_TEST_FLAG" "0")
+    (should-not (lispm-kernel-program--env-flag-p "LISPM_KERNEL_TEST_FLAG"))
+    (setenv "LISPM_KERNEL_TEST_FLAG" "1")
+    (should (lispm-kernel-program--env-flag-p "LISPM_KERNEL_TEST_FLAG"))))
+
 (provide 'lispm-kernel-program-test)
 ;;; lispm-kernel-program-test.el ends here

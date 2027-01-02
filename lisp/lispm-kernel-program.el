@@ -654,8 +654,14 @@ requires every target in `lispm-kernel-program-targets'."
                   (mapconcat (lambda (program) (format "(%S . %S)" (car program) (cdr program)))
                              programs "\n            "))))
 
+(defun lispm-kernel-program--env-flag-p (name)
+  "Return non-nil when environment variable NAME is set to a truthy value.
+Unset, empty, or \"0\" values are treated as nil."
+  (let ((val (getenv name)))
+    (and val (not (string-empty-p val)) (not (equal val "0")))))
+
 (defun lispm-kernel-program-verify-pins (&optional strict)
-  "Verify `lispm-kernel-program-sums.eld' against the published release.
+  "Verify lispm-kernel-program-sums.eld against the published release.
 Returns non-nil when the file pins the current sources' version and its
 SHA-256 entries match the release under `lispm-kernel-program-prebuilt-url'.
 When the file pins another version (or nothing), signals
@@ -692,17 +698,16 @@ It writes lispm-kernel-program-sums.eld from the release
 kernel-program-VERSION under `lispm-kernel-program-prebuilt-url', each
 program checked against the release's SHA256SUMS; run it once the
 workflow has published the release, and commit the file with a change of
-lispm-kernel.el's Version header.  With LISPM_KERNEL_PIN_CHECK set it
-writes nothing and exits with 1 when the file pins these sources
+lispm-kernel.el's Version header.  With LISPM_KERNEL_PIN_CHECK enabled
+it writes nothing and exits with 1 when the file pins these sources
 otherwise than the release has them; a file pinning other sources
-passes with a notice unless LISPM_KERNEL_PIN_STRICT is also non-empty
-and non-\"0\", in which case any version mismatch exits with 1."
-  (let ((file (lispm-kernel-program--sums-file))
-        (strict (let ((val (getenv "LISPM_KERNEL_PIN_STRICT")))
-                  (and val (not (string-empty-p val)) (not (equal val "0"))))))
+passes with a notice unless LISPM_KERNEL_PIN_STRICT is also enabled, in
+which case any version mismatch exits with 1."
+  (let ((file (lispm-kernel-program--sums-file)))
     (condition-case error
-        (if (getenv "LISPM_KERNEL_PIN_CHECK")
-            (lispm-kernel-program-verify-pins strict)
+        (if (lispm-kernel-program--env-flag-p "LISPM_KERNEL_PIN_CHECK")
+            (lispm-kernel-program-verify-pins
+             (lispm-kernel-program--env-flag-p "LISPM_KERNEL_PIN_STRICT"))
           (let ((version (or (lispm-kernel-program-source-version)
                              (signal 'lispm-kernel-program-error '("No sources here")))))
             (with-temp-file file
