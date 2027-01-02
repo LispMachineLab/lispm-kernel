@@ -40,17 +40,22 @@
       (error "Set LISPM_KERNEL_PROGRAM to the kernel program"))
   "The kernel program the Prolog tests run.")
 
+(defconst lispm-kernel-prolog-test--repo-root
+  (file-name-directory
+   (directory-file-name
+    (file-name-directory (or load-file-name buffer-file-name default-directory))))
+  "Repository root captured at test file load time.")
+
 (defun lispm-kernel-prolog-test--sidecar ()
-  "Return the executable path of `lispm-prolog-ext', or nil if unavailable."
+  "Return the absolute executable path of `lispm-prolog-ext', or nil if unavailable."
   (let ((env-path (getenv "LISPM_PROLOG_EXT")))
     (cond
-     ((and env-path (not (string-empty-p env-path)) (file-executable-p env-path))
-      env-path)
+     ((and env-path (not (string-empty-p env-path)))
+      (let ((resolved (expand-file-name env-path)))
+        (when (file-executable-p resolved) resolved)))
      (t
-      (let* ((repo-root (file-name-directory
-                         (directory-file-name
-                          (file-name-directory (or load-file-name buffer-file-name default-directory)))))
-             (sibling (expand-file-name "../lispm-prolog/ext/build/lispm-prolog-ext" repo-root)))
+      (let ((sibling (expand-file-name "../lispm-prolog/ext/build/lispm-prolog-ext"
+                                       lispm-kernel-prolog-test--repo-root)))
         (when (file-executable-p sibling) sibling))))))
 
 (defun lispm-kernel-prolog-test--wait (runtime predicate &optional seconds)
