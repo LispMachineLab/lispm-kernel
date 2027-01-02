@@ -401,13 +401,19 @@
         (lispm-kernel:unmount-all-extensions)))))
 
 (deftest extension-pool-cap-reads-kernel-workers-and-credit-deadline ()
-  "Aggregate pool cap tracks actual kernel :io-workers and credit-sink respects :deadline."
-  ;; 1) credit-sink-put-chunk returns :timeout when credit is exhausted and deadline expires
+  "Aggregate pool cap tracks actual kernel :io-workers, credit-sink waits then times out, and literal :timeout chunks succeed."
+  ;; 1) credit-sink-put-chunk enters credit wait and returns :timeout when future deadline expires
   (let* ((sink (lispm-kernel/csp:make-credit-sink :limit 8))
-         (past (- (get-internal-real-time) 1)))
+         (future (+ (get-internal-real-time)
+                    (round (* 0.08d0 internal-time-units-per-second)))))
     (is (lispm-kernel/csp:credit-sink-put-chunk sink "12345678" :limit 8))
-    (is (eq :timeout (lispm-kernel/csp:credit-sink-put-chunk sink "12345678"
-                                                             :limit 8 :deadline past))))
+    (let ((t0 (get-internal-real-time)))
+      (is (eq :timeout (lispm-kernel/csp:credit-sink-put-chunk sink "12345678"
+                                                               :limit 8 :deadline future)))
+      (let ((elapsed (/ (- (get-internal-real-time) t0)
+                        (float internal-time-units-per-second 1.0d0))))
+        (is (>= elapsed 0.05d0))
+        (is (< elapsed 1.0d0)))))
   ;; 2) effective-extension-pool-cap reads actual kernel :io-workers (2 -> cap 1)
   (let ((k (lispm-kernel:start-kernel (lambda (ms) (declare (ignore ms)))
                                       :cpu-workers 1 :io-workers 2)))
@@ -415,4 +421,32 @@
          (let ((lispm-kernel::*kernel* k)
                (lispm-kernel::*extension-max-in-flight* 4))
            (is (= 1 (lispm-kernel::effective-extension-pool-cap))))
-      (lispm-kernel:stop-kernel k :timeout 2))))
+      (lispm-kernel:stop-kernel k :timeout 2)))
+  ;; 3) Literal `:timeout' chunk payload is delivered cleanly without triggering false timeout
+  (with-directory (dir)
+    (let* ((sbcl (sbcl-executable))
+           (script
+             (write-temp-extension-script
+              dir "literal-timeout.lisp"
+              "(progn
+                 (format t \"(hello :protocol 1 :extension \\\"tok\\\" :jobs (:ext-tok))~%\")
+                 (finish-output)
+                 (loop for line = (read-line *standard-input* nil nil)
+                       while line
+                       for form = (let ((*read-eval* nil)) (read-from-string line))
+                       do (cond
+                            ((eq (first form) 'quit) (return))
+                            ((and (eq (first form) 'submit) (eq (third form) :ext-tok))
+                             (format t \"(chunk ~D :timeout)~%(ok ~D 42)~%\" (second form) (second form))
+                             (finish-output)))))")))
+      (unwind-protect
+           (progn
+             (lispm-kernel:mount-extension "tok" sbcl :args (list "--script" script))
+             (with-kernel (kernel collector)
+               (lispm-kernel:handle-message kernel '(:submit 1 :ext-tok nil))
+               (let ((ms (await collector (lambda (m) (ext-find-done m 1)))))
+                 (is (find-if (lambda (m) (and (eq (first m) :chunk) (eql (second m) 1)
+                                               (eq (third m) :timeout)))
+                              ms))
+                 (is (equal '(:done 1 :success 42) (ext-find-done ms 1))))))
+        (lispm-kernel:unmount-all-extensions)))))

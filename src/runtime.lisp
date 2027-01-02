@@ -360,6 +360,8 @@ A VALUE that cannot be sent, or is too long, fails the request instead."
   (writer nil)
   (workers '() :type list)
   (io-workers 4 :type (integer 0))
+  (ext-pool-lock (sb-thread:make-mutex :name "kernel-ext-pool") :read-only t)
+  (ext-in-flight 0 :type fixnum)
   (started (get-internal-real-time) :type integer :read-only t)
   ;; Bit 0 is 1 while open; upper bits count in-flight `post-control' callers.
   (control-state 1 :type sb-ext:word)
@@ -391,7 +393,7 @@ A VALUE that cannot be sent, or is too long, fails the request instead."
 
 (declaim (ftype (function () null) checkpoint)
          (ftype (function () (or null cancel-token)) current-cancel-token)
-         (ftype (function (t &key (:deadline (or null integer))) t) emit)
+         (ftype (function (t &key (:deadline (or null integer))) (values t (member t :timeout))) emit)
          (ftype (function (function &key (:cpu-workers (integer 0))
                                     (:io-workers (integer 0))
                                     (:subworkers (integer 0))
@@ -839,8 +841,8 @@ calling thread (work-helping), without spawning per-request OS threads."
   "Send DATUM to Emacs (or the request's internal `chunk-sink') as a chunk.
 Applies byte-credit backpressure against `*outbox-limit*' when writing to
 Emacs and wakes immediately if the request's cancellation token fires.
-When DEADLINE (internal-real-time) is provided and expires while waiting
-for credit, returns `:timeout'."
+Returns `(values DATUM T)' on delivery, or `(values NIL :timeout)' when
+DEADLINE (internal-real-time) expires while waiting for credit."
   (let ((request *request*))
     (checkpoint)
     (when request
@@ -853,9 +855,9 @@ for credit, returns `:timeout'."
                                              :limit *outbox-limit*
                                              :deadline deadline)
                       :timeout)
-              (return-from emit :timeout))))
+              (return-from emit (values nil :timeout)))))
       (checkpoint))
-    datum))
+    (values datum t)))
 
 ;;;; Messages from Emacs (P_reader -> P_scheduler / P_agents channels)
 

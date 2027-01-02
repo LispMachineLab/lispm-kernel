@@ -82,8 +82,10 @@
   "Total concurrent calls currently active across all mounted extensions.")
 
 (defun effective-extension-pool-cap ()
-  "Return maximum aggregate concurrent extension calls preserving core `:io' capacity.
-Reads the actual running kernel's `:io-workers' slot rather than thread-local specials."
+  "Return maximum aggregate concurrent extension calls for the running kernel.
+For `io-workers >= 2', reserves at least half of the `:io' pool for core jobs.
+For a single-worker (`--io-workers 1') kernel, permits at most 1 extension call
+at a time (bounded by `*extension-call-timeout*')."
   (let ((io-count (if *kernel* (max 1 (kernel-io-workers *kernel*)) 4)))
     (max 1 (min *extension-max-in-flight*
                 (max 1 (floor io-count 2))))))
@@ -673,9 +675,11 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
                 (max 0 (1- (ext-call-queued-chunks call)))
                 (ext-call-queued-bytes call)
                 (max 0 (- (ext-call-queued-bytes call) octet-size))))
-        (when (eq (emit chunk :deadline deadline) :timeout)
-          (extension-error "Extension ~A timed out after ~,2Fs on ~S"
-                           (kernel-extension-name ext) *extension-call-timeout* job-kw))))))
+        (multiple-value-bind (emitted status) (emit chunk :deadline deadline)
+          (declare (ignore emitted))
+          (when (eq status :timeout)
+            (extension-error "Extension ~A timed out after ~,2Fs on ~S"
+                             (kernel-extension-name ext) *extension-call-timeout* job-kw)))))))
 
 (defun extension-call (ext job-kw input)
   "Forward JOB-KW with INPUT to mounted sidecar EXT with per-extension and aggregate pool caps."
@@ -687,14 +691,21 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
         (settled nil)
         (deadline (+ (get-internal-real-time)
                      (round (* *extension-call-timeout* internal-time-units-per-second))))
-        (pool-cap (effective-extension-pool-cap)))
+        (pool-cap (effective-extension-pool-cap))
+        (kernel *kernel*))
     (unwind-protect
          (progn
-           (sb-thread:with-mutex (*extension-pool-lock*)
-             (when (>= *extension-total-in-flight* pool-cap)
-               (extension-error "Extension pool busy (max ~D aggregate concurrent calls)" pool-cap))
-             (incf *extension-total-in-flight*)
-             (setf pool-acquired t))
+           (if kernel
+               (sb-thread:with-mutex ((kernel-ext-pool-lock kernel))
+                 (when (>= (kernel-ext-in-flight kernel) pool-cap)
+                   (extension-error "Extension pool busy (max ~D aggregate concurrent calls)" pool-cap))
+                 (incf (kernel-ext-in-flight kernel))
+                 (setf pool-acquired t))
+               (sb-thread:with-mutex (*extension-pool-lock*)
+                 (when (>= *extension-total-in-flight* pool-cap)
+                   (extension-error "Extension pool busy (max ~D aggregate concurrent calls)" pool-cap))
+                 (incf *extension-total-in-flight*)
+                 (setf pool-acquired t)))
            (sb-thread:with-mutex ((kernel-extension-state-lock ext))
              (unless (eq (kernel-extension-state ext) :running)
                (extension-error "Extension ~A is not running" (kernel-extension-name ext)))
@@ -751,9 +762,13 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
               (when submitted
                 (%enqueue-cancel-locked ext ext-id))))))
       (when pool-acquired
-        (sb-thread:with-mutex (*extension-pool-lock*)
-          (setf *extension-total-in-flight*
-                (max 0 (1- *extension-total-in-flight*))))))))
+        (if kernel
+            (sb-thread:with-mutex ((kernel-ext-pool-lock kernel))
+              (setf (kernel-ext-in-flight kernel)
+                    (max 0 (1- (kernel-ext-in-flight kernel)))))
+            (sb-thread:with-mutex (*extension-pool-lock*)
+              (setf *extension-total-in-flight*
+                    (max 0 (1- *extension-total-in-flight*)))))))))
 
 (defun mount-extension (name program &key (args '()) (handshake-timeout *extension-handshake-timeout*))
   "Spawn sidecar PROGRAM as extension NAME, validate handshake, and register its jobs.
@@ -854,24 +869,12 @@ and any job colliding with `*jobs*' (fail-closed).  Startup is transactional."
                                   (remhash (car entry) *jobs*))))))))
                     ext))))))
       (unless mounted
-        (if ext
-            (extension-retire ext :mount-failed
-                              (format nil "Extension ~A failed to start" name))
-            (let* ((proc-done (kill-process-bounded proc :grace-seconds 0.0d0))
-                   (h-done (join-other-thread-bounded handshake-thread 1.0)))
-              (if (and proc-done h-done)
-                  (when proc (ignore-errors (sb-ext:process-close proc)))
-                  (ignore-errors
-                    (sb-thread:make-thread
-                     (lambda ()
-                       (when proc (ignore-errors (sb-ext:process-wait proc)))
-                       (when (and handshake-thread (sb-thread:thread-alive-p handshake-thread))
-                         (ignore-errors (sb-thread:join-thread handshake-thread)))
-                       (when (and (or (null proc) (not (sb-ext:process-alive-p proc)))
-                                  (or (null handshake-thread)
-                                      (not (sb-thread:thread-alive-p handshake-thread))))
-                         (when proc (ignore-errors (sb-ext:process-close proc)))))
-                     :name (format nil "ext-reaper-~A" name))))))))))
+        (when (and (null ext) proc)
+          (setf ext (make-kernel-extension name program args proc in-stream out-stream '())
+                (kernel-extension-reader-thread ext) handshake-thread))
+        (when ext
+          (extension-retire ext :mount-failed
+                            (format nil "Extension ~A failed to start" name)))))))
 
 (defun unmount-extension-instance (ext)
   "Unmount and terminate a specific `kernel-extension' instance EXT.
