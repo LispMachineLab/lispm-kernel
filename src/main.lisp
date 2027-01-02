@@ -121,7 +121,7 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
                         :stream-credit *exec-stream-credit*)
           :nanoseconds (and (lispm-kernel/files:native-stat-p) t)
           :features (append '(:agent-actors :sse-decode :effect-rpc :socket-reconnect
-                              :merkle-tree :acp-proxy :prolog :kernel-extensions-v1)
+                              :merkle-tree :acp-proxy :kernel-extensions-v1)
                             (when *experimental-plan*
                               '(:experimental-plan :plan-continuations-v1)))
           :extensions extensions
