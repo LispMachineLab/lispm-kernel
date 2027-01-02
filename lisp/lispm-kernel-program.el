@@ -697,18 +697,18 @@ writes nothing and exits with 1 when the file pins these sources
 otherwise than the release has them; a file pinning other sources
 passes with a notice unless LISPM_KERNEL_PIN_STRICT is also non-empty
 and non-\"0\", in which case any version mismatch exits with 1."
-  (let ((version (or (lispm-kernel-program-source-version)
-                     (signal 'lispm-kernel-program-error '("No sources here"))))
-        (file (lispm-kernel-program--sums-file))
+  (let ((file (lispm-kernel-program--sums-file))
         (strict (let ((val (getenv "LISPM_KERNEL_PIN_STRICT")))
                   (and val (not (string-empty-p val)) (not (equal val "0"))))))
     (condition-case error
         (if (getenv "LISPM_KERNEL_PIN_CHECK")
             (lispm-kernel-program-verify-pins strict)
-          (with-temp-file file
-            (insert (lispm-kernel-program--render-pins
-                     version (lispm-kernel-program-published lispm-kernel-program-prebuilt-url version))))
-          (message "%s pins kernel-program-%s" (file-name-nondirectory file) version))
+          (let ((version (or (lispm-kernel-program-source-version)
+                             (signal 'lispm-kernel-program-error '("No sources here")))))
+            (with-temp-file file
+              (insert (lispm-kernel-program--render-pins
+                       version (lispm-kernel-program-published lispm-kernel-program-prebuilt-url version))))
+            (message "%s pins kernel-program-%s" (file-name-nondirectory file) version)))
       (error (message "%s" (error-message-string error))
              (kill-emacs 1)))
     (kill-emacs 0)))
