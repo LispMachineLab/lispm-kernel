@@ -19,18 +19,19 @@
 ;;; Process-isolated microkernel sidecar extensions:
 ;;;   - Mounted explicitly via `--extension NAME=PATH' (no ambient discovery,
 ;;;     no in-process `load'/`eval').
-;;;   - Reuses `lispm-kernel/wire' line-delimited S-exp protocol over stdio:
+;;;   - Reuses `lispm-kernel/wire' line-delimited S-exp protocol over explicit
+;;;     UTF-8 stdio pipes:
 ;;;       Extension -> Kernel: (hello :protocol 1 :extension NAME :jobs (:j1 ...))
 ;;;       Kernel -> Extension: (submit ID JOB INPUT) / (cancel ID) / (quit)
 ;;;       Extension -> Kernel: (chunk ID VAL) / (ok ID VAL) / (err ID CODE MSG) / (cancelled ID)
-;;;   - Fail-closed on protocol mismatch, partial/timed-out handshake, oversized
-;;;     or malformed responses, or job-name collision with built-in/extension jobs.
+;;;   - Fail-closed on protocol mismatch, partial/timed-out handshake (including
+;;;     stalled partial multibyte UTF-8), unterminated/oversized/malformed
+;;;     responses, unbounded keyword interning, or job-name collisions.
 ;;;   - Dedicated writer thread with count- and UTF-8-octet-bounded outbound
 ;;;     queue ensures stdin stalls never block cancellation or shutdown;
 ;;;     cancelling a still-queued submit purges it in place, while control
-;;;     messages (`cancel', `quit') bypass submit saturation; bounded response
-;;;     frame chars and per-call UTF-8 octet/chunk caps bound memory; fatal
-;;;     protocol errors retire the subprocess and unregister its jobs.
+;;;     frames (`cancel', `quit') bypass submit saturation; fatal protocol
+;;;     errors retire the subprocess and unregister its jobs transactionally.
 
 (in-package #:lispm-kernel)
 
@@ -62,6 +63,9 @@
 
 (defparameter *extension-max-queued-write-bytes* (* 4 1024 1024)
   "Maximum outbound `:submit' UTF-8 octets buffered for an extension's writer thread.")
+
+(defparameter *extension-max-new-keywords* 256
+  "Maximum newly interned `:keyword' symbols allowed over an extension's lifetime.")
 
 (defun utf8-octet-length (string)
   "Return the exact UTF-8 encoded octet length of STRING."
@@ -107,6 +111,7 @@
   (write-gate (sb-concurrency:make-gate :name "kernel-extension-write-gate" :open nil) :read-only t)
   (queued-submits 0 :type fixnum)
   (queued-submit-bytes 0 :type fixnum)
+  (interned-keywords 0 :type fixnum)
   (next-id 0 :type integer)
   (pending (make-hash-table :test 'eql) :type hash-table :read-only t)
   (alive-p t :type boolean)
@@ -134,6 +139,65 @@
        (handler-case
            (progn (message-string kw) t)
          (wire-error () nil))))
+
+(defun wire-integer-token-p (token)
+  "Return true when wire TOKEN represents an integer literal."
+  (let ((len (length token)))
+    (and (plusp len)
+         (let ((start (if (or (char= (char token 0) #\-)
+                              (char= (char token 0) #\+))
+                          1
+                          0)))
+           (and (< start len)
+                (loop for i from start below len
+                      always (digit-char-p (char token i))))))))
+
+(defun count-new-wire-keywords (line budget)
+  "Count distinct symbols in wire LINE that would newly intern in `:keyword'.
+Stops early and returns `:exceeded' if the count exceeds BUDGET.
+Runs before `read-message' so rejected frames intern zero new keywords."
+  (let ((len (length line))
+        (i 0)
+        (seen (make-hash-table :test 'equal))
+        (count 0))
+    (loop while (< i len)
+          for ch = (char line i)
+          do (cond
+               ((or (char= ch #\Space) (char= ch #\Tab)
+                    (char= ch #\Newline) (char= ch #\Return)
+                    (char= ch #\() (char= ch #\)))
+                (incf i))
+               ((char= ch #\")
+                (incf i)
+                (loop while (< i len)
+                      for c = (char line i)
+                      do (cond
+                           ((char= c #\\) (incf i 2))
+                           ((char= c #\") (incf i) (return))
+                           (t (incf i)))))
+               (t
+                (let ((start i))
+                  (loop while (and (< i len)
+                                   (let ((c (char line i)))
+                                     (not (or (char= c #\Space) (char= c #\Tab)
+                                              (char= c #\Newline) (char= c #\Return)
+                                              (char= c #\() (char= c #\)) (char= c #\")))))
+                        do (incf i))
+                  (let ((tok (subseq line start i)))
+                    (unless (or (string= tok "nil")
+                                (string= tok "t")
+                                (wire-integer-token-p tok))
+                      (let* ((raw (if (and (> (length tok) 1) (char= (char tok 0) #\:))
+                                      (subseq tok 1)
+                                      tok))
+                             (up (string-upcase raw)))
+                        (unless (or (find-symbol up :keyword)
+                                    (gethash up seen))
+                          (setf (gethash up seen) t)
+                          (incf count)
+                          (when (> count budget)
+                            (return-from count-new-wire-keywords :exceeded))))))))))
+    count))
 
 (defun parse-extension-spec (spec)
   "Parse CLI `--extension NAME=PATH' SPEC into (values NAME PATH).
@@ -173,47 +237,16 @@ Signals `extension-error' on invalid syntax, protocol mismatch, missing/mismatch
         (extension-error "Extension ~A declared duplicate :jobs" expected-name))
       (sort (copy-list unique) #'string<))))
 
-(defun read-line-with-timeout (stream timeout-seconds &optional (max-chars *extension-max-handshake-chars*))
-  "Read one newline-terminated line from STREAM within TIMEOUT-SECONDS without blocking.
-Reads character-by-character while `listen' is true so a stalled partial line
-cannot hang past TIMEOUT-SECONDS.  Returns string, `:timeout', `:too-long', or NIL (EOF)."
-  (let ((deadline (+ (get-internal-real-time)
-                     (round (* timeout-seconds internal-time-units-per-second))))
-        (buf (make-array 128 :element-type 'character :adjustable t :fill-pointer 0)))
-    (loop
-      (handler-case
-          (cond
-            ((listen stream)
-             (let ((ch (read-char stream nil :eof)))
-               (cond
-                 ((eq ch :eof)
-                  (return (if (plusp (length buf))
-                              (string-right-trim '(#\Return) (copy-seq buf))
-                              nil)))
-                 ((char= ch #\Newline)
-                  (return (string-right-trim '(#\Return) (copy-seq buf))))
-                 ((>= (length buf) max-chars)
-                  (return :too-long))
-                 (t
-                  (vector-push-extend ch buf)))))
-            ((>= (get-internal-real-time) deadline)
-             (return :timeout))
-            (t
-             (sleep 0.005)))
-        (stream-error () (return nil))))))
-
 (defun read-bounded-line (stream &optional (max-chars *extension-max-line-chars*))
   "Read one newline-terminated line from STREAM capped at MAX-CHARS characters.
-Returns string, `:too-long', or NIL on EOF/stream-error."
+Returns string, `:too-long', `:unterminated' (non-empty data before EOF), or NIL (clean EOF)."
   (let ((buf (make-array 128 :element-type 'character :adjustable t :fill-pointer 0)))
     (handler-case
         (loop
           (let ((ch (read-char stream nil :eof)))
             (cond
               ((eq ch :eof)
-               (return (if (plusp (length buf))
-                           (string-right-trim '(#\Return) (copy-seq buf))
-                           nil)))
+               (return (if (plusp (length buf)) :unterminated nil)))
               ((char= ch #\Newline)
                (return (string-right-trim '(#\Return) (copy-seq buf))))
               ((>= (length buf) max-chars)
@@ -221,6 +254,23 @@ Returns string, `:too-long', or NIL on EOF/stream-error."
               (t
                (vector-push-extend ch buf)))))
       (stream-error () nil))))
+
+(defun read-handshake-with-timeout (stream name timeout-seconds
+                                    &optional (max-chars *extension-max-handshake-chars*))
+  "Read one newline-terminated handshake line from STREAM under a hard wall-clock deadline.
+Uses a supervised reader thread so stalled partial multibyte UTF-8 sequences cannot
+block past TIMEOUT-SECONDS.  Returns `(values RESULT THREAD)'."
+  (let* ((gate (sb-concurrency:make-gate :name "ext-handshake" :open nil))
+         (result :timeout)
+         (thr (sb-thread:make-thread
+               (lambda ()
+                 (unwind-protect
+                      (setf result (read-bounded-line stream max-chars))
+                   (sb-concurrency:open-gate gate)))
+               :name (format nil "ext-handshake-~A" name))))
+    (if (sb-concurrency:wait-on-gate gate :timeout timeout-seconds)
+        (values result thr)
+        (values :timeout thr))))
 
 (defun terminate-extension-process (proc in-stream out-stream &key (grace-seconds 0.15d0))
   "Kill and reap sidecar process PROC and close its stdio streams without blocking on stdin."
@@ -417,7 +467,14 @@ Control cancellations bypass `:submit' queue saturation so they are never silent
 
 (defun extension-handle-line (ext line)
   "Dispatch one wire response LINE from EXT.
+Enforces `*extension-max-new-keywords*' before calling `read-message'.
 Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
+  (let* ((remaining (max 0 (- *extension-max-new-keywords*
+                              (kernel-extension-interned-keywords ext))))
+         (new-kws (count-new-wire-keywords line remaining)))
+    (when (eq new-kws :exceeded)
+      (return-from extension-handle-line nil))
+    (incf (kernel-extension-interned-keywords ext) new-kws))
   (let ((datum (handler-case (read-message line)
                  (error () :parse-error)))
         (line-octets (utf8-octet-length line)))
@@ -479,7 +536,7 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
         t))))
 
 (defun extension-reader-loop (ext)
-  "Dedicated reader thread pumping bounded response lines from EXT's stdout."
+  "Dedicated reader thread pumping bounded newline-terminated frames from EXT's stdout."
   (let ((out (kernel-extension-out-stream ext))
         (fail-code :extension-exited)
         (fail-msg (format nil "Extension ~A exited unexpectedly" (kernel-extension-name ext))))
@@ -494,9 +551,14 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
                                                 (kernel-extension-name ext)
                                                 *extension-max-line-chars*))
                          (return))
+                        ((eq line :unterminated)
+                         (setf fail-code :protocol-error
+                               fail-msg (format nil "Extension ~A sent unterminated response frame"
+                                                (kernel-extension-name ext)))
+                         (return))
                         ((not (extension-handle-line ext line))
                          (setf fail-code :protocol-error
-                               fail-msg (format nil "Extension ~A sent malformed wire response"
+                               fail-msg (format nil "Extension ~A sent malformed or over-budget wire response"
                                                 (kernel-extension-name ext)))
                          (return))))
            (error () nil))
@@ -539,9 +601,10 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
                (cond
                  (term
                   (setf settled t)
+                  ;; Drain any chunks published before the terminal frame across all terminal outcomes.
+                  (extension-drain-chunks ext call)
                   (ecase (first term)
                     (:ok
-                     (extension-drain-chunks ext call)
                      (return (second term)))
                     (:error
                      (extension-error "Extension ~A (~A): ~A"
@@ -574,8 +637,8 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
 
 (defun mount-extension (name program &key (args '()) (handshake-timeout *extension-handshake-timeout*))
   "Spawn sidecar PROGRAM as extension NAME, validate handshake, and register its jobs.
-Rejects duplicate extension names, stalled partial handshakes, and any job
-colliding with `*jobs*' (fail-closed)."
+Rejects duplicate extension names, stalled partial/multibyte handshakes, and any
+job colliding with `*jobs*' (fail-closed).  Startup is transactional."
   (unless (valid-extension-name-p name)
     (extension-error "Invalid extension name: ~S" name))
   (unless (and (stringp program) (plusp (length program)))
@@ -586,6 +649,8 @@ colliding with `*jobs*' (fail-closed)."
   (let ((proc nil)
         (in-stream nil)
         (out-stream nil)
+        (handshake-thread nil)
+        (ext nil)
         (mounted nil))
     (unwind-protect
          (progn
@@ -595,51 +660,71 @@ colliding with `*jobs*' (fail-closed)."
                                               :output :stream
                                               :error nil
                                               :wait nil
-                                              :search t))
+                                              :search t
+                                              :external-format '(:utf-8 :newline :lf
+                                                                 :replacement #\REPLACEMENT_CHARACTER)))
              (error (err)
                (extension-error "Failed to spawn extension ~A (~A): ~A" name program err)))
            (setf in-stream (sb-ext:process-input proc)
                  out-stream (sb-ext:process-output proc))
-           (let ((hello-line (read-line-with-timeout out-stream handshake-timeout)))
+           (multiple-value-bind (hello-line h-thr)
+               (read-handshake-with-timeout out-stream name handshake-timeout)
+             (setf handshake-thread h-thr)
              (cond
                ((eq hello-line :timeout)
                 (extension-error "Extension ~A timed out waiting for handshake" name))
                ((eq hello-line :too-long)
                 (extension-error "Extension ~A handshake exceeded max length" name))
+               ((eq hello-line :unterminated)
+                (extension-error "Extension ~A closed stdout with unterminated handshake" name))
                ((null hello-line)
                 (extension-error "Extension ~A closed stdout before handshake" name))
                (t
-                (let* ((datum (handler-case (read-message hello-line)
-                                (error (err)
-                                  (extension-error "Extension ~A sent unparseable handshake: ~A"
-                                                   name err))))
-                       (jobs (validate-extension-hello name datum))
-                       (ext (make-kernel-extension name program args proc in-stream out-stream jobs)))
-                  (sb-thread:with-mutex (*extensions-lock*)
-                    (when (gethash name *extensions*)
-                      (extension-error "Extension ~A is already mounted" name))
-                    (dolist (job-kw jobs)
-                      (when (gethash job-kw *jobs*)
-                        (extension-error "Extension ~A job ~S collides with existing kernel job"
-                                         name job-kw)))
-                    (setf (gethash name *extensions*) ext)
-                    (dolist (job-kw jobs)
-                      (let ((kw job-kw))
-                        (setf (gethash kw *jobs*)
-                              (make-job kw :io (lambda (input)
-                                                 (extension-call ext kw input)))))))
-                  (setf (kernel-extension-writer-thread ext)
-                        (sb-thread:make-thread
-                         (lambda () (extension-writer-loop ext))
-                         :name (format nil "ext-writer-~A" name)))
-                  (setf (kernel-extension-reader-thread ext)
-                        (sb-thread:make-thread
-                         (lambda () (extension-reader-loop ext))
-                         :name (format nil "ext-reader-~A" name)))
-                  (setf mounted ext)
-                  ext)))))
+                (let ((new-kws (count-new-wire-keywords hello-line *extension-max-new-keywords*)))
+                  (when (eq new-kws :exceeded)
+                    (extension-error "Extension ~A handshake exceeded keyword budget" name))
+                  (let* ((datum (handler-case (read-message hello-line)
+                                  (error (err)
+                                    (extension-error "Extension ~A sent unparseable handshake: ~A"
+                                                     name err))))
+                         (jobs (validate-extension-hello name datum)))
+                    (setf ext (make-kernel-extension name program args proc in-stream out-stream jobs)
+                          (kernel-extension-interned-keywords ext) new-kws)
+                    (sb-thread:with-mutex (*extensions-lock*)
+                      (when (gethash name *extensions*)
+                        (extension-error "Extension ~A is already mounted" name))
+                      (dolist (job-kw jobs)
+                        (when (gethash job-kw *jobs*)
+                          (extension-error "Extension ~A job ~S collides with existing kernel job"
+                                           name job-kw)))
+                      (setf (gethash name *extensions*) ext)
+                      (dolist (job-kw jobs)
+                        (let ((kw job-kw))
+                          (setf (gethash kw *jobs*)
+                                (make-job kw :io (lambda (input)
+                                                   (extension-call ext kw input)))))))
+                    (setf (kernel-extension-writer-thread ext)
+                          (sb-thread:make-thread
+                           (lambda () (extension-writer-loop ext))
+                           :name (format nil "ext-writer-~A" name)))
+                    (setf (kernel-extension-reader-thread ext)
+                          (sb-thread:make-thread
+                           (lambda () (extension-reader-loop ext))
+                           :name (format nil "ext-reader-~A" name)))
+                    (setf mounted ext)
+                    ext))))))
       (unless mounted
-        (terminate-extension-process proc in-stream out-stream :grace-seconds 0.0d0)))))
+        (if ext
+            (progn
+              (extension-retire ext :mount-failed
+                                (format nil "Extension ~A failed to start" name))
+              (dolist (thr (list (kernel-extension-writer-thread ext)
+                                 (kernel-extension-reader-thread ext)))
+                (when (and thr (sb-thread:thread-alive-p thr))
+                  (ignore-errors (sb-thread:join-thread thr :timeout 1)))))
+            (terminate-extension-process proc in-stream out-stream :grace-seconds 0.0d0))
+        (when (and handshake-thread (sb-thread:thread-alive-p handshake-thread))
+          (ignore-errors (sb-thread:join-thread handshake-thread :timeout 1)))))))
 
 (defun unmount-extension (name)
   "Unmount and terminate extension NAME, removing its registered jobs from `*jobs*'."

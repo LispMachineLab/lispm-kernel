@@ -128,7 +128,7 @@ sends (clear-caches).")
   (class :cpu :type (member :cpu :io :reactor) :read-only t)
   (function #'identity :type function :read-only t))
 
-(defvar *jobs* (make-hash-table :test 'eq)
+(defvar *jobs* (make-hash-table :test 'eq :synchronized t)
   "The jobs Emacs may ask for, by name.")
 
 (defmacro define-job ((name &key (class :cpu)) (input) &body body)

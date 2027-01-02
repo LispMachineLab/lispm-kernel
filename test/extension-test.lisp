@@ -239,3 +239,91 @@
                             (is (< elapsed 1.5d0))))))
                  (setf lispm-kernel::*extension-max-queued-write-bytes* saved-write-cap))))
         (lispm-kernel:unmount-all-extensions)))))
+
+(deftest extension-utf8-partial-handshake-unterminated-and-keyword-budget ()
+  "Partial UTF-8 handshake times out promptly; unterminated frames and keyword floods fail closed; UTF-8 round-trips."
+  (with-directory (dir)
+    (let* ((sbcl (sbcl-executable))
+           (partial-utf8-script
+             (write-temp-extension-script
+              dir "partial-utf8.lisp"
+              "(progn
+                 (let ((raw (sb-sys:make-fd-stream (sb-sys:fd-stream-fd *standard-output*)
+                                                   :output t :element-type '(unsigned-byte 8)
+                                                   :buffering :none :auto-close nil)))
+                   (write-byte #xE2 raw)
+                   (finish-output raw))
+                 (sleep 5))"))
+           (unterminated-script
+             (write-temp-extension-script
+              dir "unterminated-ext.lisp"
+              "(progn
+                 (format t \"(hello :protocol 1 :extension \\\"unterm\\\" :jobs (:ext-unterm))~%\")
+                 (finish-output)
+                 (when (read-line *standard-input* nil nil)
+                   (write-string \"(ok 1 42)\" *standard-output*)
+                   (finish-output)))"))
+           (utf8-and-kw-script
+             (write-temp-extension-script
+              dir "utf8-kw-ext.lisp"
+              "(progn
+                 (format t \"(hello :protocol 1 :extension \\\"uk\\\" :jobs (:ext-echo-u8 :ext-kw-flood))~%\")
+                 (finish-output)
+                 (loop for line = (read-line *standard-input* nil nil)
+                       while line
+                       for form = (let ((*read-eval* nil)) (read-from-string line))
+                       do (cond
+                            ((eq (first form) 'quit) (return))
+                            ((and (eq (first form) 'submit) (eq (third form) :ext-echo-u8))
+                             (format t \"(ok ~D ~S)~%\" (second form) (fourth form))
+                             (finish-output))
+                            ((and (eq (first form) 'submit) (eq (third form) :ext-kw-flood))
+                             (format t \"(ok ~D (:ext-flood-k1 :ext-flood-k2 :ext-flood-k3 :ext-flood-k4 :ext-flood-k5))~%\"
+                                     (second form))
+                             (finish-output)))))")))
+      (unwind-protect
+           (progn
+             ;; 1) Partial multibyte UTF-8 handshake byte must time out promptly
+             (let ((t0 (get-internal-real-time))
+                   (err-msg nil))
+               (handler-case
+                   (lispm-kernel:mount-extension
+                    "utf8stall" sbcl :args (list "--script" partial-utf8-script)
+                    :handshake-timeout 0.15d0)
+                 (lispm-kernel:extension-error (err)
+                   (setf err-msg (princ-to-string err))))
+               (let ((elapsed (/ (- (get-internal-real-time) t0)
+                                 (float internal-time-units-per-second 1.0d0))))
+                 (is (and err-msg (search "timed out" err-msg)))
+                 (is (< elapsed 1.5d0))))
+             ;; 2) Unterminated response frame before EOF fails closed as PROTOCOL-ERROR
+             (lispm-kernel:mount-extension
+              "unterm" sbcl :args (list "--script" unterminated-script))
+             (with-kernel (kernel collector)
+               (lispm-kernel:handle-message kernel '(:submit 1 :ext-unterm nil))
+               (let* ((ms (await collector (lambda (m) (ext-find-done m 1))))
+                      (done (ext-find-done ms 1)))
+                 (is (eq :failed (third done)))
+                 (is (search "PROTOCOL-ERROR" (fourth done)))))
+             (loop repeat 50 while (lispm-kernel:list-mounted-extensions) do (sleep 0.02))
+             (is (null (lispm-kernel:list-mounted-extensions)))
+             ;; 3) Explicit UTF-8 transport round-trip + bounded keyword interning
+             (let ((saved-kw-cap lispm-kernel::*extension-max-new-keywords*))
+               (unwind-protect
+                    (progn
+                      (setf lispm-kernel::*extension-max-new-keywords* 3)
+                      (lispm-kernel:mount-extension
+                       "uk" sbcl :args (list "--script" utf8-and-kw-script))
+                      (with-kernel (kernel collector)
+                        (let ((sample "你好-λ-🚀"))
+                          (lispm-kernel:handle-message kernel (list :submit 2 :ext-echo-u8 sample))
+                          (let ((ms (await collector (lambda (m) (ext-find-done m 2)))))
+                            (is (equal (list :done 2 :success sample) (ext-find-done ms 2)))))
+                        (lispm-kernel:handle-message kernel '(:submit 3 :ext-kw-flood nil))
+                        (let* ((ms3 (await collector (lambda (m) (ext-find-done m 3))))
+                               (done3 (ext-find-done ms3 3)))
+                          (is (eq :failed (third done3)))
+                          (is (search "PROTOCOL-ERROR" (fourth done3)))
+                          (is (null (find-symbol "EXT-FLOOD-K5" :keyword))))))
+                 (setf lispm-kernel::*extension-max-new-keywords* saved-kw-cap))))
+        (lispm-kernel:unmount-all-extensions)))))
