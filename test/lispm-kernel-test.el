@@ -394,19 +394,27 @@ as the session's :parent; a parent that is no id is none."
 
 (ert-deftest lispm-kernel-extensions-arg-validation ()
   (should (null (lispm-kernel--extension-args nil)))
-  (should (equal (lispm-kernel--extension-args
-                  '((heuristic . "lispm-heuristic-ext")
-                    ("my_ext-1" . "/tmp/my-ext")))
-                 '("--extension" "heuristic=lispm-heuristic-ext"
-                   "--extension" "my_ext-1=/tmp/my-ext")))
-  (let ((args (lispm-kernel--extension-args '(("tilde" . "~/bin/my-ext")))))
-    (should (equal (car args) "--extension"))
-    (should (equal (cadr args) (format "tilde=%s" (expand-file-name "~/bin/my-ext")))))
+  (let ((abs-path (expand-file-name "my-ext" temporary-file-directory)))
+    (should (equal (lispm-kernel--extension-args
+                    `((heuristic . "lispm-heuristic-ext")
+                      ("my_ext-1" . ,abs-path)))
+                   (list "--extension" "heuristic=lispm-heuristic-ext"
+                         "--extension" (format "my_ext-1=%s" abs-path)))))
+  ;; Relative and tilde paths resolve deterministically against ~/, not current buffer dir
+  (let ((default-directory temporary-file-directory))
+    (should (equal (lispm-kernel--extension-args '(("rel" . "./bin/my-ext")
+                                                   ("tilde" . "~/bin/my-ext")))
+                   (list "--extension" (format "rel=%s" (expand-file-name "./bin/my-ext" "~/"))
+                         "--extension" (format "tilde=%s" (expand-file-name "~/bin/my-ext" "~/"))))))
   (should-error (lispm-kernel--extension-args "not-an-alist") :type 'lispm-kernel-state-error)
+  (should-error (lispm-kernel--extension-args (cons (cons "demo" "/bin/demo") 7))
+                :type 'lispm-kernel-state-error)
   (should-error (lispm-kernel--extension-args '(("bad name" . "/bin/true"))) :type 'lispm-kernel-state-error)
   (should-error (lispm-kernel--extension-args '((:kw . "/bin/true"))) :type 'lispm-kernel-state-error)
   (should-error (lispm-kernel--extension-args '((dup . "/a") ("dup" . "/b"))) :type 'lispm-kernel-state-error)
-  (should-error (lispm-kernel--extension-args '((empty . ""))) :type 'lispm-kernel-state-error))
+  (should-error (lispm-kernel--extension-args '((empty . ""))) :type 'lispm-kernel-state-error)
+  (should-error (lispm-kernel--extension-args '(("remote" . "/ssh:host:/usr/bin/ext")))
+                :type 'lispm-kernel-state-error))
 
 (ert-deftest lispm-kernel-extensions-mount-and-call ()
   (skip-unless (and (not (eq system-type 'windows-nt))

@@ -780,12 +780,15 @@ timer does.  It calls `lispm-kernel-dispatch' later, with
 
 (defun lispm-kernel--extension-args (extensions)
   "Validate EXTENSIONS alist and return `--extension NAME=PATH' CLI arguments.
-Signals `lispm-kernel-state-error' on malformed entries, invalid names,
-duplicate extension names, or empty paths."
-  (unless (listp extensions)
+Signals `lispm-kernel-state-error' on malformed or improper lists, invalid
+names, duplicate extension names, remote TRAMP paths, or empty paths.
+Relative paths resolve deterministically against `~/' (independent of the
+invoking buffer's `default-directory'); bare command names pass through."
+  (unless (proper-list-p extensions)
     (signal 'lispm-kernel-state-error
-            (list (format "Invalid lispm-kernel-extensions (expected alist): %S" extensions))))
+            (list (format "Invalid lispm-kernel-extensions (expected proper alist): %S" extensions))))
   (let ((seen (make-hash-table :test #'equal))
+        (base-dir (expand-file-name "~/"))
         (args nil))
     (dolist (entry extensions (nreverse args))
       (unless (consp entry)
@@ -809,10 +812,14 @@ duplicate extension names, or empty paths."
         (unless (and (stringp raw-path) (not (string-empty-p raw-path)))
           (signal 'lispm-kernel-state-error
                   (list (format "Invalid extension path for %s: %S" name raw-path))))
+        (when (file-remote-p raw-path)
+          (signal 'lispm-kernel-state-error
+                  (list (format "Remote TRAMP extension path is not allowed for local kernel %s: %s"
+                                name raw-path))))
         (puthash name t seen)
         (let ((resolved (if (or (file-name-directory raw-path)
                                 (string-prefix-p "~" raw-path))
-                            (expand-file-name raw-path)
+                            (expand-file-name raw-path base-dir)
                           raw-path)))
           (push "--extension" args)
           (push (format "%s=%s" name resolved) args))))))
