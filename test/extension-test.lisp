@@ -338,3 +338,64 @@
                           (is (null (find-symbol (format nil "~A5" kw-prefix) :keyword))))))
                  (setf lispm-kernel::*extension-max-new-keywords* saved-kw-cap))))
         (lispm-kernel:unmount-all-extensions)))))
+
+(deftest extension-concurrency-cap-call-timeout-and-malformed-err ()
+  "Enforces per-extension in-flight cap, call timeout, and strict response validation."
+  (with-directory (dir)
+    (let* ((sbcl (sbcl-executable))
+           (script
+             (write-temp-extension-script
+              dir "policy-ext.lisp"
+              "(progn
+                 (format t \"(hello :protocol 1 :extension \\\"pol\\\" :jobs (:ext-hold :ext-bad-err))~%\")
+                 (finish-output)
+                 (loop for line = (read-line *standard-input* nil nil)
+                       while line
+                       for form = (let ((*read-eval* nil)) (read-from-string line))
+                       do (cond
+                            ((eq (first form) 'quit) (return))
+                            ((and (eq (first form) 'submit) (eq (third form) :ext-hold))
+                             (format t \"(chunk ~D :holding)~%\" (second form))
+                             (finish-output))
+                            ((and (eq (first form) 'submit) (eq (third form) :ext-bad-err))
+                             (format t \"(err ~D 123 456)~%\" (second form))
+                             (finish-output)))))"))
+           (saved-cap lispm-kernel::*extension-max-in-flight*)
+           (saved-timeout lispm-kernel::*extension-call-timeout*))
+      (unwind-protect
+           (progn
+             ;; 1) Concurrency cap (max 1) rejects second concurrent call immediately;
+             ;;    first call times out cleanly under *extension-call-timeout*.
+             (setf lispm-kernel::*extension-max-in-flight* 1
+                   lispm-kernel::*extension-call-timeout* 0.35d0)
+             (let ((ext (lispm-kernel:mount-extension
+                         "pol" sbcl :args (list "--script" script))))
+               (with-kernel (kernel collector)
+                 (lispm-kernel:handle-message kernel '(:submit 1 :ext-hold nil))
+                 (await collector (lambda (ms)
+                                    (find-if (lambda (m) (and (eq (first m) :chunk) (eql (second m) 1)))
+                                             ms)))
+                 ;; Second concurrent call must fail immediately with busy error
+                 (lispm-kernel:handle-message kernel '(:submit 2 :ext-hold nil))
+                 (let* ((ms2 (await collector (lambda (m) (ext-find-done m 2))))
+                        (done2 (ext-find-done ms2 2)))
+                   (is (eq :failed (third done2)))
+                   (is (search "busy" (fourth done2))))
+                 ;; First call must time out rather than occupying :io worker forever
+                 (let* ((ms1 (await collector (lambda (m) (ext-find-done m 1))))
+                        (done1 (ext-find-done ms1 1)))
+                   (is (eq :failed (third done1)))
+                   (is (search "timed out" (fourth done1))))
+                 ;; 2) Malformed (err ID 123 456) fails closed as PROTOCOL-ERROR and retires ext
+                 (lispm-kernel:handle-message kernel '(:submit 3 :ext-bad-err nil))
+                 (let* ((ms3 (await collector (lambda (m) (ext-find-done m 3))))
+                        (done3 (ext-find-done ms3 3)))
+                   (is (eq :failed (third done3)))
+                   (is (search "PROTOCOL-ERROR" (fourth done3)))))
+               (is (sb-concurrency:wait-on-gate (lispm-kernel::kernel-extension-done-gate ext)
+                                                :timeout 2.0))
+               (is (not (sb-thread:thread-alive-p (lispm-kernel::kernel-extension-writer-thread ext))))
+               (is (not (sb-thread:thread-alive-p (lispm-kernel::kernel-extension-reader-thread ext))))))
+        (setf lispm-kernel::*extension-max-in-flight* saved-cap
+              lispm-kernel::*extension-call-timeout* saved-timeout)
+        (lispm-kernel:unmount-all-extensions)))))

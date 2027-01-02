@@ -19,19 +19,20 @@
 ;;; Process-isolated microkernel sidecar extensions:
 ;;;   - Mounted explicitly via `--extension NAME=PATH' (no ambient discovery,
 ;;;     no in-process `load'/`eval').
-;;;   - Reuses `lispm-kernel/wire' line-delimited S-exp protocol over explicit
+;;;   - Reuses `lispm-kernel/wire' line-delimited S-exp protocol over strict
 ;;;     UTF-8 stdio pipes:
 ;;;       Extension -> Kernel: (hello :protocol 1 :extension NAME :jobs (:j1 ...))
 ;;;       Kernel -> Extension: (submit ID JOB INPUT) / (cancel ID) / (quit)
 ;;;       Extension -> Kernel: (chunk ID VAL) / (ok ID VAL) / (err ID CODE MSG) / (cancelled ID)
 ;;;   - Fail-closed on protocol mismatch, partial/timed-out handshake (including
-;;;     stalled partial multibyte UTF-8), unterminated/oversized/malformed
-;;;     responses, unbounded keyword interning, or job-name collisions.
-;;;   - Dedicated writer thread with count- and UTF-8-octet-bounded outbound
-;;;     queue ensures stdin stalls never block cancellation or shutdown;
-;;;     cancelling a still-queued submit purges it in place, while control
-;;;     frames (`cancel', `quit') bypass submit saturation; fatal protocol
-;;;     errors retire the subprocess and unregister its jobs transactionally.
+;;;     stalled partial multibyte UTF-8), invalid UTF-8, unterminated/oversized/
+;;;     unserializable/malformed responses, unbounded keyword interning, or
+;;;     job-name collisions.
+;;;   - Bounded `:io` pool isolation via `*extension-max-in-flight*' and
+;;;     `*extension-call-timeout*`; bounded process termination with async
+;;;     fallback reaping; explicit stream ownership (streams closed only after
+;;;     owning threads exit); atomic `:running -> :retiring -> :terminated`
+;;;     lifecycle with observable completion gate.
 
 (in-package #:lispm-kernel)
 
@@ -46,11 +47,17 @@
 (defparameter *extension-handshake-timeout* 5.0d0
   "Maximum seconds to wait for an extension's initial `(hello ...)' line.")
 
+(defparameter *extension-call-timeout* 60.0d0
+  "Maximum seconds an individual extension call may occupy a kernel `:io' worker.")
+
+(defparameter *extension-max-in-flight* 2
+  "Maximum concurrent in-flight calls permitted per extension (protects shared `:io' pool).")
+
 (defparameter *extension-max-handshake-chars* 65536
-  "Maximum characters accepted in an extension's handshake line.")
+  "Maximum logical characters accepted in an extension's handshake line.")
 
 (defparameter *extension-max-line-chars* (* 1024 1024)
-  "Maximum characters accepted in any single response line from an extension.")
+  "Maximum logical characters accepted in any single response line from an extension.")
 
 (defparameter *extension-max-queued-chunks* 4096
   "Maximum undrained chunks buffered per in-flight extension call.")
@@ -102,8 +109,10 @@
   (in-stream nil :read-only t)
   (out-stream nil :read-only t)
   (jobs '() :type list :read-only t)
-  ;; Lock hierarchy: `*extensions-lock*' may be taken before `state-lock', never reverse.
-  ;; No blocking I/O is ever performed while holding `state-lock'.
+  ;; Owned `(JOB-KW . JOB-STRUCT)' pairs registered in `*jobs*' for safe ownership-checked removal.
+  (job-entries '() :type list)
+  ;; Lock hierarchy: `*jobs-lock*' may be taken before `state-lock', never reverse.
+  ;; No blocking I/O is ever performed while holding either lock.
   (state-lock (sb-thread:make-mutex :name "kernel-extension-state") :read-only t)
   ;; FIFO outbound queue protected by `state-lock' (head/tail cons pointers).
   (write-head nil :type list)
@@ -111,19 +120,19 @@
   (write-gate (sb-concurrency:make-gate :name "kernel-extension-write-gate" :open nil) :read-only t)
   (queued-submits 0 :type fixnum)
   (queued-submit-bytes 0 :type fixnum)
+  (in-flight 0 :type fixnum)
   (interned-keywords 0 :type fixnum)
   (next-id 0 :type integer)
   (pending (make-hash-table :test 'eql) :type hash-table :read-only t)
-  (alive-p t :type boolean)
-  (terminated-p nil :type boolean)
+  ;; Lifecycle state machine: `:running' -> `:retiring' -> `:terminated'.
+  (state :running :type (member :running :retiring :terminated))
+  (retire-owner nil :type boolean)
+  (done-gate (sb-concurrency:make-gate :name "kernel-extension-done" :open nil) :read-only t)
   (reader-thread nil)
   (writer-thread nil))
 
-(defvar *extensions-lock* (sb-thread:make-mutex :name "kernel-extensions")
-  "Mutex protecting the global `*extensions*' registry, `*jobs*' mutations, and snapshots.")
-
 (defvar *extensions* (make-hash-table :test 'equal)
-  "Mounted sidecar extensions keyed by extension name string.")
+  "Mounted sidecar extensions keyed by extension name string (protected by `*jobs-lock*').")
 
 (defun valid-extension-name-p (name)
   "Return true when NAME is a non-empty safe extension identifier."
@@ -133,19 +142,31 @@
                 (or (alphanumericp ch) (char= ch #\-) (char= ch #\_)))
               name)))
 
+(defun wire-serializable-p (datum)
+  "Return true when DATUM can be losslessly serialized by `lispm-kernel/wire:message-string'."
+  (handler-case
+      (progn (message-string datum) t)
+    (wire-error () nil)))
+
 (defun wire-serializable-keyword-p (kw)
   "Return true when KW is a keyword that `lispm-kernel/wire:message-string' accepts."
-  (and (keywordp kw)
-       (handler-case
-           (progn (message-string kw) t)
-         (wire-error () nil))))
+  (and (keywordp kw) (wire-serializable-p kw)))
 
 (defun read-extension-message (line remaining-budget)
   "Parse wire LINE using `lispm-kernel/wire:read-message' under REMAINING-BUDGET new keywords.
-Returns `(values DATUM USED-KEYWORDS)' or signals `wire-error'."
-  (let ((lispm-kernel/wire:*new-keyword-budget* (cons (max 0 remaining-budget) 0)))
-    (values (read-message line)
-            (cdr lispm-kernel/wire:*new-keyword-budget*))))
+Returns `(values DATUM USED-KEYWORDS OK-P)', preserving USED-KEYWORDS even when parsing fails."
+  (let* ((budget-box (cons (max 0 remaining-budget) 0))
+         (lispm-kernel/wire:*new-keyword-budget* budget-box)
+         (datum nil)
+         (ok nil))
+    (unwind-protect
+         (handler-case
+             (progn
+               (setf datum (read-message line)
+                     ok t))
+           (error () (setf ok nil)))
+      nil)
+    (values datum (cdr budget-box) ok)))
 
 (defun parse-extension-spec (spec)
   "Parse CLI `--extension NAME=PATH' SPEC into (values NAME PATH).
@@ -185,9 +206,18 @@ Signals `extension-error' on invalid syntax, protocol mismatch, missing/mismatch
         (extension-error "Extension ~A declared duplicate :jobs" expected-name))
       (sort (copy-list unique) #'string<))))
 
+(defun strip-single-trailing-cr (string)
+  "Remove at most one trailing `#\\Return' from STRING (normalizing CRLF without over-stripping)."
+  (let ((len (length string)))
+    (if (and (plusp len) (char= (char string (1- len)) #\Return))
+        (subseq string 0 (1- len))
+        string)))
+
 (defun read-bounded-line (stream &optional (max-chars *extension-max-line-chars*))
-  "Read one newline-terminated line from STREAM capped at MAX-CHARS characters.
-Returns string, `:too-long', `:unterminated' (non-empty data before EOF), or NIL (clean EOF)."
+  "Read one newline-terminated line from STREAM capped at MAX-CHARS logical characters.
+Allows one optional `#\\Return' immediately before `#\\Newline' without charging it
+against MAX-CHARS.  Returns string, `:too-long', `:unterminated', `:encoding-error',
+or NIL (clean EOF)."
   (let ((buf (make-array 128 :element-type 'character :adjustable t :fill-pointer 0)))
     (handler-case
         (loop
@@ -196,11 +226,14 @@ Returns string, `:too-long', `:unterminated' (non-empty data before EOF), or NIL
               ((eq ch :eof)
                (return (if (plusp (length buf)) :unterminated nil)))
               ((char= ch #\Newline)
-               (return (string-right-trim '(#\Return) (copy-seq buf))))
-              ((>= (length buf) max-chars)
+               (let ((line (strip-single-trailing-cr (copy-seq buf))))
+                 (return (if (> (length line) max-chars) :too-long line))))
+              ;; Allow up to (1+ max-chars) buffered chars so a trailing #\Return before #\Newline fits.
+              ((>= (length buf) (1+ max-chars))
                (return :too-long))
               (t
                (vector-push-extend ch buf)))))
+      (sb-int:stream-decoding-error () :encoding-error)
       (stream-error () nil))))
 
 (defun read-handshake-with-timeout (stream name timeout-seconds
@@ -220,26 +253,56 @@ block past TIMEOUT-SECONDS.  Returns `(values RESULT THREAD)'."
         (values result thr)
         (values :timeout thr))))
 
-(defun terminate-extension-process (proc in-stream out-stream &key (grace-seconds 0.15d0))
-  "Kill and reap sidecar process PROC and close its stdio streams without blocking on stdin."
-  (when proc
-    (let ((deadline (+ (get-internal-real-time)
-                       (round (* grace-seconds internal-time-units-per-second)))))
-      (loop while (and (sb-ext:process-alive-p proc)
-                       (< (get-internal-real-time) deadline))
-            do (sleep 0.01)))
-    (when (sb-ext:process-alive-p proc)
-      (ignore-errors (sb-ext:process-kill proc 15))
-      (sleep 0.05))
-    (when (sb-ext:process-alive-p proc)
-      (ignore-errors (sb-ext:process-kill proc 9))))
-  (when in-stream
-    (ignore-errors (close in-stream :abort t)))
-  (when out-stream
-    (ignore-errors (close out-stream :abort t)))
-  (when proc
-    (ignore-errors (sb-ext:process-wait proc))
-    (ignore-errors (sb-ext:process-close proc))))
+(defun wait-process-exit-bounded (proc timeout-seconds)
+  "Poll `sb-ext:process-alive-p' for PROC up to TIMEOUT-SECONDS.
+Returns T if PROC has exited, NIL if still alive at deadline."
+  (let ((deadline (+ (get-internal-real-time)
+                     (round (* timeout-seconds internal-time-units-per-second)))))
+    (loop
+      (unless (sb-ext:process-alive-p proc)
+        (return t))
+      (when (>= (get-internal-real-time) deadline)
+        (return nil))
+      (sleep 0.01))))
+
+(defun kill-and-reap-process-bounded (proc &key (grace-seconds 0.15d0))
+  "Terminate PROC with strictly bounded synchronous waiting (never blocks in unbounded `process-wait').
+Does NOT close stdio streams (stream ownership belongs to worker threads).
+Returns T if PROC exited and was reaped synchronously, or NIL if delegated to an async reaper."
+  (unless proc
+    (return-from kill-and-reap-process-bounded t))
+  (when (plusp grace-seconds)
+    (wait-process-exit-bounded proc grace-seconds))
+  (when (sb-ext:process-alive-p proc)
+    (ignore-errors (sb-ext:process-kill proc 15))
+    (wait-process-exit-bounded proc 0.10d0))
+  (when (sb-ext:process-alive-p proc)
+    (ignore-errors (sb-ext:process-kill proc 9))
+    (wait-process-exit-bounded proc 0.20d0))
+  (cond
+    ((not (sb-ext:process-alive-p proc))
+     (ignore-errors (sb-ext:process-close proc))
+     t)
+    (t
+     ;; Bounded fallback: reap asynchronously so kernel shutdown cannot hang indefinitely.
+     (ignore-errors
+       (sb-thread:make-thread
+        (lambda ()
+          (ignore-errors (sb-ext:process-wait proc))
+          (ignore-errors (sb-ext:process-close proc)))
+        :name "ext-reaper"))
+     nil)))
+
+(defun join-thread-bounded (thr timeout-seconds)
+  "Join THR if alive (and not the current thread) up to TIMEOUT-SECONDS.
+Returns T when THR is stopped (or nil), NIL if still alive at deadline."
+  (cond
+    ((null thr) t)
+    ((eq thr sb-thread:*current-thread*) t)
+    ((not (sb-thread:thread-alive-p thr)) t)
+    (t
+     (ignore-errors (sb-thread:join-thread thr :timeout timeout-seconds))
+     (not (sb-thread:thread-alive-p thr)))))
 
 (defun %write-queue-push-locked (ext item)
   "Append ITEM to EXT's FIFO write queue (caller MUST hold `state-lock')."
@@ -294,12 +357,54 @@ Returns T if removed (so no `(cancel EXT-ID)' needs to be sent), or NIL if alrea
                    cur (cdr cur)))
     nil))
 
-(defun extension-fail-all-pending (ext code reason)
-  "Mark EXT dead, clear unsent submits, wake writer thread, and atomically fail pending calls."
-  (let ((calls '()))
+(defun extension-enqueue-submit (ext ext-id job-kw input)
+  "Serialize and enqueue a `:submit' frame subject to count and UTF-8 octet caps."
+  (let* ((line (message-string (list 'submit ext-id job-kw input)))
+         (octets (utf8-octet-length line)))
     (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-      (setf (kernel-extension-alive-p ext) nil)
-      ;; Retain only control items (e.g. `:quit') so large unsent submits are freed immediately.
+      (unless (eq (kernel-extension-state ext) :running)
+        (extension-error "Extension ~A is not running" (kernel-extension-name ext)))
+      (when (or (>= (kernel-extension-queued-submits ext) *extension-max-queued-writes*)
+                (> (+ (kernel-extension-queued-submit-bytes ext) octets)
+                   *extension-max-queued-write-bytes*))
+        (extension-error "Extension ~A outbound write queue limit exceeded"
+                         (kernel-extension-name ext)))
+      (%write-queue-push-locked ext (make-ext-write-item :submit ext-id octets line)))
+    t))
+
+(defun %enqueue-cancel-locked (ext ext-id)
+  "Purge unsent submit for EXT-ID or enqueue `(cancel EXT-ID)' (caller holds `state-lock')."
+  (when (eq (kernel-extension-state ext) :running)
+    (unless (%write-queue-purge-submit-locked ext ext-id)
+      (let* ((line (message-string (list 'cancel ext-id)))
+             (octets (utf8-octet-length line)))
+        (%write-queue-push-locked ext (make-ext-write-item :cancel ext-id octets line))))))
+
+(defun extension-unregister (ext)
+  "Remove EXT and ONLY its owned job structs from `*extensions*' and `*jobs*' under `*jobs-lock*'."
+  (sb-thread:with-mutex (*jobs-lock*)
+    (when (eq (gethash (kernel-extension-name ext) *extensions*) ext)
+      (remhash (kernel-extension-name ext) *extensions*)
+      (dolist (entry (kernel-extension-job-entries ext))
+        (let ((kw (car entry))
+              (owned-job (cdr entry)))
+          (when (eq (gethash kw *jobs*) owned-job)
+            (remhash kw *jobs*))))
+      t)))
+
+(defun extension-retire (ext code reason &key (send-quit nil))
+  "Atomically transition EXT `:running -> :retiring -> :terminated', unregister it,
+fail all pending calls, terminate its subprocess with bounded waiting, and close
+streams ONLY after their owning worker threads have exited.
+Returns T when process and threads have fully terminated, NIL if cleanup timed out."
+  (let ((calls '())
+        (is-owner nil)
+        (quit-line (when send-quit (message-string '(quit)))))
+    ;; Single atomic critical section: stop admission, drop unsent submits, fail pending,
+    ;; optionally append `(quit)', and elect exactly one retirement owner.
+    (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+      (when (eq (kernel-extension-state ext) :running)
+        (setf (kernel-extension-state ext) :retiring))
       (let ((kept-head nil)
             (kept-tail nil))
         (dolist (item (kernel-extension-write-head ext))
@@ -314,77 +419,55 @@ Returns T if removed (so no `(cancel EXT-ID)' needs to be sent), or NIL if alrea
               (kernel-extension-write-tail ext) kept-tail
               (kernel-extension-queued-submits ext) 0
               (kernel-extension-queued-submit-bytes ext) 0))
+      (when (and quit-line (not (kernel-extension-retire-owner ext)))
+        (%write-queue-push-locked
+         ext (make-ext-write-item :quit nil (utf8-octet-length quit-line) quit-line)))
       (maphash (lambda (id call)
                  (declare (ignore id))
                  (unless (ext-call-terminal call)
                    (setf (ext-call-terminal call) (list :error code reason))
                    (push call calls)))
                (kernel-extension-pending ext))
-      (clrhash (kernel-extension-pending ext)))
+      (clrhash (kernel-extension-pending ext))
+      (unless (kernel-extension-retire-owner ext)
+        (setf (kernel-extension-retire-owner ext) t
+              is-owner t)))
     (sb-concurrency:open-gate (kernel-extension-write-gate ext))
     (dolist (call calls)
-      (sb-concurrency:open-gate (ext-call-gate call)))))
-
-(defun extension-enqueue-submit (ext ext-id job-kw input)
-  "Serialize and enqueue a `:submit' frame subject to count and UTF-8 octet caps."
-  (let* ((line (message-string (list 'submit ext-id job-kw input)))
-         (octets (utf8-octet-length line)))
-    (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-      (unless (kernel-extension-alive-p ext)
-        (extension-error "Extension ~A is not running" (kernel-extension-name ext)))
-      (when (or (>= (kernel-extension-queued-submits ext) *extension-max-queued-writes*)
-                (> (+ (kernel-extension-queued-submit-bytes ext) octets)
-                   *extension-max-queued-write-bytes*))
-        (extension-error "Extension ~A outbound write queue limit exceeded"
-                         (kernel-extension-name ext)))
-      (%write-queue-push-locked ext (make-ext-write-item :submit ext-id octets line)))
-    t))
-
-(defun extension-enqueue-cancel (ext ext-id)
-  "Cancel EXT-ID: purge its unsent submit in place if still queued, else enqueue `(cancel ID)'.
-Control cancellations bypass `:submit' queue saturation so they are never silently dropped."
-  (let* ((line (message-string (list 'cancel ext-id)))
-         (octets (utf8-octet-length line)))
-    (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-      (when (kernel-extension-alive-p ext)
-        (unless (%write-queue-purge-submit-locked ext ext-id)
-          (%write-queue-push-locked ext (make-ext-write-item :cancel ext-id octets line)))))
-    t))
-
-(defun extension-enqueue-quit (ext)
-  "Enqueue a control `(quit)' frame unconditionally for graceful shutdown."
-  (let* ((line (message-string '(quit)))
-         (octets (utf8-octet-length line)))
-    (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-      (%write-queue-push-locked ext (make-ext-write-item :quit nil octets line)))
-    t))
-
-(defun extension-unregister (ext)
-  "Remove EXT and its jobs from global registries if EXT is still the registered instance."
-  (sb-thread:with-mutex (*extensions-lock*)
-    (when (eq (gethash (kernel-extension-name ext) *extensions*) ext)
-      (remhash (kernel-extension-name ext) *extensions*)
-      (dolist (job-kw (kernel-extension-jobs ext))
-        (remhash job-kw *jobs*))
-      t)))
-
-(defun extension-retire (ext code reason &key (send-quit nil))
-  "Mark EXT dead, unregister it, fail all pending calls, and terminate its subprocess at most once.
-Setting `alive-p' to NIL before unregistering closes the race with post-startup publication."
-  (when send-quit
-    (ignore-errors (extension-enqueue-quit ext)))
-  (extension-fail-all-pending ext code reason)
-  (extension-unregister ext)
-  (let ((should-terminate nil))
-    (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-      (unless (kernel-extension-terminated-p ext)
-        (setf (kernel-extension-terminated-p ext) t
-              should-terminate t)))
-    (when should-terminate
-      (terminate-extension-process (kernel-extension-process ext)
-                                   (kernel-extension-in-stream ext)
-                                   (kernel-extension-out-stream ext)
-                                   :grace-seconds (if send-quit 0.15d0 0.0d0)))))
+      (sb-concurrency:open-gate (ext-call-gate call)))
+    (extension-unregister ext)
+    (cond
+      (is-owner
+       (let ((proc-done nil)
+             (writer-done nil)
+             (reader-done nil))
+         (unwind-protect
+              (progn
+                ;; 1) Kill subprocess FIRST so OS pipe EOF/EPIPE naturally unblocks worker threads.
+                (setf proc-done
+                      (kill-and-reap-process-bounded
+                       (kernel-extension-process ext)
+                       :grace-seconds (if send-quit 0.15d0 0.0d0)))
+                ;; 2) Wait for worker threads to exit BEFORE closing their owned streams.
+                (setf writer-done (join-thread-bounded (kernel-extension-writer-thread ext) 1.0)
+                      reader-done (join-thread-bounded (kernel-extension-reader-thread ext) 1.0))
+                (when (and writer-done (kernel-extension-in-stream ext))
+                  (ignore-errors (close (kernel-extension-in-stream ext) :abort t)))
+                (when (and reader-done (kernel-extension-out-stream ext))
+                  (ignore-errors (close (kernel-extension-out-stream ext) :abort t)))
+                (and proc-done writer-done reader-done))
+           (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+             (setf (kernel-extension-state ext) :terminated))
+           (sb-concurrency:open-gate (kernel-extension-done-gate ext)))))
+      (t
+       ;; Worker threads must return immediately when another thread already owns retirement
+       ;; so the owner's `join-thread-bounded' does not wait on them while they wait on `done-gate'.
+       (unless (or (eq sb-thread:*current-thread* (kernel-extension-writer-thread ext))
+                   (eq sb-thread:*current-thread* (kernel-extension-reader-thread ext)))
+         (sb-concurrency:wait-on-gate (kernel-extension-done-gate ext) :timeout 2.0))
+       (eq (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+             (kernel-extension-state ext))
+           :terminated)))))
 
 (defun extension-writer-loop (ext)
   "Dedicated writer thread draining outbound wire frames to EXT's stdin."
@@ -395,7 +478,7 @@ Setting `alive-p' to NIL before unregistering closes the race with post-startup 
         (sb-thread:with-mutex ((kernel-extension-state-lock ext))
           (setf item (%write-queue-pop-locked ext))
           (unless item
-            (if (not (kernel-extension-alive-p ext))
+            (if (not (eq (kernel-extension-state ext) :running))
                 (setf done t)
                 (sb-concurrency:close-gate (kernel-extension-write-gate ext)))))
         (cond
@@ -416,78 +499,70 @@ Setting `alive-p' to NIL before unregistering closes the race with post-startup 
 
 (defun extension-handle-line (ext line)
   "Dispatch one wire response LINE from EXT.
-Enforces `*extension-max-new-keywords*' directly inside `read-message'.
+Enforces `*extension-max-new-keywords*' directly inside `read-message' (preserving
+accounting across parse errors) and validates wire serializability of payloads.
 Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
   (let* ((remaining (max 0 (- *extension-max-new-keywords*
                               (kernel-extension-interned-keywords ext))))
-         (datum :parse-error)
-         (used-kws 0)
          (line-octets (utf8-octet-length line)))
-    (handler-case
-        (multiple-value-setq (datum used-kws)
-          (read-extension-message line remaining))
-      (error ()
-        (setf datum :parse-error)))
-    (incf (kernel-extension-interned-keywords ext) used-kws)
-    (when (or (eq datum :parse-error)
-              (not (consp datum))
-              (not (integerp (second datum))))
-      (return-from extension-handle-line nil))
-    (let* ((tag (first datum))
-           (id (second datum))
-           (len (length datum)))
-      (unless (or (and (eq tag :chunk) (= len 3))
-                  (and (eq tag :ok) (= len 3))
-                  (and (eq tag :err) (= len 4))
-                  (and (eq tag :cancelled) (= len 2)))
+    (multiple-value-bind (datum used-kws ok)
+        (read-extension-message line remaining)
+      (incf (kernel-extension-interned-keywords ext) used-kws)
+      (when (or (not ok)
+                (not (consp datum))
+                (not (integerp (second datum))))
         (return-from extension-handle-line nil))
-      (let ((wake-call nil)
-            (cancel-overflow-id nil))
-        (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-          (let ((call (gethash id (kernel-extension-pending ext))))
-            (when (and call (null (ext-call-terminal call)))
-              (case tag
-                (:chunk
-                 (if (or (>= (ext-call-queued-chunks call) *extension-max-queued-chunks*)
-                         (> (+ (ext-call-queued-bytes call) line-octets)
-                            *extension-max-queued-bytes*))
-                     (progn
-                       (remhash id (kernel-extension-pending ext))
-                       (setf (ext-call-terminal call)
-                             (list :error :chunk-limit-exceeded
-                                   "Extension exceeded maximum buffered chunks or octets")
-                             wake-call call
-                             cancel-overflow-id id))
-                     (progn
-                       (incf (ext-call-queued-chunks call))
-                       (incf (ext-call-queued-bytes call) line-octets)
-                       (sb-concurrency:enqueue (cons line-octets (third datum))
-                                               (ext-call-chunks call))
-                       (setf wake-call call))))
-                (:ok
-                 (remhash id (kernel-extension-pending ext))
-                 (setf (ext-call-terminal call) (list :ok (third datum))
-                       wake-call call))
-                (:err
-                 (remhash id (kernel-extension-pending ext))
-                 (setf (ext-call-terminal call)
-                       (list :error (third datum)
-                             (if (stringp (fourth datum))
-                                 (fourth datum)
-                                 (format nil "~A" (or (fourth datum) "extension error"))))
-                       wake-call call))
-                (:cancelled
-                 (remhash id (kernel-extension-pending ext))
-                 (setf (ext-call-terminal call) (list :cancelled)
-                       wake-call call))))))
-        (when cancel-overflow-id
-          (extension-enqueue-cancel ext cancel-overflow-id))
-        (when wake-call
-          (sb-concurrency:open-gate (ext-call-gate wake-call)))
-        t))))
+      (let* ((tag (first datum))
+             (id (second datum))
+             (len (length datum)))
+        (unless (or (and (eq tag :chunk) (= len 3) (wire-serializable-p (third datum)))
+                    (and (eq tag :ok) (= len 3) (wire-serializable-p (third datum)))
+                    (and (eq tag :err) (= len 4)
+                         (wire-serializable-keyword-p (third datum))
+                         (stringp (fourth datum)))
+                    (and (eq tag :cancelled) (= len 2)))
+          (return-from extension-handle-line nil))
+        (let ((wake-call nil))
+          (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+            (let ((call (gethash id (kernel-extension-pending ext))))
+              (when (and call (null (ext-call-terminal call)))
+                (case tag
+                  (:chunk
+                   (if (or (>= (ext-call-queued-chunks call) *extension-max-queued-chunks*)
+                           (> (+ (ext-call-queued-bytes call) line-octets)
+                              *extension-max-queued-bytes*))
+                       (progn
+                         (remhash id (kernel-extension-pending ext))
+                         (setf (ext-call-terminal call)
+                               (list :error :chunk-limit-exceeded
+                                     "Extension exceeded maximum buffered chunks or octets")
+                               wake-call call)
+                         (%enqueue-cancel-locked ext id))
+                       (progn
+                         (incf (ext-call-queued-chunks call))
+                         (incf (ext-call-queued-bytes call) line-octets)
+                         (sb-concurrency:enqueue (cons line-octets (third datum))
+                                                 (ext-call-chunks call))
+                         (setf wake-call call))))
+                  (:ok
+                   (remhash id (kernel-extension-pending ext))
+                   (setf (ext-call-terminal call) (list :ok (third datum))
+                         wake-call call))
+                  (:err
+                   (remhash id (kernel-extension-pending ext))
+                   (setf (ext-call-terminal call)
+                         (list :error (third datum) (fourth datum))
+                         wake-call call))
+                  (:cancelled
+                   (remhash id (kernel-extension-pending ext))
+                   (setf (ext-call-terminal call) (list :cancelled)
+                         wake-call call))))))
+          (when wake-call
+            (sb-concurrency:open-gate (ext-call-gate wake-call)))
+          t)))))
 
 (defun extension-reader-loop (ext)
-  "Dedicated reader thread pumping bounded newline-terminated frames from EXT's stdout."
+  "Dedicated reader thread pumping strict UTF-8 newline-terminated frames from EXT's stdout."
   (let ((out (kernel-extension-out-stream ext))
         (fail-code :extension-exited)
         (fail-msg (format nil "Extension ~A exited unexpectedly" (kernel-extension-name ext))))
@@ -505,6 +580,11 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
                         ((eq line :unterminated)
                          (setf fail-code :protocol-error
                                fail-msg (format nil "Extension ~A sent unterminated response frame"
+                                                (kernel-extension-name ext)))
+                         (return))
+                        ((eq line :encoding-error)
+                         (setf fail-code :protocol-error
+                               fail-msg (format nil "Extension ~A sent invalid UTF-8 response"
                                                 (kernel-extension-name ext)))
                          (return))
                         ((not (extension-handle-line ext line))
@@ -530,14 +610,20 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
         (emit chunk)))))
 
 (defun extension-call (ext job-kw input)
-  "Forward JOB-KW with INPUT to mounted sidecar EXT, streaming chunks and cancellation."
+  "Forward JOB-KW with INPUT to mounted sidecar EXT with concurrency cap and call timeout."
   (let ((call nil)
         (ext-id 0)
         (submitted nil)
-        (settled nil))
+        (settled nil)
+        (deadline (+ (get-internal-real-time)
+                     (round (* *extension-call-timeout* internal-time-units-per-second)))))
     (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-      (unless (kernel-extension-alive-p ext)
+      (unless (eq (kernel-extension-state ext) :running)
         (extension-error "Extension ~A is not running" (kernel-extension-name ext)))
+      (when (>= (kernel-extension-in-flight ext) *extension-max-in-flight*)
+        (extension-error "Extension ~A busy (max ~D concurrent calls)"
+                         (kernel-extension-name ext) *extension-max-in-flight*))
+      (incf (kernel-extension-in-flight ext))
       (setf ext-id (incf (kernel-extension-next-id ext))
             call (make-ext-call ext-id)
             (gethash ext-id (kernel-extension-pending ext)) call))
@@ -568,6 +654,9 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
                      (checkpoint)
                      (extension-error "Extension ~A cancelled request ~D"
                                       (kernel-extension-name ext) ext-id))))
+                 ((>= (get-internal-real-time) deadline)
+                  (extension-error "Extension ~A timed out after ~,2Fs on ~S"
+                                   (kernel-extension-name ext) *extension-call-timeout* job-kw))
                  (t
                   (checkpoint)
                   (sb-concurrency:wait-on-gate (ext-call-gate call) :timeout 0.05)
@@ -575,26 +664,26 @@ Returns T on valid message, or NIL on protocol violation (caller retires EXT)."
                     (when (and (null (ext-call-terminal call))
                                (zerop (ext-call-queued-chunks call)))
                       (sb-concurrency:close-gate (ext-call-gate call)))))))))
-      ;; Guaranteed cleanup on normal error OR non-local `cancelled' throw from `emit'/`checkpoint'.
-      ;; Only forward `(cancel ID)' if the submit was actually admitted to the outbound queue.
-      (unless settled
-        (let ((removed nil))
-          (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-            (when (gethash ext-id (kernel-extension-pending ext))
-              (remhash ext-id (kernel-extension-pending ext))
-              (setf removed t)))
-          (when (and removed submitted)
-            (extension-enqueue-cancel ext ext-id)))))))
+      ;; Atomic cleanup in one `state-lock' critical section: decrement `in-flight',
+      ;; remove pending entry, and (if submitted & unsettled) purge unsent submit or enqueue cancel.
+      (sb-thread:with-mutex ((kernel-extension-state-lock ext))
+        (setf (kernel-extension-in-flight ext)
+              (max 0 (1- (kernel-extension-in-flight ext))))
+        (unless settled
+          (when (gethash ext-id (kernel-extension-pending ext))
+            (remhash ext-id (kernel-extension-pending ext))
+            (when submitted
+              (%enqueue-cancel-locked ext ext-id))))))))
 
 (defun mount-extension (name program &key (args '()) (handshake-timeout *extension-handshake-timeout*))
   "Spawn sidecar PROGRAM as extension NAME, validate handshake, and register its jobs.
-Rejects duplicate extension names, stalled partial/multibyte handshakes, and any
-job colliding with `*jobs*' (fail-closed).  Startup is transactional."
+Rejects duplicate extension names, stalled partial/multibyte handshakes, invalid UTF-8,
+and any job colliding with `*jobs*' (fail-closed).  Startup is transactional."
   (unless (valid-extension-name-p name)
     (extension-error "Invalid extension name: ~S" name))
   (unless (and (stringp program) (plusp (length program)))
     (extension-error "Extension ~A requires non-empty program path" name))
-  (sb-thread:with-mutex (*extensions-lock*)
+  (sb-thread:with-mutex (*jobs-lock*)
     (when (gethash name *extensions*)
       (extension-error "Extension ~A is already mounted" name)))
   (let ((proc nil)
@@ -612,8 +701,7 @@ job colliding with `*jobs*' (fail-closed).  Startup is transactional."
                                               :error nil
                                               :wait nil
                                               :search t
-                                              :external-format '(:utf-8 :newline :lf
-                                                                 :replacement #\REPLACEMENT_CHARACTER)))
+                                              :external-format '(:utf-8 :newline :lf)))
              (error (err)
                (extension-error "Failed to spawn extension ~A (~A): ~A" name program err)))
            (setf in-stream (sb-ext:process-input proc)
@@ -628,14 +716,15 @@ job colliding with `*jobs*' (fail-closed).  Startup is transactional."
                 (extension-error "Extension ~A handshake exceeded max length" name))
                ((eq hello-line :unterminated)
                 (extension-error "Extension ~A closed stdout with unterminated handshake" name))
+               ((eq hello-line :encoding-error)
+                (extension-error "Extension ~A sent invalid UTF-8 in handshake" name))
                ((null hello-line)
                 (extension-error "Extension ~A closed stdout before handshake" name))
                (t
-                (multiple-value-bind (datum new-kws)
-                    (handler-case (read-extension-message hello-line *extension-max-new-keywords*)
-                      (error (err)
-                        (extension-error "Extension ~A sent unparseable or over-budget handshake: ~A"
-                                         name err)))
+                (multiple-value-bind (datum new-kws ok)
+                    (read-extension-message hello-line *extension-max-new-keywords*)
+                  (unless ok
+                    (extension-error "Extension ~A sent unparseable or over-budget handshake" name))
                   (let ((jobs (validate-extension-hello name datum)))
                     (setf ext (make-kernel-extension name program args proc in-stream out-stream jobs)
                           (kernel-extension-interned-keywords ext) new-kws)
@@ -649,9 +738,9 @@ job colliding with `*jobs*' (fail-closed).  Startup is transactional."
                           (sb-thread:make-thread
                            (lambda () (extension-reader-loop ext))
                            :name (format nil "ext-reader-~A" name)))
-                    (sb-thread:with-mutex (*extensions-lock*)
+                    (sb-thread:with-mutex (*jobs-lock*)
                       (sb-thread:with-mutex ((kernel-extension-state-lock ext))
-                        (unless (kernel-extension-alive-p ext)
+                        (unless (eq (kernel-extension-state ext) :running)
                           (extension-error "Extension ~A exited during startup" name))
                         (when (gethash name *extensions*)
                           (extension-error "Extension ~A is already mounted" name))
@@ -659,51 +748,52 @@ job colliding with `*jobs*' (fail-closed).  Startup is transactional."
                           (when (gethash job-kw *jobs*)
                             (extension-error "Extension ~A job ~S collides with existing kernel job"
                                              name job-kw)))
-                        (setf (gethash name *extensions*) ext)
-                        (dolist (job-kw jobs)
-                          (let ((kw job-kw))
-                            (setf (gethash kw *jobs*)
-                                  (make-job kw :io (lambda (input)
-                                                     (extension-call ext kw input))))))
-                        (setf mounted ext)))
+                        (let ((entries '()))
+                          (dolist (job-kw jobs)
+                            (let* ((kw job-kw)
+                                   (job-obj (make-job kw :io (lambda (input)
+                                                               (extension-call ext kw input)))))
+                              (setf (gethash kw *jobs*) job-obj)
+                              (push (cons kw job-obj) entries)))
+                          (setf (kernel-extension-job-entries ext) entries
+                                (gethash name *extensions*) ext
+                                mounted ext))))
                     ext))))))
       (unless mounted
         (if ext
+            (extension-retire ext :mount-failed
+                              (format nil "Extension ~A failed to start" name))
             (progn
-              (extension-retire ext :mount-failed
-                                (format nil "Extension ~A failed to start" name))
-              (dolist (thr (list (kernel-extension-writer-thread ext)
-                                 (kernel-extension-reader-thread ext)))
-                (when (and thr (sb-thread:thread-alive-p thr))
-                  (ignore-errors (sb-thread:join-thread thr :timeout 1)))))
-            (terminate-extension-process proc in-stream out-stream :grace-seconds 0.0d0))
-        (when (and handshake-thread (sb-thread:thread-alive-p handshake-thread))
-          (ignore-errors (sb-thread:join-thread handshake-thread :timeout 1)))))))
+              (kill-and-reap-process-bounded proc :grace-seconds 0.0d0)
+              (let ((h-done (join-thread-bounded handshake-thread 1.0)))
+                (when in-stream (ignore-errors (close in-stream :abort t)))
+                (when (and h-done out-stream)
+                  (ignore-errors (close out-stream :abort t))))))))))
+
+(defun unmount-extension-instance (ext)
+  "Unmount and terminate a specific `kernel-extension' instance EXT.
+Returns T if process and worker threads stopped cleanly, NIL on bounded timeout."
+  (when ext
+    (extension-retire ext :unmounted
+                      (format nil "Extension ~A unmounted" (kernel-extension-name ext))
+                      :send-quit t)))
 
 (defun unmount-extension (name)
-  "Unmount and terminate extension NAME, removing its registered jobs from `*jobs*'."
-  (let ((ext (sb-thread:with-mutex (*extensions-lock*)
+  "Unmount and terminate extension NAME, removing its owned jobs from `*jobs*'."
+  (let ((ext (sb-thread:with-mutex (*jobs-lock*)
                (gethash name *extensions*))))
     (when ext
-      (extension-retire ext :unmounted (format nil "Extension ~A unmounted" name)
-                        :send-quit t)
-      (dolist (thr (list (kernel-extension-writer-thread ext)
-                         (kernel-extension-reader-thread ext)))
-        (when (and thr (sb-thread:thread-alive-p thr))
-          (ignore-errors (sb-thread:join-thread thr :timeout 1))))
-      t)))
+      (unmount-extension-instance ext))))
 
 (defun unmount-all-extensions ()
-  "Unmount and terminate all mounted sidecar extensions."
-  (let ((names (sb-thread:with-mutex (*extensions-lock*)
-                 (loop for k being the hash-keys of *extensions* collect k))))
-    (dolist (name names)
-      (unmount-extension name)))
-  t)
+  "Unmount and terminate all mounted sidecar extension instances."
+  (let ((instances (sb-thread:with-mutex (*jobs-lock*)
+                     (loop for ext being the hash-values of *extensions* collect ext))))
+    (every #'unmount-extension-instance instances)))
 
 (defun list-mounted-extensions ()
   "Return deterministic sorted list of `(NAME :jobs (KW ...))' for mounted extensions."
-  (sb-thread:with-mutex (*extensions-lock*)
+  (sb-thread:with-mutex (*jobs-lock*)
     (sort (loop for ext being the hash-values of *extensions*
                 collect (list (kernel-extension-name ext)
                               :jobs (copy-list (kernel-extension-jobs ext))))
@@ -711,8 +801,8 @@ job colliding with `*jobs*' (fail-closed).  Startup is transactional."
           :key #'first)))
 
 (defun snapshot-extensions-and-jobs (&key (include-experimental-plan nil))
-  "Atomically snapshot mounted `:extensions' and registered `:jobs' under `*extensions-lock*'."
-  (sb-thread:with-mutex (*extensions-lock*)
+  "Atomically snapshot mounted `:extensions' and registered `:jobs' under `*jobs-lock*'."
+  (sb-thread:with-mutex (*jobs-lock*)
     (values
      (sort (loop for ext being the hash-values of *extensions*
                  collect (list (kernel-extension-name ext)

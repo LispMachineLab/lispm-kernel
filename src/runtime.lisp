@@ -128,6 +128,9 @@ sends (clear-caches).")
   (class :cpu :type (member :cpu :io :reactor) :read-only t)
   (function #'identity :type function :read-only t))
 
+(defvar *jobs-lock* (sb-thread:make-mutex :name "kernel-jobs")
+  "Mutex serializing compound mutations and snapshots of `*jobs*' and `*extensions*'.")
+
 (defvar *jobs* (make-hash-table :test 'eq :synchronized t)
   "The jobs Emacs may ask for, by name.")
 
@@ -139,10 +142,11 @@ the datum Emacs sent, and its value is the result Emacs gets.  It may
 cancelled request stops.  An error it signals fails the request."
   (let ((keyword (intern (string name) :keyword)))
     `(progn
-       (setf (gethash ,keyword *jobs*)
-             (make-job ,keyword ,class (lambda (,input)
-                                         (declare (ignorable ,input))
-                                         ,@body)))
+       (sb-thread:with-mutex (*jobs-lock*)
+         (setf (gethash ,keyword *jobs*)
+               (make-job ,keyword ,class (lambda (,input)
+                                           (declare (ignorable ,input))
+                                           ,@body))))
        ',name)))
 
 ;;;; Requests and cancellation tokens

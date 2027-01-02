@@ -144,6 +144,7 @@ Return `:version' when `--version' is passed, or a keyword plist of options."
             (when *kernel*
               (stop-kernel *kernel* :timeout 2))
           (serious-condition () nil))
+        (ignore-errors (unmount-all-extensions))
         (sb-ext:exit :code 0 :abort t)))))
 
 ;;;; Reconnectable Unix domain socket daemon transport (single-owner P_writer)
@@ -491,6 +492,6 @@ with SOCKET-PATH once bound and listening."
                      (error (condition)
                        (format *error-output* "lispm-kernel: ~A~%" (condition-text condition))))
                 (handler-case (stop-kernel kernel :timeout 2)
-                  (serious-condition () nil))))))
+                  (serious-condition () nil)))))))
       (unmount-all-extensions))
-      (sb-ext:exit :code 0 :abort t))))
+    (sb-ext:exit :code 0 :abort t)))
