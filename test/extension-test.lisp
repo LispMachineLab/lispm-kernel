@@ -399,3 +399,20 @@
         (setf lispm-kernel::*extension-max-in-flight* saved-cap
               lispm-kernel::*extension-call-timeout* saved-timeout)
         (lispm-kernel:unmount-all-extensions)))))
+
+(deftest extension-pool-cap-reads-kernel-workers-and-credit-deadline ()
+  "Aggregate pool cap tracks actual kernel :io-workers and credit-sink respects :deadline."
+  ;; 1) credit-sink-put-chunk returns :timeout when credit is exhausted and deadline expires
+  (let* ((sink (lispm-kernel/csp:make-credit-sink :limit 8))
+         (past (- (get-internal-real-time) 1)))
+    (is (lispm-kernel/csp:credit-sink-put-chunk sink "12345678" :limit 8))
+    (is (eq :timeout (lispm-kernel/csp:credit-sink-put-chunk sink "12345678"
+                                                             :limit 8 :deadline past))))
+  ;; 2) effective-extension-pool-cap reads actual kernel :io-workers (2 -> cap 1)
+  (let ((k (lispm-kernel:start-kernel (lambda (ms) (declare (ignore ms)))
+                                      :cpu-workers 1 :io-workers 2)))
+    (unwind-protect
+         (let ((lispm-kernel::*kernel* k)
+               (lispm-kernel::*extension-max-in-flight* 4))
+           (is (= 1 (lispm-kernel::effective-extension-pool-cap))))
+      (lispm-kernel:stop-kernel k :timeout 2))))

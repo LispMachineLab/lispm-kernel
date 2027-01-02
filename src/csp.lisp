@@ -304,8 +304,9 @@ respect a byte credit budget and wake individually on cancellation."
                 credit-sink-register-room-hook credit-sink-unregister-room-hook)
          (ftype (function (credit-sink string) boolean) credit-sink-put-control)
          (ftype (function (credit-sink string &key (:token (or null cancel-token))
-                                                   (:limit (or null (integer 0))))
-                          boolean)
+                                                   (:limit (or null (integer 0)))
+                                                   (:deadline (or null integer)))
+                          (member t nil :timeout))
                 credit-sink-put-chunk)
          (ftype (function (credit-sink string &key (:token (or null cancel-token))
                                                    (:limit (or null (integer 0)))
@@ -437,9 +438,10 @@ exhausted, `:cancelled' when TOKEN fired, or `:closed' when SINK is closed."
                (cons string (if stream-credit (cons bytes stream-credit) bytes)))
     :sent))
 
-(defun credit-sink-put-chunk (sink string &key token limit)
+(defun credit-sink-put-chunk (sink string &key token limit deadline)
   "Send chunk STRING to SINK, waiting when queued chunks exceed LIMIT.
-Return true when STRING is queued, or nil when TOKEN is cancelled or SINK is closed."
+Return true when STRING is queued, `:timeout' when DEADLINE (internal-real-time)
+is reached while waiting for credit, or nil when TOKEN is cancelled or SINK is closed."
   (let ((bytes (length string))
         (effective-limit (max 0 (or limit (credit-sink-limit sink))))
         (active-gate nil)
@@ -450,6 +452,8 @@ Return true when STRING is queued, or nil when TOKEN is cancelled or SINK is clo
              (return nil))
            (when (credit-sink-closed sink)
              (return nil))
+           (when (and deadline (>= (get-internal-real-time) deadline))
+             (return :timeout))
            (when (try-acquire-credit sink bytes effective-limit)
              (when (or (and token (cancelled-p token))
                        (credit-sink-closed sink))

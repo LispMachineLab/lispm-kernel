@@ -359,6 +359,7 @@ A VALUE that cannot be sent, or is too long, fails the request instead."
   (scheduler nil)
   (writer nil)
   (workers '() :type list)
+  (io-workers 4 :type (integer 0))
   (started (get-internal-real-time) :type integer :read-only t)
   ;; Bit 0 is 1 while open; upper bits count in-flight `post-control' callers.
   (control-state 1 :type sb-ext:word)
@@ -390,7 +391,7 @@ A VALUE that cannot be sent, or is too long, fails the request instead."
 
 (declaim (ftype (function () null) checkpoint)
          (ftype (function () (or null cancel-token)) current-cancel-token)
-         (ftype (function (t) t) emit)
+         (ftype (function (t &key (:deadline (or null integer))) t) emit)
          (ftype (function (function &key (:cpu-workers (integer 0))
                                     (:io-workers (integer 0))
                                     (:subworkers (integer 0))
@@ -701,6 +702,7 @@ CPU-WORKERS, IO-WORKERS, SUBWORKERS and REACTOR-SLOTS bound the concurrency pool
          (wg (make-work-group :workers subworkers :name "lispm-kernel subworker"))
          (total (+ cpu-workers io-workers))
          (kernel (make-kernel control outbox wg)))
+    (setf (kernel-io-workers kernel) io-workers)
     (when *reactor-starter*
       (setf (kernel-reactor kernel) (funcall *reactor-starter* kernel)))
     (setf (kernel-writer kernel)
@@ -833,20 +835,25 @@ calling thread (work-helping), without spawning per-request OS threads."
 
 ;;;; Emitting chunks
 
-(defun emit (datum)
+(defun emit (datum &key deadline)
   "Send DATUM to Emacs (or the request's internal `chunk-sink') as a chunk.
 Applies byte-credit backpressure against `*outbox-limit*' when writing to
-Emacs and wakes immediately if the request's cancellation token fires."
+Emacs and wakes immediately if the request's cancellation token fires.
+When DEADLINE (internal-real-time) is provided and expires while waiting
+for credit, returns `:timeout'."
   (let ((request *request*))
     (checkpoint)
     (when request
       (let ((sink (request-chunk-sink request)))
         (if sink
             (funcall sink datum)
-            (credit-sink-put-chunk (kernel-outbox *kernel*)
-                                   (message-string (list 'chunk (request-id request) datum))
-                                   :token (request-token request)
-                                   :limit *outbox-limit*)))
+            (when (eq (credit-sink-put-chunk (kernel-outbox *kernel*)
+                                             (message-string (list 'chunk (request-id request) datum))
+                                             :token (request-token request)
+                                             :limit *outbox-limit*
+                                             :deadline deadline)
+                      :timeout)
+              (return-from emit :timeout))))
       (checkpoint))
     datum))
 
