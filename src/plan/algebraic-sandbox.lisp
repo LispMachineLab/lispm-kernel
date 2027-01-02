@@ -42,6 +42,7 @@
 (defstruct (algebraic-sandbox-policy
             (:constructor %make-algebraic-sandbox-policy
                           (&key allowed-roots deny-paths allow-effects allow-effects-p
+                                allowed-ops allowed-ops-p disallow-handlers
                                 stage-writes (world-policy :route) world-router))
             (:copier nil))
   "Immutable normalized Algebraic Sandbox policy for compilation and execution."
@@ -49,6 +50,9 @@
   (deny-paths nil :type list :read-only t)
   (allow-effects nil :type list :read-only t)
   (allow-effects-p nil :type boolean :read-only t)
+  (allowed-ops nil :type list :read-only t)
+  (allowed-ops-p nil :type boolean :read-only t)
+  (disallow-handlers nil :type boolean :read-only t)
   (stage-writes nil :type boolean :read-only t)
   (world-policy :route :type keyword :read-only t)
   (world-router nil :type (or null function) :read-only t))
@@ -210,10 +214,27 @@ Signals `algebraic-sandbox-error' on dangling symlinks."
                            (format-diagnostic-value value))))
   value)
 
+(defun validate-sandbox-ops (ops)
+  "Validate and canonicalize sandbox `:allowed-ops' keyword list."
+  (unless (sandbox-proper-list-p ops)
+    (error 'plan-validation-error
+           :reason (format nil "Sandbox :allowed-ops must be a proper list of keywords, got ~A"
+                           (format-diagnostic-value ops))))
+  (let ((unique '()))
+    (dolist (op ops)
+      (unless (keywordp op)
+        (error 'plan-validation-error
+               :reason (format nil "Sandbox :allowed-ops entry must be a keyword, got ~A"
+                               (format-diagnostic-value op))))
+      (pushnew op unique :test #'eq))
+    (sort unique #'string< :key #'symbol-name)))
+
 (defun make-algebraic-sandbox (&key (root ".") preset
                                     (allowed-roots nil allowed-roots-p)
                                     deny-paths
                                     (allow-effects nil allow-effects-p)
+                                    (allowed-ops nil allowed-ops-p)
+                                    (disallow-handlers nil disallow-handlers-p)
                                     (stage-writes nil stage-writes-p)
                                     (world-policy :route world-policy-p)
                                     world-router)
@@ -226,6 +247,7 @@ Explicit keyword arguments override preset defaults.  When `:world-policy' is
 `:route' (the default), `:world' calls are routed through WORLD-ROUTER (e.g.
 an OS sandbox such as `lispm-sandbox'), failing closed with `algebraic-sandbox-error'
 if no router is registered."
+  (declare (ignore disallow-handlers-p))
   (when (and allowed-roots-p (null allowed-roots))
     (error 'plan-validation-error
            :reason "Sandbox :allowed-roots must not be empty when specified"))
@@ -263,16 +285,24 @@ if no router is registered."
     (when (and world-router (not (functionp world-router)))
       (error 'plan-validation-error
              :reason "Sandbox :world-router must be a function or NIL"))
+    (when (and eff-stage disallow-handlers)
+      (error 'plan-validation-error
+             :reason "Sandbox :stage-writes t cannot be combined with :disallow-handlers t"))
     (let ((roots (when eff-roots
                    (validate-sandbox-path-list :allowed-roots eff-roots base-root)))
           (denies (when eff-denies
                     (validate-sandbox-path-list :deny-paths eff-denies base-root)))
           (effs (when eff-effects-p
-                  (validate-sandbox-effects eff-effects))))
+                  (validate-sandbox-effects eff-effects)))
+          (ops (when allowed-ops-p
+                 (validate-sandbox-ops allowed-ops))))
       (%make-algebraic-sandbox-policy :allowed-roots roots
                                       :deny-paths denies
                                       :allow-effects effs
                                       :allow-effects-p (and eff-effects-p t)
+                                      :allowed-ops ops
+                                      :allowed-ops-p (and allowed-ops-p t)
+                                      :disallow-handlers (and disallow-handlers t)
                                       :stage-writes (and eff-stage t)
                                       :world-policy eff-world
                                       :world-router world-router))))
@@ -295,6 +325,10 @@ if no router is registered."
            (deny-paths nil)
            (allow-effects nil)
            (allow-effects-p nil)
+           (allowed-ops nil)
+           (allowed-ops-p nil)
+           (disallow-handlers nil)
+           (disallow-handlers-p nil)
            (stage-writes nil)
            (stage-writes-p nil)
            (world-policy :route)
@@ -310,6 +344,8 @@ if no router is registered."
            (:allowed-roots (setf allowed-roots v allowed-roots-p t))
            (:deny-paths (setf deny-paths v))
            (:allow-effects (setf allow-effects v allow-effects-p t))
+           (:allowed-ops (setf allowed-ops v allowed-ops-p t))
+           (:disallow-handlers (setf disallow-handlers (and v t) disallow-handlers-p t))
            (:stage-writes (setf stage-writes (and v t) stage-writes-p t))
            (:world-policy (setf world-policy v world-policy-p t))
            (otherwise
@@ -324,6 +360,8 @@ if no router is registered."
                       (when allowed-roots-p (list :allowed-roots allowed-roots))
                       (when deny-paths (list :deny-paths deny-paths))
                       (when allow-effects-p (list :allow-effects allow-effects))
+                      (when allowed-ops-p (list :allowed-ops allowed-ops))
+                      (when disallow-handlers-p (list :disallow-handlers disallow-handlers))
                       (when stage-writes-p (list :stage-writes stage-writes))
                       (when world-policy-p (list :world-policy world-policy))))))))
 
@@ -444,6 +482,9 @@ Enforces Requested(child) <= Declared(splice) and AuthorizedBehavior(child) <= A
      :deny-paths (and parent-policy (copy-list (algebraic-sandbox-policy-deny-paths parent-policy)))
      :allow-effects (canonical-effect-row final-allow)
      :allow-effects-p t
+     :allowed-ops (and parent-policy (copy-list (algebraic-sandbox-policy-allowed-ops parent-policy)))
+     :allowed-ops-p (and parent-policy (algebraic-sandbox-policy-allowed-ops-p parent-policy) t)
+     :disallow-handlers (and parent-policy (algebraic-sandbox-policy-disallow-handlers parent-policy) t)
      :stage-writes (and parent-stage t)
      :world-policy child-world
      :world-router (when (eq child-world :route) parent-router))))
@@ -483,8 +524,24 @@ Enforces Requested(child) <= Declared(splice) and AuthorizedBehavior(child) <= A
                          (s-eff-p (copy-list s-effs))
                          (r-eff-p (copy-list r-effs))
                          (t nil)))
+            (s-ops-p (algebraic-sandbox-policy-allowed-ops-p saved-policy))
+            (r-ops-p (algebraic-sandbox-policy-allowed-ops-p requested-policy))
+            (s-ops (algebraic-sandbox-policy-allowed-ops saved-policy))
+            (r-ops (algebraic-sandbox-policy-allowed-ops requested-policy))
+            (eff-ops-p (or s-ops-p r-ops-p))
+            (eff-ops (cond
+                       ((and s-ops-p r-ops-p)
+                        (validate-sandbox-ops (intersection s-ops r-ops :test #'eq)))
+                       (s-ops-p (copy-list s-ops))
+                       (r-ops-p (copy-list r-ops))
+                       (t nil)))
+            (eff-disallow-handlers (or (algebraic-sandbox-policy-disallow-handlers saved-policy)
+                                       (algebraic-sandbox-policy-disallow-handlers requested-policy)))
             (eff-stage (or (algebraic-sandbox-policy-stage-writes saved-policy)
                            (algebraic-sandbox-policy-stage-writes requested-policy)))
+            (_chk (when (and eff-stage eff-disallow-handlers)
+                    (error 'algebraic-sandbox-error
+                           :reason "Narrowed sandbox cannot combine :stage-writes t with :disallow-handlers t")))
             (sw (algebraic-sandbox-policy-world-policy saved-policy))
             (rw (algebraic-sandbox-policy-world-policy requested-policy))
             (eff-world (cond
@@ -494,11 +551,15 @@ Enforces Requested(child) <= Declared(splice) and AuthorizedBehavior(child) <= A
             (eff-router (when (eq eff-world :route)
                           (or (algebraic-sandbox-policy-world-router saved-policy)
                               (algebraic-sandbox-policy-world-router requested-policy)))))
+       (declare (ignore _chk))
        (%make-algebraic-sandbox-policy
         :allowed-roots eff-roots
         :deny-paths eff-denies
         :allow-effects (if eff-stage (remove :write-fs eff-allow :test #'eq) eff-allow)
         :allow-effects-p eff-allow-p
+        :allowed-ops eff-ops
+        :allowed-ops-p eff-ops-p
+        :disallow-handlers (and eff-disallow-handlers t)
         :stage-writes (and eff-stage t)
         :world-policy eff-world
         :world-router eff-router)))))
@@ -547,6 +608,9 @@ Enforces Requested(child) <= Declared(splice) and AuthorizedBehavior(child) <= A
                         (when (plan-branch-compiled-else item)
                           (check-compiled (plan-branch-compiled-else item))))
                        ((plan-splice-p item)
+                        (when (algebraic-sandbox-policy-disallow-handlers policy)
+                          (error 'algebraic-sandbox-error
+                                 :reason "SPLICE is prohibited under sandbox :disallow-handlers t"))
                         (let* ((eff-row (infer-effect-row item :registry reg))
                                (allowed (algebraic-sandbox-policy-allow-effects policy)))
                           (when (algebraic-sandbox-policy-allow-effects-p policy)
@@ -569,8 +633,19 @@ Enforces Requested(child) <= Declared(splice) and AuthorizedBehavior(child) <= A
                           (let* ((op (plan-call-op leaf))
                                  (spec (find-op-spec op reg))
                                  (eff (and spec (op-spec-effect spec)))
-                                 (frame (and eff (find eff (plan-call-handlers leaf)
+                                 (handlers (plan-call-handlers leaf))
+                                 (frame (and eff (find eff handlers
                                                        :key #'first :test #'eq))))
+                            (when (and (algebraic-sandbox-policy-disallow-handlers policy)
+                                       handlers)
+                              (error 'algebraic-sandbox-error
+                                     :reason (format nil "Effect handlers on ~S are prohibited under sandbox :disallow-handlers t"
+                                                     op)))
+                            (when (and (algebraic-sandbox-policy-allowed-ops-p policy)
+                                       (not (member op (algebraic-sandbox-policy-allowed-ops policy) :test #'eq)))
+                              (error 'algebraic-sandbox-error
+                                     :reason (format nil "Operator ~S is not in sandbox :allowed-ops ~S"
+                                                     op (algebraic-sandbox-policy-allowed-ops policy))))
                             (when (and (algebraic-sandbox-policy-stage-writes policy)
                                        (eq eff :write-fs)
                                        (not (and frame (member (second frame) '(:stage-patch :mock) :test #'eq))))

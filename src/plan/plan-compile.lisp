@@ -1561,7 +1561,112 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                            (node-may-suspend-p item registry)))))
     (t item)))
 
-(defun compile-canonical-node (canon root registry strict-par effect-row &optional initial-world)
+(defun normalize-fs-digest-path (str root-prefix norm-root)
+  "Relativize filesystem path STR against NORM-ROOT for root-independent digesting."
+  (cond
+    ((not (stringp str)) str)
+    ((and norm-root (string= str norm-root)) ".")
+    ((and root-prefix
+          (> (length str) (length root-prefix))
+          (string= str root-prefix :end1 (length root-prefix)))
+     (subseq str (length root-prefix)))
+    (t str)))
+
+(defun canonical-call-args-for-digest (op args root-prefix norm-root registry)
+  "Serialize ARGS of OP for canonical AST hashing, relativizing only FS path keys."
+  (let* ((spec (find-op-spec op registry))
+         (eff (and spec (op-spec-effect spec)))
+         (fs-p (and eff (eq (effect-domain eff) :fs))))
+    (loop for (k v) on args by #'cddr
+          nconc (list k (cond
+                          ((plan-arg-ref-p v) (plan-arg-ref-sexp v))
+                          ((and fs-p (member k '(:path :dir) :test #'eq) (stringp v))
+                           (normalize-fs-digest-path v root-prefix norm-root))
+                          (t (wire-safe-value v nil)))))))
+
+(defun canonical-handler-for-digest (h root-prefix norm-root)
+  "Normalize handler frame H `(EFFECT STRATEGY CONFIG)' for AST digesting."
+  (let ((eff (first h))
+        (strat (second h))
+        (cfg (third h)))
+    (list eff strat
+          (cond
+            ((and (eq strat :overlay) (listp cfg))
+             (sort (mapcar (lambda (entry)
+                             (if (consp entry)
+                                 (list (normalize-fs-digest-path (car entry) root-prefix norm-root)
+                                       (if (consp (cdr entry)) (cadr entry) (cdr entry)))
+                                 entry))
+                           cfg)
+                   #'string<
+                   :key (lambda (e) (if (and (consp e) (stringp (car e))) (car e) ""))))
+            (t cfg)))))
+
+(defun canonical-node-to-digest-sexp (node root-prefix norm-root registry)
+  "Serialize pre-scheduling canonical AST NODE into a deterministic S-expression."
+  (etypecase node
+    (plan-call
+     (list :call (plan-call-op node)
+           :effectful (and (plan-call-effectful node) t)
+           :id (plan-call-id node)
+           :args (canonical-call-args-for-digest
+                  (plan-call-op node) (plan-call-args node)
+                  root-prefix norm-root registry)
+           :handlers (mapcar (lambda (h)
+                               (canonical-handler-for-digest h root-prefix norm-root))
+                             (plan-call-handlers node))))
+    (plan-par
+     (list :par (mapcar (lambda (c) (canonical-node-to-digest-sexp c root-prefix norm-root registry))
+                        (plan-par-children node))))
+    (plan-seq
+     (list :seq (mapcar (lambda (c) (canonical-node-to-digest-sexp c root-prefix norm-root registry))
+                        (plan-seq-children node))))
+    (plan-retry
+     (list :retry (plan-retry-max-attempts node)
+           (canonical-node-to-digest-sexp (plan-retry-body node) root-prefix norm-root registry)))
+    (plan-fallback
+     (list :fallback
+           (canonical-node-to-digest-sexp (plan-fallback-primary node) root-prefix norm-root registry)
+           (canonical-node-to-digest-sexp (plan-fallback-backup node) root-prefix norm-root registry)))
+    (plan-branch
+     (list :branch (plan-branch-id node)
+           :test (wire-safe-value (plan-branch-predicate node) nil)
+           :then-return (plan-arg-ref-sexp (plan-branch-then-return node))
+           :else-return (plan-arg-ref-sexp (plan-branch-else-return node))
+           :out-type (plan-branch-out-type node)
+           :then (canonical-node-to-digest-sexp (plan-branch-then-branch node) root-prefix norm-root registry)
+           :else (canonical-node-to-digest-sexp (plan-branch-else-branch node) root-prefix norm-root registry)))
+    (plan-splice
+     (list :splice (plan-splice-id node)
+           :plan (plan-arg-ref-sexp (plan-splice-source-ref node))
+           :allow (copy-list (plan-splice-allowed-effects node))
+           :imports (mapcar (lambda (imp)
+                              (list :name (getf imp :name)
+                                    :ref (plan-arg-ref-sexp (getf imp :ref))))
+                            (plan-splice-imports node))
+           :out-type (plan-splice-out-type node)))))
+
+(defun compute-canonical-ast-digest (canon-node effect-row snap-root registry)
+  "Compute root-independent SHA-256 hex digest directly from canonical AST CANON-NODE."
+  (let* ((norm-root (and (stringp snap-root)
+                         (plusp (length snap-root))
+                         (string-right-trim "/" snap-root)))
+         (root-prefix (and norm-root (plusp (length norm-root))
+                           (concatenate 'string norm-root "/")))
+         (basis (list :effect-row effect-row
+                      :ast (canonical-node-to-digest-sexp canon-node root-prefix norm-root registry)))
+         (text (let ((*print-case* :downcase)
+                     (*print-pretty* nil)
+                     (*print-readably* nil)
+                     (*print-length* nil)
+                     (*print-level* nil)
+                     (*print-circle* nil)
+                     (*package* (find-package :keyword)))
+                 (prin1-to-string basis)))
+         (octets (sb-ext:string-to-octets text :external-format :utf-8)))
+    (lispm-kernel/merkle:sha256-tagged "plan-ast-v1" octets)))
+
+(defun compile-canonical-node (canon root registry strict-par effect-row &optional initial-world canonical-digest)
   "Schedule canonicalized CANON into waves, apply CSE alias rewriting and batch fusion."
   (let* ((*plan-fs-id-cache* (or *plan-fs-id-cache* (make-hash-table :test #'equal)))
          (seq-edges (make-hash-table :test #'eq))
@@ -1684,7 +1789,8 @@ Returns (values WAVES NEW-BARRIER-INFO)."
        effect-row
        (snapshot-op-registry registry)
        (and strict-par t)
-       (nreverse fs-assumptions)))))
+       (nreverse fs-assumptions)
+       canonical-digest))))
 
 (declaim (ftype (function (t &key (:root string) (:registry hash-table) (:strict-par boolean))
                           compiled-plan)
@@ -1707,8 +1813,9 @@ Returns (values WAVES NEW-BARRIER-INFO)."
          (ast (parse-plan sexp))
          (checked (type-check-plan ast :registry registry))
          (effect-row (infer-effect-row checked :registry registry))
-         (canon (canonicalize-plan checked :root snap-root :registry registry)))
-    (compile-canonical-node canon snap-root registry strict-par effect-row)))
+         (canon (canonicalize-plan checked :root snap-root :registry registry))
+         (canon-digest (compute-canonical-ast-digest canon effect-row snap-root registry)))
+    (compile-canonical-node canon snap-root registry strict-par effect-row nil canon-digest)))
 
 ;;;; S-expression serialization (wire-safe for Emacs)
 
@@ -1831,7 +1938,12 @@ Returns (values WAVES NEW-BARRIER-INFO)."
                        (error 'plan-budget-error
                               :reason (format nil "Compiled plan response exceeds ~D-byte wire budget"
                                               max-bytes)))))))
-    (let ((payload (compiled-plan-to-sexp-with-charge plan charge)))
+    (let* ((base (compiled-plan-to-sexp-with-charge plan charge))
+           (digest (compiled-plan-canonical-digest plan))
+           (payload (if digest
+                        (list* :canonical-digest (copy-seq digest) base)
+                        base)))
+      (when (and charge digest) (funcall charge (+ 24 (length digest))))
       (when (and max-bytes (> (estimate-datum-bytes payload max-bytes) max-bytes))
         (error 'plan-budget-error
                :reason (format nil "Compiled plan response exceeds ~D-byte wire budget" max-bytes)))

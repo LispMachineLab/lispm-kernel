@@ -218,6 +218,10 @@ Deduplicates identical (path, stamp) observations while checking all conflicting
               (list :deny-paths (copy-list (algebraic-sandbox-policy-deny-paths policy))))
             (when (algebraic-sandbox-policy-allow-effects-p policy)
               (list :allow-effects (copy-list (algebraic-sandbox-policy-allow-effects policy))))
+            (when (algebraic-sandbox-policy-allowed-ops-p policy)
+              (list :allowed-ops (copy-list (algebraic-sandbox-policy-allowed-ops policy))))
+            (when (algebraic-sandbox-policy-disallow-handlers policy)
+              (list :disallow-handlers t))
             (list :stage-writes (and (algebraic-sandbox-policy-stage-writes policy) t)
                   :world-policy (algebraic-sandbox-policy-world-policy policy)))))
 

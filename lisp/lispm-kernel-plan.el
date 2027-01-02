@@ -408,15 +408,21 @@ Preserves `..' segments and defers `~' expansion to the target kernel."
                                         (allowed-roots :unspecified)
                                         deny-paths
                                         (allow-effects :unspecified)
+                                        (allowed-ops :unspecified)
+                                        (disallow-handlers :unspecified)
                                         (stage-writes :unspecified)
                                         world-policy)
   "Build an Algebraic Sandbox policy plist for plan compile and run calls.
 Optional PRESET is one of `:read-only', `:staged', or `:workspace'.
 ALLOWED-ROOTS and DENY-PATHS are lists of path strings.  ALLOW-EFFECTS,
 when supplied, restricts the plan's unhandled effect row to that list of
-keywords (pass nil for pure-only).  STAGE-WRITES non-nil automatically
-wraps `:write-fs' operations in `:stage-patch' (zero disk writes).
-WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
+keywords (pass nil for pure-only).  ALLOWED-OPS, when supplied,
+restricts leaf operators to that exact keyword allowlist.
+DISALLOW-HANDLERS non-nil rejects all effect handlers (`:mock', `:overlay',
+`:stage-patch') and dynamic `splice' nodes; cannot be combined with
+STAGE-WRITES non-nil (which injects `:stage-patch').  STAGE-WRITES non-nil
+automatically wraps `:write-fs' operations in `:stage-patch' (zero disk
+writes).  WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
   (let ((out '()))
     (when preset
       (unless (memq preset '(:read-only :staged :workspace :interactive))
@@ -432,6 +438,20 @@ WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
       (setq out (append out (list :world-policy world-policy))))
     (unless (eq stage-writes :unspecified)
       (setq out (append out (list :stage-writes (and stage-writes t)))))
+    (unless (eq disallow-handlers :unspecified)
+      (when (and disallow-handlers
+                 (or (and (not (eq stage-writes :unspecified)) stage-writes)
+                     (and (eq stage-writes :unspecified)
+                          (memq preset '(:staged :interactive)))))
+        (signal 'lispm-kernel-plan-error
+                (list "Sandbox :disallow-handlers t cannot be combined with :stage-writes t")))
+      (setq out (append out (list :disallow-handlers (and disallow-handlers t)))))
+    (unless (eq allowed-ops :unspecified)
+      (unless (and (listp allowed-ops) (cl-every #'keywordp allowed-ops))
+        (signal 'lispm-kernel-plan-error
+                (list (format "Sandbox :allowed-ops must be a list of keywords: %S"
+                              allowed-ops))))
+      (setq out (append out (list :allowed-ops (copy-sequence allowed-ops)))))
     (unless (eq allow-effects :unspecified)
       (unless (and (listp allow-effects) (cl-every #'keywordp allow-effects))
         (signal 'lispm-kernel-plan-error
