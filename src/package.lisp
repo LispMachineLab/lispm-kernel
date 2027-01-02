@@ -151,6 +151,13 @@
            #:fetch-error
            #:exec-error
            #:regex-error
+           #:extension-error
+           ;; Sidecar kernel extensions (v1)
+           #:parse-extension-spec
+           #:mount-extension
+           #:unmount-extension
+           #:unmount-all-extensions
+           #:list-mounted-extensions
            ;; Defining work
            #:define-job
            #:emit
