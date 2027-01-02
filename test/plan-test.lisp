@@ -897,3 +897,52 @@
            (narrowed (lispm-kernel/plan::narrow-sandbox-policy p-a p-b)))
       (is (equal '(:stat-file) (lispm-kernel/plan::algebraic-sandbox-policy-allowed-ops narrowed)))
       (is (eq t (lispm-kernel/plan::algebraic-sandbox-policy-disallow-handlers narrowed))))))
+
+(deftest plan-cache-lru-eviction ()
+  "Bounded plan-cache evicts least-recently-used entries instead of flushing the entire table."
+  ;; 1) Entry-count LRU: touching k1 via lookup keeps k1 and evicts k2 when k3 arrives.
+  (let ((lispm-kernel/plan::*plan-cache-max-entries* 2)
+        (lispm-kernel/plan::*plan-cache-max-bytes* 4096)
+        (cache (lispm-kernel/plan::make-plan-cache))
+        (spec (lispm-kernel/plan:find-op-spec :echo)))
+    (let ((c1 (lispm-kernel/plan:make-plan-call "1" :echo '(:value "a")))
+          (c2 (lispm-kernel/plan:make-plan-call "2" :echo '(:value "b")))
+          (c3 (lispm-kernel/plan:make-plan-call "3" :echo '(:value "c"))))
+      (lispm-kernel/plan::plan-cache-store cache c1 spec "a")
+      (lispm-kernel/plan::plan-cache-store cache c2 spec "b")
+      ;; Touch c1 so c2 becomes the least recently used entry.
+      (multiple-value-bind (v hit) (lispm-kernel/plan::plan-cache-lookup cache c1 spec)
+        (is (eq t hit))
+        (is (equal "a" v)))
+      ;; Inserting c3 must evict c2 only, preserving c1.
+      (lispm-kernel/plan::plan-cache-store cache c3 spec "c")
+      (multiple-value-bind (v1 h1) (lispm-kernel/plan::plan-cache-lookup cache c1 spec)
+        (is (eq t h1))
+        (is (equal "a" v1)))
+      (multiple-value-bind (v2 h2) (lispm-kernel/plan::plan-cache-lookup cache c2 spec)
+        (declare (ignore v2))
+        (is (null h2)))
+      (multiple-value-bind (v3 h3) (lispm-kernel/plan::plan-cache-lookup cache c3 spec)
+        (is (eq t h3))
+        (is (equal "c" v3)))))
+  ;; 2) Byte-budget LRU + oversized item never wipes existing entries.
+  (let ((lispm-kernel/plan::*plan-cache-max-entries* 10)
+        (lispm-kernel/plan::*plan-cache-max-bytes* 300)
+        (cache (lispm-kernel/plan::make-plan-cache)))
+    (lispm-kernel/plan::plan-cache-store-entry
+     cache :k1 (lispm-kernel/plan::make-cache-entry "v1" nil 0 120))
+    (lispm-kernel/plan::plan-cache-store-entry
+     cache :k2 (lispm-kernel/plan::make-cache-entry "v2" nil 0 120))
+    ;; Storing :k3 (120 bytes) exceeds 300 -> evicts :k1 only, keeps :k2 and :k3 (240 bytes).
+    (lispm-kernel/plan::plan-cache-store-entry
+     cache :k3 (lispm-kernel/plan::make-cache-entry "v3" nil 0 120))
+    (is (null (gethash :k1 (lispm-kernel/plan::plan-cache-entries cache))))
+    (is (not (null (gethash :k2 (lispm-kernel/plan::plan-cache-entries cache)))))
+    (is (not (null (gethash :k3 (lispm-kernel/plan::plan-cache-entries cache)))))
+    (is (= 240 (lispm-kernel/plan::plan-cache-bytes cache)))
+    ;; Oversized entry (> *plan-cache-max-bytes*) is skipped without evicting :k2/:k3.
+    (lispm-kernel/plan::plan-cache-store-entry
+     cache :huge (lispm-kernel/plan::make-cache-entry "big" nil 0 500))
+    (is (null (gethash :huge (lispm-kernel/plan::plan-cache-entries cache))))
+    (is (= 2 (hash-table-count (lispm-kernel/plan::plan-cache-entries cache))))
+    (is (= 240 (lispm-kernel/plan::plan-cache-bytes cache)))))

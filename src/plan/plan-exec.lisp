@@ -45,14 +45,16 @@
   (value nil :type t :read-only t)
   (stamp nil :type (or null stamp) :read-only t)
   (epoch 0 :type (integer 0) :read-only t)
-  (bytes 64 :type (integer 0) :read-only t))
+  (bytes 64 :type (integer 0) :read-only t)
+  (last-access 0 :type (integer 0)))
 
 (defstruct (plan-cache (:constructor make-plan-cache ()) (:copier nil))
   "Thread-safe bounded stamp/epoch cache for pure and read-fs plan calls."
   (lock (sb-thread:make-mutex :name "plan-cache") :read-only t)
   (entries (make-hash-table :test #'equal) :type hash-table :read-only t)
   (bytes 0 :type (integer 0))
-  (epoch 0 :type (integer 0)))
+  (epoch 0 :type (integer 0))
+  (access-clock 0 :type (integer 0)))
 
 (defun plan-cache-clear (cache)
   "Remove all entries from CACHE and advance its epoch."
@@ -115,11 +117,34 @@
     (incf (plan-cache-epoch cache)))
   t)
 
+(defun plan-cache-evict-lru-locked (cache)
+  "Evict the least-recently-accessed entry from CACHE (caller holds mutex).
+Returns T when an entry was evicted, NIL when CACHE is empty."
+  (let ((tbl (plan-cache-entries cache))
+        (victim-key nil)
+        (victim-entry nil)
+        (min-access nil))
+    (maphash (lambda (k v)
+               (let ((acc (cache-entry-last-access v)))
+                 (when (or (null min-access) (< acc min-access))
+                   (setf min-access acc
+                         victim-key k
+                         victim-entry v))))
+             tbl)
+    (when victim-entry
+      (remhash victim-key tbl)
+      (setf (plan-cache-bytes cache)
+            (max 0 (- (plan-cache-bytes cache) (cache-entry-bytes victim-entry))))
+      t)))
+
 (defun plan-cache-store-entry (cache key entry &optional expected-epoch)
   "Insert ENTRY under an independent snapshot of KEY into CACHE with count/byte budgets.
+Evicts least-recently-used entries until entry-count and byte budgets fit.
 When EXPECTED-EPOCH is non-nil, skip insertion if CACHE's epoch advanced during the read."
   (let ((ebytes (cache-entry-bytes entry)))
-    (unless (> ebytes *plan-cache-max-item-bytes*)
+    (when (and (<= ebytes *plan-cache-max-item-bytes*)
+               (<= ebytes *plan-cache-max-bytes*)
+               (> *plan-cache-max-entries* 0))
       (let ((stored-key (handler-case (clone-cache-value key)
                           (plan-budget-error () nil))))
         (when (or stored-key (null key))
@@ -129,12 +154,16 @@ When EXPECTED-EPOCH is non-nil, skip insertion if CACHE's epoch advanced during 
               (let* ((tbl (plan-cache-entries cache))
                      (old (gethash stored-key tbl)))
                 (when old
+                  (remhash stored-key tbl)
                   (setf (plan-cache-bytes cache)
                         (max 0 (- (plan-cache-bytes cache) (cache-entry-bytes old)))))
-                (when (or (and (>= (hash-table-count tbl) *plan-cache-max-entries*) (null old))
-                          (> (+ (plan-cache-bytes cache) ebytes) *plan-cache-max-bytes*))
-                  (clrhash tbl)
-                  (setf (plan-cache-bytes cache) 0))
+                (loop while (and (> (hash-table-count tbl) 0)
+                                 (or (>= (hash-table-count tbl) *plan-cache-max-entries*)
+                                     (> (+ (plan-cache-bytes cache) ebytes) *plan-cache-max-bytes*)))
+                      do (unless (plan-cache-evict-lru-locked cache)
+                           (return)))
+                (setf (cache-entry-last-access entry)
+                      (incf (plan-cache-access-clock cache)))
                 (setf (gethash stored-key tbl) entry)
                 (incf (plan-cache-bytes cache) ebytes)))))))))
 
@@ -207,7 +236,10 @@ Returns (values VALUE HIT-P VALIDATED-STAMP)."
           (cur-epoch 0))
       (sb-thread:with-mutex ((plan-cache-lock cache))
         (setf entry (gethash ckey (plan-cache-entries cache))
-              cur-epoch (plan-cache-epoch cache)))
+              cur-epoch (plan-cache-epoch cache))
+        (when entry
+          (setf (cache-entry-last-access entry)
+                (incf (plan-cache-access-clock cache)))))
       (when entry
         (let ((spath (call-stamp-path call)))
           (cond
@@ -291,7 +323,10 @@ Returns (values VALUE HIT-P)."
           (cur-epoch 0))
       (sb-thread:with-mutex ((plan-cache-lock cache))
         (setf entry (gethash ckey (plan-cache-entries cache))
-              cur-epoch (plan-cache-epoch cache)))
+              cur-epoch (plan-cache-epoch cache))
+        (when entry
+          (setf (cache-entry-last-access entry)
+                (incf (plan-cache-access-clock cache)))))
       (when (and entry (cache-entry-stamp entry))
         (let ((cur (and (eql (cache-entry-epoch entry) cur-epoch)
                         (file-stamp path :follow t))))
