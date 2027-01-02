@@ -7,8 +7,9 @@
 #   make test-emacs   Emacs's tests (lispm-agent's beside, or LISPM_AGENT)
 #   make compile      byte-compile the Emacs Lisp, warnings failing it
 #   make bench        measure session discovery against Emacs's own reader
-#   make pin          pin the published programs of these sources
-#   make check-pins   check the pins against the release
+#   make pin              pin the published programs of these sources
+#   make check-pins       check the pins against the release (notice if stale)
+#   make check-pins-strict fail unless pins match the current sources and release
 
 SBCL ?= sbcl
 EMACS ?= emacs
@@ -45,7 +46,7 @@ AUTH = $(wildcard $(LISPM_AUTH)/lispm-auth.el)
 UI_DIRS = $(LISPM_UI) $(wildcard $(LISPM_UI)/src $(LISPM_UI)/src/*)
 EMACS_BATCH = $(EMACS) -Q --batch -L lisp $(if $(AGENTS),$(addprefix -L ,$(UI_DIRS)) $(if $(AUTH),-L $(LISPM_AUTH)) -L $(LISPM_AGENT))
 
-.PHONY: all test test-lisp test-emacs compile bench bench-agents bench-acp pin check-pins clean
+.PHONY: all test test-lisp test-emacs compile bench bench-agents bench-acp pin check-pins check-pins-strict clean
 
 all: $(PROGRAM)
 
@@ -98,6 +99,10 @@ pin:
 
 check-pins:
 	LISPM_KERNEL_PIN_CHECK=1 $(EMACS) -Q --batch -L lisp -l lispm-kernel-program \
+	  -f lispm-kernel-program-batch-pin
+
+check-pins-strict:
+	LISPM_KERNEL_PIN_CHECK=1 LISPM_KERNEL_PIN_STRICT=1 $(EMACS) -Q --batch -L lisp -l lispm-kernel-program \
 	  -f lispm-kernel-program-batch-pin
 
 clean:
