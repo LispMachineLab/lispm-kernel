@@ -57,10 +57,18 @@
              (signals lispm-kernel:extension-error
                (lispm-kernel:mount-extension
                 "noname" sbcl :args (list "--script" missing-name-script)))
-             (signals lispm-kernel:extension-error
-               (lispm-kernel:mount-extension
-                "stalled" sbcl :args (list "--script" partial-stall-script)
-                :handshake-timeout 0.15d0))
+             (let ((t0 (get-internal-real-time))
+                   (err-msg nil))
+               (handler-case
+                   (lispm-kernel:mount-extension
+                    "stalled" sbcl :args (list "--script" partial-stall-script)
+                    :handshake-timeout 0.15d0)
+                 (lispm-kernel:extension-error (err)
+                   (setf err-msg (princ-to-string err))))
+               (let ((elapsed (/ (- (get-internal-real-time) t0)
+                                 (float internal-time-units-per-second 1.0d0))))
+                 (is (and err-msg (search "timed out" err-msg)))
+                 (is (< elapsed 1.5d0))))
              (signals lispm-kernel:extension-error
                (lispm-kernel:mount-extension
                 "evil" sbcl :args (list "--script" collide-script)))
@@ -131,11 +139,17 @@
                ;; Wait briefly for sidecar to observe forwarded (cancel ...) and write flag
                (loop repeat 50 until (probe-file cancel-flag) do (sleep 0.02))
                (is (not (null (probe-file cancel-flag))))
-               ;; 4) Extension crash fails ONLY that in-flight request; kernel stays alive!
+               ;; 4) Extension crash fails ONLY that in-flight request, retires extension,
+               ;;    and kernel stays alive!
                (lispm-kernel:handle-message kernel '(:submit 4 :ext-crash nil))
                (let* ((ms4 (await collector (lambda (m) (ext-find-done m 4))))
                       (done4 (ext-find-done ms4 4)))
                  (is (eq :failed (third done4))))
+               ;; Wait briefly for reader thread to retire the dead extension from registry
+               (loop repeat 50
+                     while (lispm-kernel:list-mounted-extensions)
+                     do (sleep 0.02))
+               (is (null (lispm-kernel:list-mounted-extensions)))
                (lispm-kernel:handle-message kernel '(:submit 5 :echo "still-alive"))
                (let ((ms5 (await collector (lambda (m) (ext-find-done m 5)))))
                  (is (equal '(:done 5 :success "still-alive") (ext-find-done ms5 5))))))
