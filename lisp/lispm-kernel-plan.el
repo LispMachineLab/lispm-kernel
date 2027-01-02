@@ -439,6 +439,12 @@ writes).  WORLD-POLICY is `:route' (default), `:deny', or `:allow'."
     (unless (eq stage-writes :unspecified)
       (setq out (append out (list :stage-writes (and stage-writes t)))))
     (unless (eq disallow-handlers :unspecified)
+      (when (and disallow-handlers
+                 (or (and (not (eq stage-writes :unspecified)) stage-writes)
+                     (and (eq stage-writes :unspecified)
+                          (memq preset '(:staged :interactive)))))
+        (signal 'lispm-kernel-plan-error
+                (list "Sandbox :disallow-handlers t cannot be combined with :stage-writes t")))
       (setq out (append out (list :disallow-handlers (and disallow-handlers t)))))
     (unless (eq allowed-ops :unspecified)
       (unless (and (listp allowed-ops) (cl-every #'keywordp allowed-ops))

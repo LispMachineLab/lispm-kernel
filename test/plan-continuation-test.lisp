@@ -577,3 +577,24 @@
          `(:seq (:call :echo :id "p" :value ,big-str)
                 (:perform :llm-complete :id "ask" :prompt "exceed resident cap"))
          :root dir :max-bytes nil :sandbox :interactive :allow-suspend t)))))
+
+(deftest plan-continuation-sandbox-wire-roundtrip-ops-and-handlers ()
+  "Durable snapshot wire serialization preserves `:allowed-ops' and `:disallow-handlers'."
+  (let* ((p1 (lispm-kernel/plan:make-algebraic-sandbox
+              :root "/tmp" :preset :read-only
+              :allowed-ops '(:read-file :stat-file)
+              :disallow-handlers t))
+         (w1 (lispm-kernel/plan::serialize-sandbox-policy-for-wire p1))
+         (r1 (lispm-kernel/plan:parse-algebraic-sandbox w1 "/tmp"))
+         (p2 (lispm-kernel/plan:make-algebraic-sandbox
+              :root "/tmp" :preset :read-only
+              :allowed-ops '()))
+         (w2 (lispm-kernel/plan::serialize-sandbox-policy-for-wire p2))
+         (r2 (lispm-kernel/plan:parse-algebraic-sandbox w2 "/tmp")))
+    (is (eq t (lispm-kernel/plan::algebraic-sandbox-policy-allowed-ops-p r1)))
+    (is (equal '(:read-file :stat-file)
+               (lispm-kernel/plan::algebraic-sandbox-policy-allowed-ops r1)))
+    (is (eq t (lispm-kernel/plan::algebraic-sandbox-policy-disallow-handlers r1)))
+    (is (eq t (lispm-kernel/plan::algebraic-sandbox-policy-allowed-ops-p r2)))
+    (is (null (lispm-kernel/plan::algebraic-sandbox-policy-allowed-ops r2)))
+    (is (null (lispm-kernel/plan::algebraic-sandbox-policy-disallow-handlers r2)))))
